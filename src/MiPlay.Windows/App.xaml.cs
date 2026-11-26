@@ -12,9 +12,11 @@ public partial class App : Application
 {
     private IDesktopAudioPlatform? platform;
     private DesktopStore? store;
+    private DesktopController? desktopController;
     private WindowsViewModel? viewModel;
     private MainWindow? window;
     private SettingsWindow? settingsWindow;
+    private TheaterWindow? theaterWindow;
     private TrayIconService? tray;
     private TrayMenuWindow? trayMenu;
     private Task? exitTask;
@@ -42,7 +44,9 @@ public partial class App : Application
                 platform = new WindowsAudioPlatform();
                 controller = new DesktopController(platform, new SpeakerDiscovery(), store);
             }
+            desktopController = controller;
             viewModel = new WindowsViewModel(controller, DispatcherQueue.GetForCurrentThread());
+            viewModel.StopTheater = () => theaterWindow?.StopAsync() ?? Task.CompletedTask;
             window = new MainWindow(viewModel, this);
             // Use the same native tray and closing path in explicit UI validation.
             {
@@ -81,6 +85,19 @@ public partial class App : Application
 
     internal Task ExitAsync() => exitTask ??= ExitCoreAsync();
 
+    internal TheaterWindow? ShowTheater()
+    {
+        if (IsExiting || platform is null || desktopController is null || store is null) return null;
+        try
+        {
+            theaterWindow ??= new TheaterWindow(desktopController, store.DirectoryPath);
+            theaterWindow.ShowAndActivate();
+            return theaterWindow;
+        }
+        catch (Exception e) { window?.ShowNotice($"无法打开家庭影院。{e.Message}"); }
+        return null;
+    }
+
     internal SettingsWindow ShowSettings()
     {
         if (settingsWindow is null)
@@ -99,6 +116,8 @@ public partial class App : Application
         {
             try { await DisposeBrowserBroadcastAsync(); }
             catch (Exception e) { store?.Log("browser-shutdown", e.Message); }
+            try { if (theaterWindow is not null) await theaterWindow.CloseAsync(); }
+            catch (Exception e) { store?.Log("theater-shutdown", e.Message); }
             if (viewModel is not null) await viewModel.DisposeAsync();
         }
         catch (Exception e) { store?.Log("shutdown", e.Message); }

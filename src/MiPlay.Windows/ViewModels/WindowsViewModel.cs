@@ -20,7 +20,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
     private volatile bool disposed;
     private long revision = -1;
     private int working;
-    private bool scanning, synchronizedPlayback = true, muteLocalOutput, supportsLocalMute;
+    private bool scanning, synchronizedPlayback = true, muteLocalOutput, supportsLocalMute, theaterActive;
     private bool canChangeAudioSource, refreshingAudioSources;
     private AudioSourceItem selectedAudioSource = SystemMix;
     private int audioQualityIndex;
@@ -36,7 +36,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
         this.controller = controller;
         this.dispatcher = dispatcher;
         refreshCommand = new(() => _ = RunAsync(controller.RefreshAsync), () => !disposed && !Scanning);
-        stopCommand = new(() => _ = StopAsync(), () => !disposed && Items.Any(i => i.Selected));
+        stopCommand = new(() => _ = StopAsync(), () => !disposed && (theaterActive || Items.Any(i => i.Selected)));
         exportCommand = new(() => _ = RunAsync(async () =>
         {
             var path = await Task.Run(controller.Export).ConfigureAwait(false);
@@ -131,7 +131,11 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
             Set(ref audioQualityIndex, value);
             _ = RunAsync(async () =>
             {
-                try { await controller.SetAudioBitRateAsync(new[] { 256000, 320000, 512000 }[value]).ConfigureAwait(false); }
+                try
+                {
+                    if (theaterActive && StopTheater is { } stop) await stop();
+                    await controller.SetAudioBitRateAsync(new[] { 256000, 320000, 512000 }[value]).ConfigureAwait(false);
+                }
                 finally { Post(() => { if (qualityRequest == request) requestedQuality = null; RefreshSnapshot(); }); }
             });
         }
@@ -148,7 +152,11 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
             Set(ref synchronizedPlayback, value);
             _ = RunAsync(async () =>
             {
-                try { await controller.SetSynchronizedPlaybackAsync(value).ConfigureAwait(false); }
+                try
+                {
+                    if (theaterActive && StopTheater is { } stop) await stop();
+                    await controller.SetSynchronizedPlaybackAsync(value).ConfigureAwait(false);
+                }
                 finally { Post(() => { if (modeRequest == request) requestedMode = null; RefreshSnapshot(); }); }
             });
         }
@@ -159,7 +167,12 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
         if (!disposed) controller.StartDiscovery();
     }
 
-    public Task StopAsync() => RunAsync(controller.StopAllAsync);
+    internal Func<Task>? StopTheater { get; set; }
+    public Task StopAsync() => RunAsync(async () =>
+    {
+        try { if (StopTheater is { } stop) await stop(); }
+        finally { await controller.StopAllAsync(); }
+    });
 
     public async Task RefreshAudioSourcesAsync()
     {
@@ -212,6 +225,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
 
         var wasEmpty = IsEmpty;
         var previousStatus = StatusText;
+        theaterActive = snapshot.TheaterActive;
         var grouped = new List<(string Key, SpeakerCard[] Cards)>();
         var seenGroups = new HashSet<string>(StringComparer.Ordinal);
         foreach (var card in snapshot.Speakers)

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
 using DLNACast.Core.Models;
+using MiPlay.Core.Audio;
 
 namespace DLNACast.Core.MiPlay;
 
@@ -27,6 +28,9 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
     private readonly IReadOnlyDictionary<AudioChannelRoute, MiPlaySharedRouteEncoder> routeEncoders;
     private readonly MiPlayCaptureDiscontinuityRecovery captureRecovery =
         new(PcmFrameFormat.MiPlayAac);
+    private readonly IAsyncEnumerable<TheaterAudioBlock>? theaterAudio;
+    private CaptureHealth? theaterHealth;
+    private long theaterDiscontinuities;
     private readonly CancellationTokenSource lifetime;
     private readonly bool disposeWhenEmpty;
     private readonly MiPlayEncoderOutputGate? prePlayGate;
@@ -50,11 +54,12 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
     private MiPlaySharedAudioSession(
         int participantCount,
         IReadOnlyDictionary<AudioChannelRoute, MiPlaySharedRouteEncoder> routeEncoders,
-        PcmFrameBuffer sourceBuffer,
-        SwitchableAudioCaptureSource capture,
+        PcmFrameBuffer? sourceBuffer,
+        SwitchableAudioCaptureSource? capture,
         CancellationTokenSource lifetime,
         bool drainBeforeMediaReady,
-        bool disposeWhenEmpty)
+        bool disposeWhenEmpty,
+        IAsyncEnumerable<TheaterAudioBlock>? theaterAudio = null)
     {
         startupParticipantCount = participantCount;
         this.lifetime = lifetime;
@@ -75,12 +80,17 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         }
         SourceBuffer = sourceBuffer;
         Capture = capture;
+        this.theaterAudio = theaterAudio;
+        if (theaterAudio is not null) theaterHealth = new(DateTimeOffset.UtcNow, null, null, 0);
     }
 
-    private PcmFrameBuffer SourceBuffer { get; }
-    internal SwitchableAudioCaptureSource Capture { get; }
-    internal CaptureBufferHealth CaptureBufferHealth =>
-        new(SourceBuffer.BufferedMilliseconds, SourceBuffer.Overruns, SourceBuffer.Underruns);
+    private PcmFrameBuffer? SourceBuffer { get; }
+    private SwitchableAudioCaptureSource? Capture { get; }
+    internal bool UsesTheaterAudio => theaterAudio is not null;
+    internal CaptureHealth CaptureHealth => Capture?.Health ?? Volatile.Read(ref theaterHealth)!;
+    internal CaptureBufferHealth? CaptureBufferHealth => SourceBuffer is { } buffer
+        ? new(buffer.BufferedMilliseconds, buffer.Overruns, buffer.Underruns)
+        : null;
     internal bool IsAvailable { get { lock (gate) return disposed == 0 && startupFailure is null; } }
     internal long PrePlayDiscardedAccessUnits => Interlocked.Read(ref prePlayDiscardedAccessUnits);
 
@@ -128,7 +138,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(participantRoutes));
         }
-        if (participantRoutes.Any(route => !Enum.IsDefined(route)))
+        if (participantRoutes.Any(route => !Enum.IsDefined(route) || route.IsTheater()))
         {
             throw new ArgumentOutOfRangeException(nameof(participantRoutes));
         }
@@ -178,6 +188,47 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         }
     }
 
+    internal static async Task<MiPlaySharedAudioSession> StartTheaterAsync(
+        IAsyncEnumerable<TheaterAudioBlock> audio,
+        IReadOnlyList<AudioChannelRoute> participantRoutes,
+        string ffmpegPath,
+        CancellationToken cancellationToken,
+        IAacEncoderFactory? encoderFactory,
+        int audioBitRate)
+    {
+        ArgumentNullException.ThrowIfNull(audio);
+        ArgumentNullException.ThrowIfNull(participantRoutes);
+        ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
+        MiPlayAudioQuality.Validate(audioBitRate);
+        if (participantRoutes.Count is < 1 or > MaximumParticipantCount || participantRoutes.Any(route => !route.IsTheater()))
+            throw new ArgumentOutOfRangeException(nameof(participantRoutes));
+
+        var lifetime = new CancellationTokenSource();
+        var encoders = new Dictionary<AudioChannelRoute, MiPlaySharedRouteEncoder>();
+        try
+        {
+            foreach (var route in participantRoutes.Distinct())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                encoders.Add(route, new MiPlaySharedRouteEncoder(route, ffmpegPath,
+                    lifetime.Token, encoderFactory, audioBitRate));
+            }
+            return new(participantRoutes.Count, encoders, null, null, lifetime,
+                drainBeforeMediaReady: true, disposeWhenEmpty: false, theaterAudio: audio);
+        }
+        catch
+        {
+            lifetime.Cancel();
+            foreach (var encoder in encoders.Values)
+            {
+                try { await encoder.DisposeAsync().ConfigureAwait(false); }
+                catch { /* Preserve the original startup error. */ }
+            }
+            lifetime.Dispose();
+            throw;
+        }
+    }
+
     internal MiPlaySharedAudioSubscription Subscribe(AudioChannelRoute route,
         int playbackDelayMicroseconds = MiPlayProtocolConstants.OtherNetworkPlaybackDelayMicroseconds)
     {
@@ -213,7 +264,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
             }
             var id = ++nextSubscriberId;
             var buffer = new PcmFrameBuffer(
-                route,
+                route.IsTheater() ? AudioChannelRoute.Stereo : route,
                 PcmFrameFormat.MiPlayAac,
                 maximumMilliseconds: PcmFrameBuffer.MaximumBufferMilliseconds,
                 preserveFrameSequence: false);
@@ -229,8 +280,10 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
             subscribers.Add(id, state);
             if (!isLateJoin && nextSubscriberId == startupParticipantCount)
             {
-                SourceBuffer.TrimToLatest(1);
-                fanOutTask = Task.Run(() => RunFanOutAsync(lifetime.Token));
+                SourceBuffer?.TrimToLatest(1);
+                fanOutTask = Task.Run(() => UsesTheaterAudio
+                    ? RunTheaterFanOutAsync(lifetime.Token)
+                    : RunFanOutAsync(lifetime.Token));
                 encodedFanOutTask = Task.Run(() => RunEncodedFanOutAsync(lifetime.Token));
             }
             return new MiPlaySharedAudioSubscription(
@@ -245,6 +298,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(selection);
         ThrowIfDisposed();
+        if (Capture is null)
+            throw new InvalidOperationException("影院模式的输入由共享 DSP 管理。");
         if (!Equals(Capture.Selection, selection))
         {
             await Capture.SwitchAsync(selection, cancellationToken).ConfigureAwait(false);
@@ -254,20 +309,23 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
     internal LatencyProbePlayback ScheduleLatencyProbe()
     {
         ThrowIfDisposed();
-        return SourceBuffer.ScheduleLatencyProbe();
+        return (SourceBuffer ?? throw new InvalidOperationException("请通过影院音频源播放声道测试信号。"))
+            .ScheduleLatencyProbe();
     }
 
     private async Task RunFanOutAsync(CancellationToken cancellationToken)
     {
+        var capture = Capture!;
+        var sourceBuffer = SourceBuffer!;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
                 await explicitCapturePlaybackGate.WaitUntilResumedAsync(cancellationToken)
                     .ConfigureAwait(false);
-                if (Capture.LastFailure is { } failure)
+                if (capture.LastFailure is { } failure)
                     throw new global::MiPlay.Desktop.Services.AudioCaptureException("系统音频采集已中断。", failure);
-                var frame = await SourceBuffer.ReadFrameWithTimingOrSilenceAsync(cancellationToken)
+                var frame = await sourceBuffer.ReadFrameWithTimingOrSilenceAsync(cancellationToken)
                     .ConfigureAwait(false);
                 // The tablet keeps the encoder input frame count continuous during
                 // capture recovery. Forward the complete zero frame to every route
@@ -309,6 +367,49 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         catch (Exception exception)
         {
             Fail(exception);
+            throw;
+        }
+    }
+
+    private async Task RunTheaterFanOutAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var frame in MiPlayTheaterPcmProjection.ProjectAsync(
+                theaterAudio!, routeEncoders.Keys.ToArray(), cancellationToken).ConfigureAwait(false))
+            {
+                await explicitCapturePlaybackGate.WaitUntilResumedAsync(cancellationToken).ConfigureAwait(false);
+                if (frame.Discontinuity) Interlocked.Increment(ref theaterDiscontinuities);
+                var health = CaptureHealth;
+                var now = DateTimeOffset.UtcNow;
+                var audible = frame.Routes.Values.Any(bytes => bytes.AsSpan().ContainsAnyExcept((byte)0));
+                Volatile.Write(ref theaterHealth, health with
+                {
+                    LastPacketAt = now,
+                    LastAudiblePacketAt = audible ? now : health.LastAudiblePacketAt,
+                    PacketCount = health.PacketCount + 1,
+                });
+
+                SubscriberState[] activeSubscribers;
+                lock (gate) activeSubscribers = [.. subscribers.Values];
+                foreach (var pair in frame.Routes)
+                {
+                    await routeEncoders[pair.Key].PcmBuffer.WritePreservingSequenceAsync(
+                        new(pair.Value, frame.PresentationTimeMicroseconds,
+                            ReanchorPresentationTimeline: frame.Discontinuity), cancellationToken).ConfigureAwait(false);
+                }
+                foreach (var subscriber in activeSubscribers)
+                {
+                    subscriber.PcmBuffer.Write(frame.Routes[subscriber.Route], frame.PresentationTimeMicroseconds,
+                        frame.Discontinuity);
+                }
+            }
+            throw new EndOfStreamException("影院 DSP 音频输入已结束。");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            Fail(new global::MiPlay.Desktop.Services.AudioCaptureException("影院 DSP 音频输入已中断。", exception));
             throw;
         }
     }
@@ -440,6 +541,11 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         // this window before RTSP readiness can leave it older than the retained
         // output timestamps by the time the first media packet is written.
         if (!subscriber.IsLateJoin) throw new InvalidOperationException("Only late members need replay.");
+        lock (gate)
+        {
+            if (UsesTheaterAudio && !subscribers.Values.Any(member => member.AccessUnitParticipant is not null))
+                throw new InvalidOperationException("所有影院音箱均已离线，请重新开启影院播放。");
+        }
         // A published/prefetched AU may not have a final output timestamp yet.
         // Replay only completed sends, so it cannot advance the live clock.
         await sendCoordinator.WaitForCompletedFrameAsync(
@@ -595,14 +701,14 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
                         // CaptureService.PauseMirror -> PauseCaptureAudio -> pause.
                         explicitCapturePlaybackGate.Pause();
                         explicitMediaPlaybackGate.Pause();
-                        await Capture.PauseAsync(cancellationToken).ConfigureAwait(false);
-                        SourceBuffer.TrimToLatest(0);
+                        if (Capture is not null) await Capture.PauseAsync(cancellationToken).ConfigureAwait(false);
+                        SourceBuffer?.TrimToLatest(0);
                         break;
                     case MiPlaySharedPlaybackControlCommand.Resume:
                         // Drop pre-Pause PCM, restart capture, and only then wake
                         // encoder input and send the receiver Resume pair.
-                        SourceBuffer.TrimToLatest(0);
-                        await Capture.ResumeAsync(cancellationToken).ConfigureAwait(false);
+                        SourceBuffer?.TrimToLatest(0);
+                        if (Capture is not null) await Capture.ResumeAsync(cancellationToken).ConfigureAwait(false);
                         explicitCapturePlaybackGate.Resume();
                         break;
                     default:
@@ -753,10 +859,10 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         }
         finally
         {
-            try { await Capture.DisposeAsync().ConfigureAwait(false); }
+            try { if (Capture is not null) await Capture.DisposeAsync().ConfigureAwait(false); }
             finally
             {
-                await SourceBuffer.DisposeAsync().ConfigureAwait(false);
+                if (SourceBuffer is not null) await SourceBuffer.DisposeAsync().ConfigureAwait(false);
                 playbackTransitionGate.Dispose();
                 lifetime.Dispose();
             }
@@ -788,7 +894,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
                 ? owner.accessUnitBroadcast.StarvationCount(participant)
                 : 0;
         internal bool IsLateJoin => state.IsLateJoin;
-        internal long CaptureDiscontinuityCount => owner.captureRecovery.DiscontinuityCount;
+        internal long CaptureDiscontinuityCount => owner.captureRecovery.DiscontinuityCount +
+            Interlocked.Read(ref owner.theaterDiscontinuities);
         internal long RecoverySilenceFrameCount => owner.captureRecovery.ReplacedSilenceFrameCount;
         internal int EncoderPendingInputFrames => owner.routeEncoders[state.Route].PendingInputFrames;
         internal int EncoderBufferedAccessUnits => owner.routeEncoders[state.Route].BufferedAccessUnits;

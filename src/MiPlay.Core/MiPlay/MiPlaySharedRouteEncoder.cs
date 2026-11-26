@@ -35,7 +35,7 @@ internal sealed class MiPlaySharedRouteEncoder : IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         PcmBuffer = new PcmFrameBuffer(
-            route,
+            route.IsTheater() ? AudioChannelRoute.Stereo : route,
             PcmFrameFormat.MiPlayAac,
             maximumMilliseconds: PcmFrameBuffer.MaximumBufferMilliseconds,
             preserveFrameSequence: true);

@@ -1,0 +1,250 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Runtime.CompilerServices;
+using System.Threading.Channels;
+using DLNACast.Core.Abstractions;
+using DLNACast.Core.Audio;
+using DLNACast.Core.MiPlay;
+using DLNACast.Core.Models;
+using MiPlay.Core.Audio;
+using MiPlay.Desktop.Services;
+
+namespace MiPlay.Tests;
+
+public sealed class TheaterCastGroupTests
+{
+    [Fact]
+    public async Task ProjectsContinuousBlocksToDiscreteStereoRoutesWithCommonTiming()
+    {
+        var roles = new[] { AudioChannelRoute.TheaterFrontLeft, AudioChannelRoute.TheaterSurroundMono };
+        await using var frames = MiPlayTheaterPcmProjection.ProjectAsync(Blocks(), roles, default).GetAsyncEnumerator();
+        Assert.True(await frames.MoveNextAsync());
+        Assert.Equal(50, frames.Current.FirstSample);
+        var first = frames.Current.PresentationTimeMicroseconds;
+        Assert.True(frames.Current.Discontinuity);
+        var front = frames.Current.Routes[roles[0]];
+        var rear = frames.Current.Routes[roles[1]];
+        Assert.Equal(13_282, BinaryPrimitives.ReadInt16LittleEndian(front));
+        Assert.Equal(BinaryPrimitives.ReadInt16LittleEndian(front), BinaryPrimitives.ReadInt16LittleEndian(front.AsSpan(2)));
+        Assert.Equal(-4096, BinaryPrimitives.ReadInt16LittleEndian(rear));
+        Assert.Equal(-4096, BinaryPrimitives.ReadInt16LittleEndian(rear.AsSpan(rear.Length - 2)));
+
+        Assert.True(await frames.MoveNextAsync());
+        Assert.Equal(1074, frames.Current.FirstSample);
+        Assert.Equal(21_333UL, frames.Current.PresentationTimeMicroseconds - first);
+        Assert.False(frames.Current.Discontinuity);
+
+        static async IAsyncEnumerable<TheaterAudioBlock> Blocks()
+        {
+            TheaterChannel[] channels = [TheaterChannel.BackRight, TheaterChannel.FrontCenter,
+                TheaterChannel.FrontLeft, TheaterChannel.BackLeft];
+            var block = new[] { -0.5f, 0.625f, 0.25f, 0.25f };
+            yield return new(50, channels, Enumerable.Range(0, 480).SelectMany(_ => block).ToArray());
+            await Task.Yield();
+            yield return new(530, channels, Enumerable.Range(0, 1568).SelectMany(_ => block).ToArray(), Discontinuity: true);
+        }
+    }
+
+    [Fact]
+    public async Task SingleSpeakerStartsThroughTheSharedBarriersAndSupportsLiveTiming()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var receiver = Speaker("center", 11);
+        var transport = new Transport();
+        using var platform = new Output();
+        await using var group = new TheaterCastGroup(platform, new Discovery(receiver), () => transport,
+            () => "fake", new EncoderFactory());
+        await group.StartAsync(Input(), [new(receiver.Id, TheaterSpeakerRole.FrontCenter, 775, 44)],
+            [receiver], cancellationToken: timeout.Token);
+
+        Assert.Equal(DesktopCastState.Casting, Assert.Single(group.Members).Status.State);
+        Assert.IsType<CaptureSelection.TheaterMix>(transport.Request!.Selection);
+        Assert.Equal(AudioChannelRoute.TheaterFrontCenter, transport.Request.ChannelRoute);
+        Assert.Equal(775_000, transport.Request.PlaybackDelayMicroseconds);
+        Assert.Equal(44, transport.Volume);
+        Assert.Equal<byte>([0, 32, 0, 32], transport.FirstPcm!);
+        await group.SetDelayAsync(receiver.Id, 800, timeout.Token);
+        await group.SetVolumeAsync(receiver.Id, 45, timeout.Token);
+        Assert.Equal(800, transport.Delay);
+        Assert.Equal(45, transport.Volume);
+        await group.StopAsync();
+        Assert.Empty(group.Members);
+    }
+
+    [Fact]
+    public async Task RequiredOfflineRolePreventsOpeningAnEncoderOrReceiver()
+    {
+        var receiver = Speaker("left", 11);
+        using var platform = new Output();
+        await using var group = new TheaterCastGroup(platform, new Discovery(receiver),
+            () => throw new InvalidOperationException("Unexpected receiver connection."),
+            () => throw new InvalidOperationException("Unexpected encoder lookup."));
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => group.StartAsync(Input(),
+            [new(receiver.Id, TheaterSpeakerRole.FrontLeft), new("missing", TheaterSpeakerRole.FrontRight)], [receiver]));
+        Assert.Contains(nameof(TheaterSpeakerRole.FrontRight), failure.Message);
+        Assert.Empty(group.Members);
+    }
+
+    [Fact]
+    public async Task MissingMemberRejoinsByStableIdentityAtTheSharedTimeline()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var left = Speaker("left", 11);
+        var right = Speaker("right", 12);
+        var rightAfterRediscovery = Speaker("right", 13);
+        var transports = Channel.CreateUnbounded<Transport>();
+        using var platform = new Output();
+        await using var group = new TheaterCastGroup(platform, new Discovery(rightAfterRediscovery, left), () =>
+        {
+            var transport = new Transport();
+            transports.Writer.TryWrite(transport);
+            return transport;
+        }, () => "fake", new EncoderFactory());
+        await group.StartAsync(Input(),
+            [new(left.Id, TheaterSpeakerRole.FrontLeft), new(right.Id, TheaterSpeakerRole.FrontRight)],
+            [left, right], cancellationToken: timeout.Token);
+        var first = await transports.Reader.ReadAsync(timeout.Token);
+        var second = await transports.Reader.ReadAsync(timeout.Token);
+        var disconnected = first.Request!.Renderer.Udn == right.Id ? first : second;
+        var surviving = ReferenceEquals(disconnected, first) ? second : first;
+        Assert.Same(disconnected.Request!.SharedAudioSession, surviving.Request!.SharedAudioSession);
+        disconnected.Disconnect();
+        var rejoined = await transports.Reader.ReadAsync(timeout.Token);
+        await rejoined.Ready.Task.WaitAsync(timeout.Token);
+
+        Assert.True(rejoined.IsLateJoin);
+        Assert.Same(surviving.Request.SharedAudioSession, rejoined.Request!.SharedAudioSession);
+        Assert.Equal(rightAfterRediscovery.Renderer.Address, rejoined.Request.Renderer.Address);
+        Assert.Equal(AudioChannelRoute.TheaterFrontRight, rejoined.Request.ChannelRoute);
+        Assert.Equal<byte>([161, 22, 161, 22], rejoined.FirstPcm!);
+    }
+
+    private static async IAsyncEnumerable<TheaterAudioBlock> Input(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        TheaterChannel[] channels = [TheaterChannel.FrontCenter, TheaterChannel.FrontLeft, TheaterChannel.FrontRight];
+        var samples = Enumerable.Range(0, 480).SelectMany(_ => new[] { .25f, -.125f, .125f }).ToArray();
+        for (long first = 0; ; first += 480)
+        {
+            await Task.Delay(10, cancellationToken);
+            yield return new(first, channels, samples);
+        }
+    }
+
+    private static Speaker Speaker(string id, int host)
+    {
+        var address = IPAddress.Parse($"192.0.2.{host}");
+        var uri = new Uri($"http://{address}:8899/");
+        var endpoint = new UpnpServiceEndpoint("", uri, uri, uri);
+        return new(id, id, "test", new(id, id, "", "", address, uri, endpoint, endpoint, endpoint, ""));
+    }
+
+    private sealed class Discovery(params Speaker[] speakers) : ISpeakerDiscovery
+    {
+        public Task<IReadOnlyList<Speaker>> SearchAsync(CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<Speaker>>(speakers);
+    }
+
+    private sealed class Output : IDesktopAudioPlatform
+    {
+        public event EventHandler? Suspending { add { } remove { } }
+        public AudioSourceItem GetDefaultOutputDevice() => throw new InvalidOperationException("Theater must use DSP input.");
+        public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [];
+        public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
+        public IAudioCaptureSource CreateCapture(CaptureSelection selection) => throw new InvalidOperationException("Theater must use DSP input.");
+        public IMediaPacingClock CreateMediaClock() => new MonotonicMediaPacingClock();
+        public void Dispose() { }
+    }
+
+    private sealed class EncoderFactory : IAacEncoderFactory
+    {
+        public IAacEncoder Start(string executablePath, int bitRate) => new Encoder();
+    }
+
+    private sealed class Encoder : IAacEncoder
+    {
+        private readonly Channel<byte[]> output = Channel.CreateUnbounded<byte[]>();
+        public ValueTask WritePcmAsync(ReadOnlyMemory<byte> pcm, CancellationToken cancellationToken) =>
+            output.Writer.WriteAsync(pcm[..4].ToArray(), cancellationToken);
+        public async ValueTask<byte[]?> ReadAccessUnitAsync(CancellationToken cancellationToken) =>
+            await output.Reader.ReadAsync(cancellationToken);
+        public ValueTask CompleteInputAsync(CancellationToken cancellationToken) => DisposeAsync();
+        public ValueTask DisposeAsync() { output.Writer.TryComplete(); return ValueTask.CompletedTask; }
+    }
+
+    private sealed class Transport : ICastSession
+    {
+        private MiPlaySharedAudioSession.MiPlaySharedAudioSubscription? subscription;
+        private CancellationTokenSource? lifetime;
+        private Task? pump;
+        public MiPlaySystemAudioRequest? Request { get; private set; }
+        public MiPlayCastDiagnostics Diagnostics { get; private set; } = new(MiPlayCastState.Streaming, "test");
+        public event EventHandler<MiPlayCastDiagnostics>? DiagnosticsChanged;
+        internal TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal byte[]? FirstPcm { get; private set; }
+        internal bool IsLateJoin { get; private set; }
+        internal int? Volume { get; private set; }
+        internal int? Delay { get; private set; }
+
+        public async Task StartAsync(MiPlaySystemAudioRequest request, CancellationToken cancellationToken)
+        {
+            request.Validate();
+            Request = request;
+            subscription = request.SharedAudioSession!.Subscribe(request.ChannelRoute, request.PlaybackDelayMicroseconds);
+            IsLateJoin = subscription.IsLateJoin;
+            try
+            {
+                await subscription.SynchronizeOpenAsync(cancellationToken);
+                await subscription.PrepareMediaStartupAsync(cancellationToken);
+                var offset = await subscription.SynchronizeTimeOffsetAsync(2_000_000, cancellationToken);
+                if (IsLateJoin) await subscription.PrepareLateJoinReplayAsync(cancellationToken);
+                await subscription.SynchronizeMediaAsync(offset, cancellationToken);
+                var startedAt = await subscription.SynchronizeAccessUnitRunwayAsync(cancellationToken);
+                var first = await subscription.ReadIndexedAccessUnitAsync(cancellationToken);
+                FirstPcm = first.AccessUnit.Bytes;
+                lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                pump = PumpAsync(first, startedAt, lifetime.Token);
+                Ready.TrySetResult();
+            }
+            catch (Exception exception) { Ready.TrySetException(exception); throw; }
+        }
+
+        private async Task PumpAsync(MiPlaySharedIndexedAccessUnit frame, long startedAt, CancellationToken cancellationToken)
+        {
+            try
+            {
+                while (true)
+                {
+                    if (frame.ParticipatesInSendBarrier)
+                        await subscription!.WaitForSendTurnAsync(frame.AccessUnitIndex, cancellationToken);
+                    subscription!.GetOutputTimestamp(frame.AccessUnitIndex, frame.ParticipatesInSendBarrier);
+                    if (frame.ParticipatesInSendBarrier)
+                        await subscription.SynchronizeSendCompletionAsync(frame.AccessUnitIndex, Stopwatch.GetTimestamp(),
+                            0, startedAt, Stopwatch.Frequency, false, cancellationToken);
+                    frame = await subscription.ReadIndexedAccessUnitAsync(cancellationToken);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        }
+
+        internal void Disconnect()
+        {
+            Diagnostics = new(MiPlayCastState.Error, "offline", LastError: "offline", FailureKind: MiPlayCastFailureKind.TransportStall);
+            DiagnosticsChanged?.Invoke(this, Diagnostics);
+        }
+
+        public async Task StopAsync()
+        {
+            lifetime?.Cancel();
+            if (pump is not null) await pump;
+            if (subscription is not null) await subscription.DisposeAsync();
+            lifetime?.Dispose();
+            lifetime = null;
+        }
+
+        public Task SetVolumeAsync(int volume, CancellationToken cancellationToken) { Volume = volume; return Task.CompletedTask; }
+        public Task SetDelayAsync(int milliseconds, CancellationToken cancellationToken) { Delay = milliseconds; return Task.CompletedTask; }
+        public Task SetCaptureAsync(CaptureSelection selection, CancellationToken token) => throw new InvalidOperationException("Theater must keep its DSP input.");
+        public ValueTask DisposeAsync() => new(StopAsync());
+    }
+}

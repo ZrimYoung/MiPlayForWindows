@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 
@@ -43,8 +44,20 @@ public sealed class CastService : IAsyncDisposable
         int audioBitRate = MiPlayProtocolConstants.AacBitRate, CaptureSelection.Process? process = null,
         CaptureSelection.VirtualSystemMix? virtualMix = null)
     {
-        MiPlayAudioQuality.Validate(audioBitRate);
         if (process is not null && virtualMix is not null) throw new ArgumentException("虚拟声卡模式用于系统声音投放。");
+        await StartCoreAsync(speaker, token, delayMilliseconds, audioBitRate, (CaptureSelection?)process ?? virtualMix)
+            .ConfigureAwait(false);
+    }
+
+    internal Task StartTheaterAsync(Speaker speaker, CancellationToken token, int delayMilliseconds,
+        int audioBitRate, MiPlaySharedAudioSession sharedAudio, AudioChannelRoute route) =>
+        StartCoreAsync(speaker, token, delayMilliseconds, audioBitRate, new CaptureSelection.TheaterMix(), sharedAudio, route);
+
+    private async Task StartCoreAsync(Speaker speaker, CancellationToken token, int delayMilliseconds,
+        int audioBitRate, CaptureSelection? requestedSource, MiPlaySharedAudioSession? sharedAudio = null,
+        AudioChannelRoute route = AudioChannelRoute.Stereo)
+    {
+        MiPlayAudioQuality.Validate(audioBitRate);
         if (delayMilliseconds is < 0 or > 2000) throw new ArgumentOutOfRangeException(nameof(delayMilliseconds));
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await gate.WaitAsync(token).ConfigureAwait(false);
@@ -55,7 +68,7 @@ public sealed class CastService : IAsyncDisposable
             lifetime?.Dispose();
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             desiredDelayMilliseconds = delayMilliseconds;
-            run = RunAsync(speaker, ready, lifetime.Token, audioBitRate, (CaptureSelection?)process ?? virtualMix);
+            run = RunAsync(speaker, ready, lifetime.Token, audioBitRate, requestedSource, sharedAudio, route);
         }
         finally { gate.Release(); }
         await ready.Task.ConfigureAwait(false);
@@ -112,7 +125,7 @@ public sealed class CastService : IAsyncDisposable
     }
 
     private async Task RunAsync(Speaker selected, TaskCompletionSource ready, CancellationToken token, int audioBitRate,
-        CaptureSelection? requestedSource)
+        CaptureSelection? requestedSource, MiPlaySharedAudioSession? sharedAudio, AudioChannelRoute route)
     {
         var everStreamed = false;
         volumeWarning = null;
@@ -163,6 +176,7 @@ public sealed class CastService : IAsyncDisposable
                         else selection = requestedSource;
                         attempt.CancelAfter(TimeSpan.FromSeconds(30));
                         await session.StartAsync(new(selected.Renderer, selection, path,
+                            ChannelRoute: route, SharedAudioSession: sharedAudio,
                             PlaybackDelayMicroseconds: Volatile.Read(ref desiredDelayMilliseconds) * 1000,
                             AudioBitRate: audioBitRate), attempt.Token).ConfigureAwait(false);
                         attempt.CancelAfter(Timeout.InfiniteTimeSpan);

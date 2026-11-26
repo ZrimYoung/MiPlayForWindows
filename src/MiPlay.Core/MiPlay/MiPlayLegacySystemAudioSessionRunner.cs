@@ -417,7 +417,6 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         await using var localCapture = sharedAudioSession is null
             ? await StartCaptureAsync(pcmBuffer, request.Selection, cancellationToken).ConfigureAwait(false)
             : null;
-        var capture = sharedAudioSession?.Capture ?? localCapture!;
         await using var activeCaptureRegistration = localCapture is null
             ? null
             : new ActiveCaptureRegistration(this, localCapture, pcmBuffer);
@@ -465,7 +464,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 }
                 while (!encoderInputRun.IsCancellationRequested)
                 {
-                    if (capture.LastFailure is { } captureFailure)
+                    if (localCapture?.LastFailure is { } captureFailure)
                         throw new global::MiPlay.Desktop.Services.AudioCaptureException("系统音频采集已中断。", captureFailure);
                     if (explicitCapturePlaybackGate is not null)
                     {
@@ -1127,7 +1126,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 {
                     var signal = meter.SnapshotAndReset();
                     var (receiverLatency, receiverReportAge) = receiverLatencyTelemetry.Read();
-                    var captureHealth = capture.Health;
+                    var captureHealth = sharedAudioSession?.CaptureHealth ?? localCapture!.Health;
                     var captureBufferHealth = captureHealth.Buffer ?? sharedAudioSession?.CaptureBufferHealth ??
                         new CaptureBufferHealth(pcmBuffer.BufferedMilliseconds, pcmBuffer.Overruns, pcmBuffer.Underruns);
                     string? protocolEvidence = null;

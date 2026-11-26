@@ -157,6 +157,17 @@ internal static class WindowsUiValidation
             Check(controller.Snapshot.AudioRoute.VirtualEndpointId == "virtual-test",
                 "切回直接采集后保留虚拟设备选项");
             routeSettings.Close();
+            var theater = window.OpenTheater() ?? throw new InvalidOperationException("无法打开家庭影院窗口");
+            await Until(() => theater.RootElement.IsLoaded && theater.RootElement.ActualWidth > 0);
+            var theaterFormat = (ComboBox)theater.RootElement.FindName("CaptureFormat");
+            var theaterRoles = (StackPanel)theater.RootElement.FindName("SpeakerRows");
+            Check(theater.AppWindow.Id != window.AppWindow.Id && theaterFormat.Items.Count == 4 && theaterRoles.Children.Count == 7,
+                "家庭影院独立显示采集格式和七个音箱角色");
+            using (controller.BeginTheaterPlayback())
+                Check(vm.StopCommand.CanExecute(null) && !source.IsEnabled, "家庭影院运行时可全部停止并锁定普通采集");
+            await Until(() => source.IsEnabled);
+            await SaveImageAsync(theater.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "home-theater.png"));
+            window.ShowAndActivate();
             Check(audio!.CaptureCalls == 0 && !vm.HasError, "全程未采集音频且无界面错误");
             PostMessage(WindowNative.GetWindowHandle(window), 0x0010, 0, 0);
             await Until(() => !window.AppWindow.IsVisible);

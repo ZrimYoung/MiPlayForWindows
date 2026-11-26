@@ -79,6 +79,11 @@ public sealed record MiPlaySystemAudioRequest(
         {
             throw new ArgumentOutOfRangeException(nameof(ChannelRoute));
         }
+        if (ChannelRoute.IsTheater() != (Selection is CaptureSelection.TheaterMix) ||
+            ChannelRoute.IsTheater() != (SharedAudioSession?.UsesTheaterAudio == true))
+        {
+            throw new ArgumentException("A theater route requires a shared theater audio source.", nameof(ChannelRoute));
+        }
         if (SharedAudioSession is not null && PairSynchronization is not null)
         {
             throw new ArgumentException(

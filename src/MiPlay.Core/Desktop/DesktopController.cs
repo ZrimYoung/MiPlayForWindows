@@ -15,6 +15,7 @@ public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool S
     public DesktopAudioRouteSettings AudioRoute { get; init; } = new();
     public bool SupportsVirtualAudioRoute { get; init; }
     public bool CanChangeAudioRoute { get; init; }
+    public bool TheaterActive { get; init; }
     public IReadOnlyDictionary<string, SpeakerAudioDiagnostics> AudioDiagnostics { get; init; } =
         new Dictionary<string, SpeakerAudioDiagnostics>();
 }
@@ -30,6 +31,7 @@ public sealed class DesktopController : IAsyncDisposable
     private readonly MiPlayMediaState mediaState = new();
     public void UpdateMedia(MiPlayMediaSnapshot? media) => mediaState.Update(media);
     private readonly Func<ICastSession>? sessionFactory;
+    private readonly Func<ICastSession> theaterSessionFactory;
     private readonly Func<string>? encoderPath;
     private readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Task> topologyStops = [];
@@ -42,7 +44,7 @@ public sealed class DesktopController : IAsyncDisposable
     private DesktopSettings settings;
     private AudioSourceItem? audioSource;
     private Task? discoveryTask;
-    private bool scanning, disposed, modeChanging;
+    private bool scanning, disposed, modeChanging, theaterActive;
     private long revision;
     private string discoveryMessage = "正在查找附近音箱…";
     public event EventHandler<DesktopSnapshot>? Changed;
@@ -53,9 +55,10 @@ public sealed class DesktopController : IAsyncDisposable
     {
         this.platform = new(platform); this.discovery = discovery; this.store = store;
         if (discovery is SpeakerDiscovery networkDiscovery)
-            networkDiscovery.CanReadIdentity = id => { lock (sync) return !entries.TryGetValue(id, out var e) || !e.Wanted; };
+            networkDiscovery.CanReadIdentity = id => { lock (sync) return !theaterActive && (!entries.TryGetValue(id, out var e) || !e.Wanted); };
         group = new(this.platform);
         this.sessionFactory = sessionFactory ?? CreateSession;
+        theaterSessionFactory = sessionFactory ?? (() => new NativeCastSession(this.platform, mediaState));
         this.encoderPath = encoderPath;
         this.scanInterval = scanInterval ?? TimeSpan.FromSeconds(2);
         this.offlineAfter = offlineAfter ?? TimeSpan.FromSeconds(18);
@@ -94,6 +97,7 @@ public sealed class DesktopController : IAsyncDisposable
                     CanChangeAudioSource = CanChangeAudioSourceLocked() && settings.AudioRoute.Mode == DesktopAudioRouteMode.Direct,
                     AudioRoute = settings.AudioRoute,
                     SupportsVirtualAudioRoute = platform.SupportsVirtualAudioRoute,
+                    TheaterActive = theaterActive,
                     CanChangeAudioRoute = platform.SupportsVirtualAudioRoute && CanChangeAudioSourceLocked(),
                     AudioDiagnostics = entries.Values
                         .Select(entry => (entry.Id, Reading: SpeakerAudioDiagnostics.From(entry.Status.Diagnostics)))
@@ -161,7 +165,37 @@ public sealed class DesktopController : IAsyncDisposable
         Publish();
     }
 
-    private bool CanChangeAudioSourceLocked() => !disposed && !modeChanging && entries.Values.All(e =>
+    public IReadOnlyList<Speaker> GetOnlineTheaterSpeakers()
+    {
+        lock (sync) return entries.Values.Where(entry => entry.Online && entry.Speaker is not null)
+            .Select(entry => entry.Speaker!).ToArray();
+    }
+
+    public TheaterCastGroup CreateTheaterCastGroup() => new(platform, discovery, theaterSessionFactory, encoderPath);
+
+    public IDisposable BeginTheaterPlayback()
+    {
+        lock (sync)
+        {
+            if (!CanChangeAudioSourceLocked()) throw new InvalidOperationException("请先停止当前音箱投放。");
+            theaterActive = true;
+        }
+        Publish();
+        return new TheaterPlaybackLease(this);
+    }
+
+    private sealed class TheaterPlaybackLease(DesktopController controller) : IDisposable
+    {
+        private DesktopController? owner = controller;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref owner, null) is not { } previous) return;
+            lock (previous.sync) previous.theaterActive = false;
+            previous.Publish();
+        }
+    }
+
+    private bool CanChangeAudioSourceLocked() => !disposed && !modeChanging && !theaterActive && entries.Values.All(e =>
         !e.Wanted && e.Status.State is DesktopCastState.Idle or DesktopCastState.Error);
 
     public void StartDiscovery()
@@ -222,6 +256,7 @@ public sealed class DesktopController : IAsyncDisposable
         var entry = Get(id);
         lock (sync)
         {
+            if (selected && theaterActive) throw new InvalidOperationException("请先停止家庭影院投放。");
             if (selected && modeChanging) throw new InvalidOperationException("正在切换投放模式，请稍后选择音箱。");
             if (selected && entry.TopologyChanging) throw new InvalidOperationException("组合信息正在更新，请稍后重新选择。");
             if (selected && !entry.Online) throw new InvalidOperationException("音箱离线，等待重新发现后再试。");
@@ -244,6 +279,7 @@ public sealed class DesktopController : IAsyncDisposable
         Entry[] members;
         lock (sync)
         {
+            if (selected && theaterActive) throw new InvalidOperationException("请先停止家庭影院投放。");
             if (string.IsNullOrWhiteSpace(groupId)) throw new ArgumentException("未识别到立体声组合。");
             members = entries.Values.Where(e => e.Preferences.GroupId == groupId).ToArray();
             if (members.Length == 0) throw new InvalidOperationException("立体声组合已不在列表中。");

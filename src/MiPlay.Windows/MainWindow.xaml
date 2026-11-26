@@ -25,6 +25,7 @@
           <TextBlock Text="{Binding StatusText}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Button Content="家庭影院" Click="OnTheaterClicked" />
           <Button x:Name="SettingsButton" Click="OnSettingsClicked" AutomationProperties.Name="打开设置" ToolTipService.ToolTip="设置">
             <FontIcon Glyph="&#xE713;" FontSize="18" />
           </Button>

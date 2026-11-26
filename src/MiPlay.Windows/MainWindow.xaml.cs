@@ -19,6 +19,7 @@ public sealed partial class MainWindow : Window
     private readonly AppWindow appWindow;
     internal FrameworkElement RootElement => Root;
     internal SettingsWindow OpenSettings() => application.ShowSettings();
+    internal TheaterWindow? OpenTheater() => application.ShowTheater();
 
     public MainWindow(WindowsViewModel viewModel, App application)
     {
@@ -71,6 +72,7 @@ public sealed partial class MainWindow : Window
     private async void OnAudioSourcesOpened(object sender, object args) => await viewModel.RefreshAudioSourcesAsync();
     private void OnExportClicked(object sender, RoutedEventArgs args) => viewModel.ExportCommand.Execute(null);
     private void OnSettingsClicked(object sender, RoutedEventArgs args) => OpenSettings();
+    private void OnTheaterClicked(object sender, RoutedEventArgs args) => OpenTheater();
     private async void OnExitClicked(object sender, RoutedEventArgs args) => await application.ExitAsync();
 
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint handle);

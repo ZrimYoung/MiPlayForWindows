@@ -48,7 +48,8 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         int maximumMilliseconds = MaximumBufferMilliseconds,
         bool preserveFrameSequence = false)
     {
-        if (!Enum.IsDefined(channelRoute)) throw new ArgumentOutOfRangeException(nameof(channelRoute));
+        if (!Enum.IsDefined(channelRoute) || channelRoute.IsTheater())
+            throw new ArgumentOutOfRangeException(nameof(channelRoute));
         ArgumentNullException.ThrowIfNull(format);
         if (format.Channels != Channels ||
             format.BitsPerSample != BitsPerSample)
