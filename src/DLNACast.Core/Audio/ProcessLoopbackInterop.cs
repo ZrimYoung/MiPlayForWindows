@@ -5,53 +5,41 @@ namespace DLNACast.Core.Audio;
 internal static class ProcessLoopbackInterop
 {
     public const uint AudioClientStreamFlagsLoopback = 0x0002_0000;
+    public const uint AudioClientStreamFlagsEventCallback = 0x0004_0000;
     private const ushort VariantTypeBlob = 65;
     private const string VirtualAudioDeviceProcessLoopback = "VAD\\Process_Loopback";
 
-    public static async Task<IAudioClientNative> ActivateAsync(
+    public static void InitializeMta() => Marshal.ThrowExceptionForHR(CoInitializeEx(IntPtr.Zero, 0));
+
+    public static void UninitializeMta() => CoUninitialize();
+
+    public static IAudioClientNative ActivateOnMtaThread(
         int processId,
         bool includeChildren,
         CancellationToken cancellationToken)
     {
-        var completion = new TaskCompletionSource<IAudioClientNative>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
+        cancellationToken.ThrowIfCancellationRequested();
+        var activation = BeginActivationAsync(processId, includeChildren);
+        try
         {
-            var initialized = false;
-            try
-            {
-                var initializeResult = CoInitializeEx(IntPtr.Zero, 0); // COINIT_MULTITHREADED
-                Marshal.ThrowExceptionForHR(initializeResult);
-                initialized = initializeResult >= 0;
-                var client = ActivateOnMtaThreadAsync(processId, includeChildren, cancellationToken)
-                    .GetAwaiter().GetResult();
-                completion.TrySetResult(client);
-            }
-            catch (OperationCanceledException)
-            {
-                completion.TrySetCanceled(cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                completion.TrySetException(ex);
-            }
-            finally
-            {
-                if (initialized) CoUninitialize();
-            }
-        })
+            return activation.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            IsBackground = true,
-            Name = "DLNACast process-loopback activation"
-        };
-        thread.SetApartmentState(ApartmentState.MTA);
-        thread.Start();
-        return await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // Windows still owns the in-flight activation. Leave its parameters
+            // alive until completion, then release any client this run abandoned.
+            _ = ReleaseAbandonedActivationAsync(activation);
+            throw;
+        }
     }
 
-    private static async Task<IAudioClientNative> ActivateOnMtaThreadAsync(
-        int processId,
-        bool includeChildren,
-        CancellationToken cancellationToken)
+    private static async Task ReleaseAbandonedActivationAsync(Task<IAudioClientNative> activation)
+    {
+        try { Marshal.FinalReleaseComObject(await activation.ConfigureAwait(false)); }
+        catch (Exception) { /* The cancelled caller no longer needs the result. */ }
+    }
+
+    private static async Task<IAudioClientNative> BeginActivationAsync(int processId, bool includeChildren)
     {
         var activation = new AudioClientActivationParameters
         {
@@ -89,7 +77,7 @@ internal static class ProcessLoopbackInterop
                 completion,
                 out operation);
 
-            var activated = await completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var activated = await completion.Task.ConfigureAwait(false);
             GC.KeepAlive(operation);
             return activated;
         }

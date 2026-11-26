@@ -8,7 +8,10 @@ namespace MiPlay.Desktop;
 public sealed record SpeakerPreferences(string Name = "", string Model = "", int? Volume = null, int DelayMilliseconds = 1000,
     string GroupId = "", string GroupName = "", string Channel = "");
 public sealed record DesktopSettings(string? LastSpeakerId = null, bool MuteLocalOutput = false,
-    Dictionary<string, SpeakerPreferences>? Speakers = null, bool SynchronizedPlayback = true, int AudioBitRate = 256_000);
+    Dictionary<string, SpeakerPreferences>? Speakers = null, bool SynchronizedPlayback = true, int AudioBitRate = 256_000)
+{
+    public DesktopAudioRouteSettings AudioRoute { get; init; } = new();
+}
 
 public sealed class DesktopStore
 {
@@ -55,7 +58,11 @@ public sealed class DesktopStore
                     diagnostic?.MinimumEncodedAccessUnitAgeMilliseconds, diagnostic?.MaximumEncodedAccessUnitAgeMilliseconds,
                     diagnostic?.MaximumInterReceiverSendSkewMilliseconds, diagnostic?.BufferedAccessUnits,
                     diagnostic?.EncoderPendingInputFrames, diagnostic?.EncoderBufferedAccessUnits,
-                    diagnostic?.PrePlayDiscardedAccessUnits
+                    diagnostic?.PrePlayDiscardedAccessUnits, diagnostic?.CaptureDiscontinuities,
+                    diagnostic?.CaptureRecoverySilenceFrames, diagnostic?.CaptureBuffer, diagnostic?.AccessUnitBufferStarvations,
+                    diagnostic?.LateMediaSends, diagnostic?.CatchUpMediaSends,
+                    diagnostic?.ReceiverReportedLatencyMilliseconds, diagnostic?.ReceiverReportedRtpPacketCount,
+                    diagnostic?.ReceiverReportedBitrate, diagnostic?.ReceiverReportAgeMilliseconds
                 }) + Environment.NewLine);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }

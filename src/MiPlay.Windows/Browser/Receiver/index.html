@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>MiPlay 网页接收</title>
+  <link rel="stylesheet" href="/receiver.css">
+  <script src="/receiver.js" defer></script>
+</head>
+<body>
+  <main>
+    <p class="brand">MiPlay</p>
+    <h1>网页接收</h1>
+    <p id="status" aria-live="polite">准备就绪</p>
+    <button id="listen" type="button">开始收听</button>
+    <audio id="stream" controls playsinline hidden></audio>
+    <details id="diagnostics" hidden>
+      <summary>连接数据</summary>
+      <dl>
+        <div><dt>网络抖动</dt><dd id="jitter">—</dd></div>
+        <div><dt>丢包率</dt><dd id="loss">—</dd></div>
+        <div><dt>接收缓冲</dt><dd id="buffer">—</dd></div>
+      </dl>
+      <label id="target-row" hidden>接收缓冲目标
+        <select id="target">
+          <option value="auto">浏览器自动</option>
+          <option value="20">20 ms</option>
+          <option value="40">40 ms</option>
+          <option value="60">60 ms</option>
+          <option value="100">100 ms</option>
+          <option value="150">150 ms</option>
+          <option value="200">200 ms</option>
+        </select>
+      </label>
+      <p id="target-help" hidden>浏览器可根据连接状态调整实际缓冲。</p>
+    </details>
+  </main>
+</body>
+</html>

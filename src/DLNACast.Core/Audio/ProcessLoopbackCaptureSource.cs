@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DLNACast.Core.Abstractions;
@@ -7,164 +8,285 @@ namespace DLNACast.Core.Audio;
 
 public sealed class ProcessLoopbackCaptureSource(CaptureSelection.Process selection) : IAudioCaptureSource
 {
+    private const int IdleCheckMilliseconds = 1000;
+    private const uint AudioBufferFlagSilent = 0x2;
     private readonly CaptureSelection.Process _selection = selection;
-    private CancellationTokenSource? _lifetime;
-    private Task? _captureLoop;
-    private IAudioClientNative? _audioClient;
-    private IAudioCaptureClientNative? _captureClient;
     private readonly CaptureHealthTracker _health = new();
+    private readonly object _stateLock = new();
+    private CaptureRun? _run;
+    private bool _disposed;
 
     public CaptureSelection Selection => _selection;
-    public bool IsRunning => _captureLoop is { IsCompleted: false };
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_stateLock)
+                return _run is { Started.Task.IsCompletedSuccessfully: true, Finished.Task.IsCompleted: false };
+        }
+    }
     public CaptureHealth Health => _health.Snapshot();
     public event EventHandler<Exception>? CaptureFailed;
 
     public async Task StartAsync(PcmFrameBuffer destination, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(destination);
+        cancellationToken.ThrowIfCancellationRequested();
         if (Environment.OSVersion.Version.Build < 20_348)
         {
             throw new PlatformNotSupportedException("单进程音频捕获需要 Windows 11。");
         }
 
-        if (_captureLoop is not null)
+        CaptureRun run;
+        lock (_stateLock)
         {
-            throw new InvalidOperationException("捕获已经启动。");
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_run is not null) throw new InvalidOperationException("捕获已经启动。");
+
+            run = new CaptureRun(cancellationToken);
+            _run = run;
+            _health.Reset();
+            try
+            {
+                var thread = new Thread(() => RunCapture(run, destination))
+                {
+                    IsBackground = true,
+                    Name = "MiPlay process-loopback capture"
+                };
+                thread.SetApartmentState(ApartmentState.MTA);
+                thread.Start();
+            }
+            catch
+            {
+                _run = null;
+                run.Lifetime.Dispose();
+                throw;
+            }
         }
 
-        _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _health.Reset();
-        _audioClient = await ProcessLoopbackInterop.ActivateAsync(
-            _selection.ProcessId,
-            _selection.IncludeChildren,
-            _lifetime.Token).ConfigureAwait(false);
+        _ = NotifyCaptureFailureAsync(run);
+        try { await run.Started.Task.ConfigureAwait(false); }
+        catch
+        {
+            await StopRunAsync(run).ConfigureAwait(false);
+            throw;
+        }
+    }
 
-        var format = WaveFormatEx.CreateFloatStereo(destination.Format.SampleRate);
+    private void RunCapture(CaptureRun run, PcmFrameBuffer destination)
+    {
+        Exception? failure = null;
+        try
+        {
+            run.Token.ThrowIfCancellationRequested();
+            ProcessLoopbackInterop.InitializeMta();
+            try { Capture(run, destination); }
+            finally { ProcessLoopbackInterop.UninitializeMta(); }
+        }
+        catch (OperationCanceledException) when (run.Token.IsCancellationRequested) { }
+        catch (Exception ex) { failure = ex; }
+        finally
+        {
+            if (failure is not null) run.Started.TrySetException(failure);
+            else run.Started.TrySetCanceled(run.Token);
+            run.Finished.TrySetResult(failure);
+        }
+    }
+
+    private void Capture(CaptureRun run, PcmFrameBuffer destination)
+    {
+        using var process = GetSelectedProcess();
+        ValidateProcessIdentity(process);
+        using var sampleReady = new AutoResetEvent(false);
+        var audioClient = ProcessLoopbackInterop.ActivateOnMtaThread(
+            _selection.ProcessId, _selection.IncludeChildren, run.Token);
+        IAudioCaptureClientNative? captureClient = null;
+        var started = false;
+        try
+        {
+            run.Token.ThrowIfCancellationRequested();
+            ValidateProcessIdentity(process);
+            InitializeClient(audioClient, sampleReady, destination.Format.SampleRate);
+
+            var captureClientGuid = typeof(IAudioCaptureClientNative).GUID;
+            Marshal.ThrowExceptionForHR(audioClient.GetService(ref captureClientGuid, out var captureService));
+            captureClient = (IAudioCaptureClientNative)captureService;
+            run.Token.ThrowIfCancellationRequested();
+            Marshal.ThrowExceptionForHR(audioClient.Start());
+            started = true;
+            run.Started.TrySetResult();
+
+            CapturePackets(captureClient, process, sampleReady, new PcmFrameAssembler(destination), run.Token);
+        }
+        finally
+        {
+            try { if (started) audioClient.Stop(); }
+            finally
+            {
+                // WASAPI requires the capture client to be released on the
+                // same thread that acquired it through GetService.
+                try { if (captureClient is not null) Marshal.FinalReleaseComObject(captureClient); }
+                finally { Marshal.FinalReleaseComObject(audioClient); }
+            }
+        }
+    }
+
+    private static void InitializeClient(IAudioClientNative audioClient, AutoResetEvent sampleReady, int sampleRate)
+    {
+        var format = WaveFormatEx.CreateFloatStereo(sampleRate);
         var formatPointer = Marshal.AllocCoTaskMem(Marshal.SizeOf<WaveFormatEx>());
         try
         {
             Marshal.StructureToPtr(format, formatPointer, false);
-            Marshal.ThrowExceptionForHR(_audioClient.Initialize(
+            // Shared event-driven streams use the engine's buffer and scheduling period.
+            Marshal.ThrowExceptionForHR(audioClient.Initialize(
                 0,
-                ProcessLoopbackInterop.AudioClientStreamFlagsLoopback,
-                200_000,
-                0,
-                formatPointer,
-                IntPtr.Zero));
+                ProcessLoopbackInterop.AudioClientStreamFlagsLoopback |
+                ProcessLoopbackInterop.AudioClientStreamFlagsEventCallback,
+                0, 0, formatPointer, IntPtr.Zero));
         }
-        finally
-        {
-            Marshal.FreeCoTaskMem(formatPointer);
-        }
-
-        var captureClientGuid = typeof(IAudioCaptureClientNative).GUID;
-        Marshal.ThrowExceptionForHR(_audioClient.GetService(ref captureClientGuid, out var captureService));
-        _captureClient = (IAudioCaptureClientNative)captureService;
-        Marshal.ThrowExceptionForHR(_audioClient.Start());
-
-        var assembler = new PcmFrameAssembler(destination);
-        _captureLoop = Task.Run(() => CaptureLoopAsync(assembler, _lifetime.Token), _lifetime.Token);
+        finally { Marshal.FreeCoTaskMem(formatPointer); }
+        Marshal.ThrowExceptionForHR(audioClient.SetEventHandle(sampleReady.SafeWaitHandle.DangerousGetHandle()));
     }
 
-    private async Task CaptureLoopAsync(PcmFrameAssembler assembler, CancellationToken cancellationToken)
+    private void CapturePackets(IAudioCaptureClientNative captureClient, Process process, AutoResetEvent sampleReady,
+        PcmFrameAssembler assembler, CancellationToken cancellationToken)
     {
-        try
+        // Cancellation wins when both handles are signalled. A quiet process
+        // may never signal sampleReady, so a slow backstop checks liveness.
+        WaitHandle[] handles = [cancellationToken.WaitHandle, sampleReady];
+        using var scratch = new PcmPacketScratch();
+        while (WaitHandle.WaitAny(handles, IdleCheckMilliseconds) != 0)
         {
+            if (process.HasExited) throw ProcessExited();
             while (!cancellationToken.IsCancellationRequested)
             {
-                EnsureProcessStillExists();
-                Marshal.ThrowExceptionForHR(_captureClient!.GetNextPacketSize(out var packetFrames));
-                while (packetFrames > 0)
+                Marshal.ThrowExceptionForHR(captureClient.GetNextPacketSize(out var packetFrames));
+                if (packetFrames == 0) break;
+                Marshal.ThrowExceptionForHR(captureClient.GetBuffer(
+                    out var data, out var frameCount, out var flags, out _, out _));
+                try
                 {
-                    Marshal.ThrowExceptionForHR(_captureClient.GetBuffer(
-                        out var data,
-                        out var frameCount,
-                        out var flags,
-                        out _,
-                        out _));
-                    try
-                    {
-                        var pcm = ConvertFloatPacketToPcm(data, frameCount, (flags & 0x2) != 0);
-                        _health.Record(pcm);
-                        assembler.Push(pcm);
-                    }
-                    finally
-                    {
-                        Marshal.ThrowExceptionForHR(_captureClient.ReleaseBuffer(frameCount));
-                    }
-
-                    Marshal.ThrowExceptionForHR(_captureClient.GetNextPacketSize(out packetFrames));
+                    var pcm = scratch.Convert(data, frameCount, (flags & AudioBufferFlagSilent) != 0);
+                    _health.Record(pcm);
+                    assembler.Push(pcm);
                 }
-
-                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+                finally { Marshal.ThrowExceptionForHR(captureClient.ReleaseBuffer(frameCount)); }
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            CaptureFailed?.Invoke(this, ex);
-        }
     }
 
-    private void EnsureProcessStillExists()
+    private async Task NotifyCaptureFailureAsync(CaptureRun run)
     {
-        using var process = Process.GetProcessById(_selection.ProcessId);
-        if (process.HasExited)
-        {
-            throw new InvalidOperationException($"进程 {_selection.DisplayName} 已退出。");
-        }
+        // Notify only after native cleanup. A listener may stop/dispose this source.
+        var failure = await run.Finished.Task.ConfigureAwait(false);
+        if (failure is not null && run.Started.Task.IsCompletedSuccessfully && !run.Token.IsCancellationRequested)
+            CaptureFailed?.Invoke(this, failure);
     }
 
-    private static byte[] ConvertFloatPacketToPcm(IntPtr data, uint frameCount, bool silent)
+    private Process GetSelectedProcess()
     {
-        var sampleCount = checked((int)frameCount * PcmFrameBuffer.Channels);
-        var pcm = new byte[sampleCount * sizeof(short)];
-        if (silent || data == IntPtr.Zero)
+        try { return Process.GetProcessById(_selection.ProcessId); }
+        catch (ArgumentException e) { throw ProcessExited(e); }
+    }
+
+    private void ValidateProcessIdentity(Process process)
+    {
+        if (process.HasExited || (_selection.StartedAt is { } startedAt && process.StartTime.ToUniversalTime() != startedAt))
+            throw ProcessExited();
+    }
+
+    private InvalidOperationException ProcessExited(Exception? cause = null) =>
+        new($"音频应用 {_selection.DisplayName} 已退出，请重新选择音频来源。", cause);
+
+    internal sealed class PcmPacketScratch : IDisposable
+    {
+        private float[]? _samples;
+        private byte[]? _pcm;
+
+        internal ReadOnlySpan<byte> Convert(IntPtr data, uint frameCount, bool silent)
         {
+            var sampleCount = checked((int)frameCount * PcmFrameBuffer.Channels);
+            var pcm = EnsureCapacity(ref _pcm, checked(sampleCount * sizeof(short)));
+            if (silent || data == IntPtr.Zero)
+            {
+                pcm.Clear();
+                return pcm;
+            }
+
+            var samples = EnsureCapacity(ref _samples, sampleCount);
+            Marshal.Copy(data, _samples!, 0, sampleCount);
+            Span<short> output = MemoryMarshal.Cast<byte, short>(pcm);
+            for (var i = 0; i < samples.Length; i++)
+            {
+                var clamped = Math.Clamp(samples[i], -1f, 1f);
+                output[i] = (short)Math.Round(clamped * short.MaxValue);
+            }
             return pcm;
         }
 
-        var samples = new float[sampleCount];
-        Marshal.Copy(data, samples, 0, samples.Length);
-        Span<short> output = MemoryMarshal.Cast<byte, short>(pcm.AsSpan());
-        for (var i = 0; i < samples.Length; i++)
+        private static Span<T> EnsureCapacity<T>(ref T[]? buffer, int count)
         {
-            var clamped = Math.Clamp(samples[i], -1f, 1f);
-            output[i] = (short)Math.Round(clamped * short.MaxValue);
+            if (buffer is null || buffer.Length < count)
+            {
+                var replacement = ArrayPool<T>.Shared.Rent(count);
+                if (buffer is not null) ArrayPool<T>.Shared.Return(buffer, clearArray: true);
+                buffer = replacement;
+            }
+            return buffer.AsSpan(0, count);
         }
 
-        return pcm;
+        public void Dispose()
+        {
+            if (_samples is not null) ArrayPool<float>.Shared.Return(_samples, clearArray: true);
+            if (_pcm is not null) ArrayPool<byte>.Shared.Return(_pcm, clearArray: true);
+            _samples = null;
+            _pcm = null;
+        }
     }
 
-    public async Task StopAsync()
+    public Task StopAsync()
     {
-        var lifetime = Interlocked.Exchange(ref _lifetime, null);
-        lifetime?.Cancel();
-        if (_captureLoop is not null)
-        {
-            try { await _captureLoop.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-            _captureLoop = null;
-        }
-
-        _audioClient?.Stop();
-
-        ReleaseComObject(ref _captureClient);
-        ReleaseComObject(ref _audioClient);
-        lifetime?.Dispose();
+        CaptureRun? run;
+        lock (_stateLock) run = _run;
+        return run is null ? Task.CompletedTask : StopRunAsync(run);
     }
 
-    private static void ReleaseComObject<T>(ref T? value) where T : class
+    private async Task StopRunAsync(CaptureRun run)
     {
-        if (value is not null && Marshal.IsComObject(value))
+        lock (_stateLock)
         {
-            Marshal.FinalReleaseComObject(value);
+            if (!ReferenceEquals(_run, run)) return;
+            run.Lifetime.Cancel();
         }
-        value = null;
+        await run.Finished.Task.ConfigureAwait(false);
+        lock (_stateLock)
+        {
+            if (!ReferenceEquals(_run, run)) return;
+            _run = null;
+            run.Lifetime.Dispose();
+        }
     }
 
-    public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+    public async ValueTask DisposeAsync()
+    {
+        lock (_stateLock) _disposed = true;
+        await StopAsync().ConfigureAwait(false);
+    }
+
+    private sealed class CaptureRun
+    {
+        internal CaptureRun(CancellationToken cancellationToken)
+        {
+            Lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Token = Lifetime.Token;
+        }
+
+        internal CancellationTokenSource Lifetime { get; }
+        internal CancellationToken Token { get; }
+        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<Exception?> Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 2)]

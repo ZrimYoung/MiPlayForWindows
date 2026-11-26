@@ -1,0 +1,280 @@
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using DLNACast.Core.Abstractions;
+using DLNACast.Core.MiPlay;
+using DLNACast.Core.Models;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Windowing;
+using WinRT.Interop;
+using MiPlay.Desktop;
+using MiPlay.Desktop.Services;
+using MiPlay.Windows.ViewModels;
+using global::Windows.Graphics.Imaging;
+using global::Windows.Storage;
+using global::Windows.Storage.Streams;
+
+namespace MiPlay.Windows.Validation;
+
+/// <summary>Explicit opt-in native UI regression: synthetic devices, no sockets or audio capture.</summary>
+internal static class WindowsUiValidation
+{
+    private static readonly List<PreviewSession> Sessions = [];
+    private static readonly List<string> Checks = [];
+    private static NoAudioPlatform? audio;
+
+    internal static DesktopController CreateController(out IDesktopAudioPlatform platform, out DesktopStore store)
+    {
+        var directory = Path.Combine(Path.GetDirectoryName(Program.ValidationReport!)!, "profiles", Guid.NewGuid().ToString("N"));
+        platform = audio = new NoAudioPlatform();
+        store = new DesktopStore(directory);
+        return new DesktopController(platform, new PreviewDiscovery(), store,
+            () => { var session = new PreviewSession(); Sessions.Add(session); return session; }, () => "synthetic-test-encoder");
+    }
+
+    internal static async Task RunAsync(MainWindow window, WindowsViewModel vm, DesktopController controller,
+        string report, Func<Task> exit)
+    {
+        string? failure = null;
+        try
+        {
+            await controller.RefreshAsync();
+            await Until(() => vm.Items.Count == 2);
+            await Until(() => window.RootElement.IsLoaded && window.RootElement.ActualWidth > 0);
+            window.RootElement.UpdateLayout();
+            Check(vm.Items.Count(i => i.IsGroup) == 1, "原生组合合并为一行，单台音箱单独显示");
+            Check(!controller.Snapshot.Speakers.Any(c => c.Selected), "启动不自动投放");
+            await Until(() => Find<Button>(window.RootElement).Any(b => b.Name == "SpeakerToggle" && b.DataContext is SpeakerItemViewModel { IsGroup: true }));
+            var button = Find<Button>(window.RootElement).First(b => b.Name == "SpeakerToggle" && b.DataContext is SpeakerItemViewModel { IsGroup: true });
+            Check(button.Command is not null && button.Command.CanExecute(null), "真实 WinUI 按钮绑定可用");
+            button.Command!.Execute(null);
+            await Until(() => controller.Snapshot.Speakers.Count(c => c.Selected) == 2 && Sessions.Count == 2);
+            await Until(() => vm.Items.First(i => i.IsGroup).HasControls);
+            window.RootElement.UpdateLayout();
+            Check(Sessions.All(s => s.Request is not null), "选择组合启动两个模拟会话");
+            var source = (ComboBox)window.RootElement.FindName("AudioSourceCombo");
+            Check(!source.IsEnabled && Sessions.All(s => s.Request?.Selection is CaptureSelection.SystemMix),
+                "默认投放系统声音，投放期间锁定音频来源");
+            var volume = Find<Slider>(window.RootElement).First(s => s.Name == "VolumeSlider" && s.DataContext is SpeakerItemViewModel { IsGroup: true });
+            volume.Value = 41;
+            await Until(() => controller.Snapshot.Speakers.Where(c => c.GroupId == "stereo").All(c => c.Volume == 41));
+            Check(Sessions.All(s => s.ReceiverVolume == 41), "真实音量滑块双向绑定并联动组合");
+            var expander = Find<Expander>(window.RootElement).First(e => e.DataContext is SpeakerItemViewModel { IsGroup: true });
+            expander.IsExpanded = true;
+            window.RootElement.UpdateLayout();
+            await Task.Delay(120);
+            var delay = Find<Slider>(window.RootElement).First(s => s.Name == "DelaySlider" && s.DataContext is SpeakerItemViewModel { IsGroup: true });
+            delay.Value = 500;
+            await Until(() => controller.Snapshot.Speakers.Where(c => c.GroupId == "stereo").All(c => c.DelayMilliseconds == 500));
+            await Until(() => Sessions.All(s => s.Delay == 500));
+            Check(Sessions.Count == 2 && Sessions.All(s => !s.Disposed), "延迟热更新保留原会话");
+            await SaveImageAsync(window.RootElement, Path.ChangeExtension(report, ".png"));
+            var settings = window.OpenSettings();
+            await Until(() => settings.RootElement.IsLoaded && settings.RootElement.ActualWidth > 0);
+            settings.RootElement.UpdateLayout();
+            Check(window.RootElement.FindName("AudioQualityCombo") is null && settings.AppWindow.Id != window.AppWindow.Id,
+                "投放设置位于独立原生窗口，主面板不混入设置表单");
+            var diagnostics = (TextBlock)settings.RootElement.FindName("LiveAudioDiagnostics");
+            Check(diagnostics.Text.Contains("断帧 2") && diagnostics.Text.Contains("排队 3 帧") &&
+                diagnostics.Text.Contains("接收端回报 480 ms"), "实时诊断分别显示采集、发送和接收反馈");
+            var quality = (ComboBox)settings.RootElement.FindName("AudioQualityCombo");
+            quality.SelectedIndex = 1;
+            await Until(() => controller.Snapshot.AudioBitRate == 320000 && !controller.Snapshot.Speakers.Any(c => c.Selected));
+            await Until(() => !vm.Items.Any(i => i.Selected));
+            Check(Sessions.All(s => s.Disposed), "音质控件切换停止旧会话");
+            var synchronized = (ToggleSwitch)settings.RootElement.FindName("SyncToggle");
+            synchronized.IsOn = false;
+            await Until(() => !controller.Snapshot.SynchronizedPlayback);
+            Check(!vm.SynchronizedPlayback, "同步开关双向绑定");
+            var mute = (ToggleSwitch)settings.RootElement.FindName("MuteToggle");
+            mute.IsOn = true;
+            await Until(() => controller.Snapshot.MuteLocalOutput);
+            Check(mute.IsEnabled && vm.MuteLocalOutput, "独立设置中的仅音箱播放开关同步到控制器");
+            await SaveImageAsync(settings.RootElement, SettingsScreenshot(report));
+            var settingsClosed = false;
+            settings.Closed += (_, _) => settingsClosed = true;
+            settings.Close();
+            await Until(() => settingsClosed);
+            var reopenedSettings = window.OpenSettings();
+            await Until(() => reopenedSettings.RootElement.IsLoaded);
+            Check(!ReferenceEquals(settings, reopenedSettings) && vm.AudioQualityIndex == 1 && vm.MuteLocalOutput,
+                "关闭及重开设置保留已保存选项，主窗口继续运行");
+            window.ShowAndActivate();
+            source.IsDropDownOpen = true;
+            await Until(() => source.Items.Count == 2);
+            source.IsDropDownOpen = false;
+            source.SelectedIndex = 1;
+            await Until(() => controller.Snapshot.AudioSource?.ProcessId == 42);
+            Check(!((ToggleSwitch)reopenedSettings.RootElement.FindName("MuteToggle")).IsEnabled && vm.MuteLocalOutput,
+                "下拉列表刷新音频会话，单应用投放保留但不应用系统静音设置");
+            reopenedSettings.Close();
+            var single = Find<Button>(window.RootElement).First(b => b.Name == "SpeakerToggle" && b.DataContext is SpeakerItemViewModel { IsGroup: false });
+            single.Command!.Execute(null);
+            await Until(() => controller.Snapshot.Speakers.Any(c => c.Id == "single" && c.Selected) && Sessions.Count == 3);
+            Check(Sessions.Last().Request!.AudioBitRate == 320000, "新会话使用已保存音质");
+            Check(Sessions.Last().Request?.Selection is CaptureSelection.Process { ProcessId: 42, IncludeChildren: true },
+                "应用选项启动对应进程树的投放");
+            await Until(() => vm.StopCommand.CanExecute(null));
+            var stop = (Button)window.RootElement.FindName("StopAllButton");
+            stop.Command!.Execute(null);
+            await Until(() => !controller.Snapshot.Speakers.Any(c => c.Selected));
+            await Until(() => !vm.Items.Any(i => i.Selected));
+            Check(Sessions.All(s => s.Disposed), "全部停止释放模拟会话");
+            await Until(() => source.IsEnabled);
+            source.SelectedIndex = 0;
+            await Until(() => controller.Snapshot.AudioSource is null);
+            Check(vm.CanMuteLocalOutput && vm.MuteLocalOutput, "切回系统声音恢复原静音设置");
+            var routeSettings = window.OpenSettings();
+            await Until(() => routeSettings.RootElement.IsLoaded);
+            var routeMode = (ComboBox)routeSettings.RootElement.FindName("AudioRouteModeCombo");
+            routeMode.SelectedIndex = 1;
+            await Until(() => vm.VirtualRouteEndpoints.Count == 2);
+            Check(controller.Snapshot.AudioRoute.Mode == DesktopAudioRouteMode.Direct,
+                "切换选项草稿不会改变已保存的采集方式");
+            var virtualEndpoint = (ComboBox)routeSettings.RootElement.FindName("VirtualAudioRouteEndpointCombo");
+            virtualEndpoint.SelectedItem = vm.VirtualRouteEndpoints.Single(device => device.Id == "virtual-test");
+            var saveRoute = (Button)routeSettings.RootElement.FindName("SaveAudioRouteButton");
+            await Until(() => saveRoute.Command.CanExecute(null));
+            saveRoute.Command.Execute(null);
+            await Until(() => controller.Snapshot.AudioRoute is { Mode: DesktopAudioRouteMode.Virtual, VirtualEndpointId: "virtual-test" });
+            await Until(() => !source.IsEnabled);
+            Check(vm.CanMuteLocalOutput, "虚拟声卡模式待机时可设置本机监听");
+            single.Command.Execute(null);
+            await Until(() => Sessions.Count == 4 && Sessions.Last().Request is not null);
+            Check(Sessions.Last().Request?.Selection is CaptureSelection.VirtualSystemMix { EndpointId: "virtual-test" },
+                "虚拟模式投放固定到所选端点");
+            await Until(() => !routeMode.IsEnabled && !vm.CanMuteLocalOutput);
+            await Until(() => vm.StopCommand.CanExecute(null));
+            stop.Command!.Execute(null);
+            await Until(() => routeMode.IsEnabled);
+            routeMode.SelectedIndex = 0;
+            await Until(() => saveRoute.Command.CanExecute(null));
+            saveRoute.Command.Execute(null);
+            await Until(() => controller.Snapshot.AudioRoute.Mode == DesktopAudioRouteMode.Direct && source.IsEnabled);
+            Check(controller.Snapshot.AudioRoute.VirtualEndpointId == "virtual-test",
+                "切回直接采集后保留虚拟设备选项");
+            routeSettings.Close();
+            Check(audio!.CaptureCalls == 0 && !vm.HasError, "全程未采集音频且无界面错误");
+            PostMessage(WindowNative.GetWindowHandle(window), 0x0010, 0, 0);
+            await Until(() => !window.AppWindow.IsVisible);
+            Check(true, "关闭窗口隐藏到原生通知区，进程保持运行");
+            window.ShowAndActivate();
+            await Until(() => window.AppWindow.IsVisible);
+            if (window.AppWindow.Presenter is OverlappedPresenter presenter)
+            {
+                presenter.Minimize();
+                window.ShowAndActivate();
+                await Until(() => presenter.State != OverlappedPresenterState.Minimized);
+                Check(true, "通知区恢复可重新显示最小化窗口");
+            }
+        }
+        catch (Exception e) { failure = e.ToString(); Environment.ExitCode = 1; }
+        finally
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(report)!);
+            await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new
+            {
+                passed = failure is null, checks = Checks, failure,
+                captureCalls = audio?.CaptureCalls, syntheticSessions = Sessions.Count,
+                screenshot = Path.ChangeExtension(report, ".png"), settingsScreenshot = SettingsScreenshot(report)
+            }, new JsonSerializerOptions { WriteIndented = true }));
+            await exit();
+        }
+    }
+    private static string SettingsScreenshot(string report) => Path.Combine(Path.GetDirectoryName(report)!,
+        Path.GetFileNameWithoutExtension(report) + "-settings.png");
+
+    private static void Check(bool value, string message)
+    {
+        if (!value) throw new InvalidOperationException(message);
+        Checks.Add(message);
+    }
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(nint handle, uint message, nint wParam, nint lParam);
+    private static async Task Until(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        while (!condition()) await Task.Delay(25, timeout.Token);
+    }
+    private static IEnumerable<T> Find<T>(DependencyObject root) where T : DependencyObject
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T value) yield return value;
+            foreach (var descendant in Find<T>(child)) yield return descendant;
+        }
+    }
+    private static async Task SaveImageAsync(FrameworkElement root, string path)
+    {
+        var bitmap = new RenderTargetBitmap();
+        await bitmap.RenderAsync(root);
+        var buffer = await bitmap.GetPixelsAsync();
+        var pixels = new byte[buffer.Length];
+        using (var reader = DataReader.FromBuffer(buffer)) reader.ReadBytes(pixels);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var folder = await StorageFolder.GetFolderFromPathAsync(Path.GetDirectoryName(path)!);
+        var file = await folder.CreateFileAsync(Path.GetFileName(path), CreationCollisionOption.ReplaceExisting);
+        using var stream = await file.OpenAsync(FileAccessMode.ReadWrite);
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+            (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, pixels);
+        await encoder.FlushAsync();
+    }
+    private sealed class PreviewDiscovery : ISpeakerDiscovery
+    {
+        public Task<IReadOnlyList<Speaker>> SearchAsync(CancellationToken token)
+        {
+            var uri = new Uri("http://192.0.2.1:8899/");
+            var endpoint = new UpnpServiceEndpoint("", uri, uri, uri);
+            Speaker Make(string id, string name, SpeakerIdentity? identity = null) => new(id, name, "模拟设备",
+                new(id, name, "Xiaomi", "", IPAddress.Parse("192.0.2.1"), uri, endpoint, endpoint, endpoint, ""), identity);
+            return Task.FromResult<IReadOnlyList<Speaker>>([
+                Make("left", "客厅左", new("客厅左", "Art", "stereo", "客厅立体声", "left", true)),
+                Make("right", "客厅右", new("客厅右", "Art", "stereo", "客厅立体声", "right", false)),
+                Make("single", "书房音箱")]);
+        }
+    }
+    private sealed class NoAudioPlatform : IDesktopAudioPlatform
+    {
+        public int CaptureCalls;
+        public bool SupportsLocalMute => true;
+        public bool SupportsVirtualAudioRoute => true;
+        public event EventHandler? Suspending { add { } remove { } }
+        public AudioSourceItem GetDefaultOutputDevice() => new("test", "测试输出");
+        public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [GetDefaultOutputDevice(), new("virtual-test", "模拟虚拟声卡")];
+        public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [new("42", "模拟播放器", 42)];
+        public IAudioCaptureSource CreateCapture(CaptureSelection selection)
+        { CaptureCalls++; throw new InvalidOperationException("UI validation must never capture audio."); }
+        public IMediaPacingClock CreateMediaClock() => new MonotonicMediaPacingClock();
+        public void Dispose() { }
+    }
+    private sealed class PreviewSession : ICastSession
+    {
+        public bool Disposed;
+        public int Delay;
+        public MiPlaySystemAudioRequest? Request;
+        public int? ReceiverVolume { get; private set; } = 25;
+        public MiPlayCastDiagnostics Diagnostics { get; private set; } = new(MiPlayCastState.Idle, "");
+        public event EventHandler<MiPlayCastDiagnostics>? DiagnosticsChanged;
+        public Task StartAsync(MiPlaySystemAudioRequest request, CancellationToken token)
+        {
+            Request = request;
+            Diagnostics = new(MiPlayCastState.Streaming, "模拟投放",
+                AccessUnits: 50, BufferedAccessUnits: 3,
+                CaptureDiscontinuities: 2, CaptureBuffer: new(20, 0, 1),
+                ReceiverReportedLatencyMilliseconds: 480, ReceiverReportAgeMilliseconds: 15);
+            DiagnosticsChanged?.Invoke(this, Diagnostics);
+            return Task.CompletedTask;
+        }
+        public Task StopAsync() => Task.CompletedTask;
+        public Task SetVolumeAsync(int volume, CancellationToken token) { ReceiverVolume = volume; return Task.CompletedTask; }
+        public Task SetDelayAsync(int milliseconds, CancellationToken token) { Delay = milliseconds; return Task.CompletedTask; }
+        public Task SetCaptureAsync(CaptureSelection selection, CancellationToken token) => Task.CompletedTask;
+        public ValueTask DisposeAsync() { Disposed = true; return ValueTask.CompletedTask; }
+    }
+}

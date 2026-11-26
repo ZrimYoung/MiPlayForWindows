@@ -1,0 +1,23 @@
+MiPlay for Windows - Browser Receive dependencies
+
+Concentus 2.2.3 is distributed under its included BSD-style license.
+Source: https://github.com/lostromb/concentus
+
+QRCoder 1.9.0 is distributed under the MIT License.
+Source: https://github.com/Shane32/QRCoder/tree/9bfb5c881abce1ea64145ac14195929468c7fbdd
+
+datachannel.dll is distributed as MediaToolkit.WebRtc.Native.win-x64 0.24.6.1.
+Package: https://www.nuget.org/packages/MediaToolkit.WebRtc.Native.win-x64/0.24.6.1
+libdatachannel 0.24.6 is distributed under the Mozilla Public License, version 2.0.
+The source is available from https://github.com/paullouisageneau/libdatachannel/tree/v0.24.6
+The native package bundles the library and its native dependencies in a single DLL.
+
+libdatachannel includes or can use the following components. The files accompanying
+this notice reproduce their upstream license terms.
+
+libjuice: https://github.com/paullouisageneau/libjuice/tree/b89c792e3612faf2f12cf35bcc56857313a06be3
+libSRTP: https://github.com/cisco/libsrtp/tree/24b3bf8f19b6f5ab4cd2bcceb4f4064efca86fd5
+usrsctp: https://github.com/paullouisageneau/usrsctp/tree/fec583d54493f879d2ae44a743423bf8a04371ab
+Plog: https://github.com/SergiusTheBest/plog/tree/94899e0b926ac1b0f4750bfbd495167b4a6ae9ef
+nlohmann/json: https://github.com/nlohmann/json/tree/55f93686c01528224f448c19128836e7df245f72
+OpenSSL: https://github.com/openssl/openssl/tree/openssl-3.6.5

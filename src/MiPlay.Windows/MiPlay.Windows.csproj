@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.22000.0</SupportedOSPlatformVersion>
+    <TargetPlatformMinVersion>10.0.22000.0</TargetPlatformMinVersion>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <AssemblyName>MiPlay.Windows</AssemblyName>
+    <RootNamespace>MiPlay.Windows</RootNamespace>
+    <Version>0.5.12</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\DLNACast.App\Assets\MiPlay.ico</ApplicationIcon>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MiPlay.Core\MiPlay.Core.csproj" />
+    <ProjectReference Include="..\MiPlay.Platform.Windows\MiPlay.Platform.Windows.csproj" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Concentus" Version="2.2.3" />
+    <PackageReference Include="MediaToolkit.WebRtc.Native.win-x64" Version="0.24.6.1" />
+    <PackageReference Include="QRCoder" Version="1.9.0" />
+    <EmbeddedResource Include="Browser\Receiver\*" />
+    <Content Include="..\..\packaging\browser-licenses\*" Link="third-party\browser\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\DLNACast.App\Assets\MiPlay.ico" Link="Assets\MiPlay.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\DLNACast.App\Assets\MiPlayMark.png" Link="Assets\MiPlayMark.png" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

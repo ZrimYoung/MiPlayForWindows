@@ -2,14 +2,15 @@
 
 ## 本 fork：Windows / macOS 桌面测试版
 
-0.4 支持点选多台妙播音箱，逐台保存音量与播放延迟，并持续发现局域网设备。
-Mac 使用 SwiftUI 原生界面与菜单栏；Windows 使用 Avalonia 设备卡片。Mac 提供“仅音箱播放（实验）”。
-MiPlay 共享协议核心继续使用 C#，旧版 WinUI 程序保留作回归对照。
+0.5 支持点选多台妙播音箱，逐台保存音量与播放延迟，并持续发现局域网设备。
+Mac 使用 SwiftUI 原生界面与菜单栏；Windows 使用 WinUI 3 原生设备面板及独立设置窗口。两端均提供“仅音箱播放（实验）”，新版 Windows 无需虚拟音频驱动。
+MiPlay 共享协议核心继续使用 C#；旧版 WinUI 程序和 Avalonia 界面保留作回归对照。
 
 - 开发与打包：[desktop-development.md](docs/desktop-development.md)
 - 验证边界和目标设备：[desktop-validation.md](docs/desktop-validation.md)
 - Mac 原生测试包：`python3 scripts/package-desktop.py macos`
-- Windows 界面入口：`dotnet run --project src/MiPlay.Desktop/MiPlay.Desktop.csproj`
+- Windows WinUI 3 入口：`dotnet run --project src/MiPlay.Windows/MiPlay.Windows.csproj -p:Platform=x64`
+- Windows 构建要求：Windows 11 x64、.NET 10 SDK；本地 ZIP 包包含 .NET 与 Windows App SDK，无需安装 MSIX 或证书。
 
 当前为个人测试版本。用户已反馈上一版可听，详细型号／固件尚待登记；本次多音箱、延迟与静音的实际效果仍需真机验证。
 上游主程序复用授权待确认，本 fork 未自行添加覆盖继承代码的许可证。

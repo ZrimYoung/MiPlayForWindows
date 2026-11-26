@@ -1126,7 +1126,10 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 if (accessUnitIndex % 25 == 0)
                 {
                     var signal = meter.SnapshotAndReset();
-                    var receiverLatency = receiverLatencyTelemetry.Latest;
+                    var (receiverLatency, receiverReportAge) = receiverLatencyTelemetry.Read();
+                    var captureHealth = capture.Health;
+                    var captureBufferHealth = captureHealth.Buffer ?? sharedAudioSession?.CaptureBufferHealth ??
+                        new CaptureBufferHealth(pcmBuffer.BufferedMilliseconds, pcmBuffer.Overruns, pcmBuffer.Underruns);
                     string? protocolEvidence = null;
                     if (accessUnitIndex == 0)
                     {
@@ -1145,7 +1148,6 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                     }
                     else if (accessUnitIndex % 250 == 0)
                     {
-                        var captureHealth = capture.Health;
                         protocolEvidence =
                             $"pcmSignal route={request.ChannelRoute},capturePackets={captureHealth.PacketCount}," +
                             $"captureLastAudible={captureHealth.LastAudiblePacketAt?.ToString("O") ?? "none"}," +
@@ -1223,7 +1225,11 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                         ContainsAudiblePcm: signal.ContainsAudibleSignal,
                         EncoderPendingInputFrames: sharedSubscription?.EncoderPendingInputFrames ?? 0,
                         EncoderBufferedAccessUnits: sharedSubscription?.EncoderBufferedAccessUnits ?? 0,
-                        PrePlayDiscardedAccessUnits: sharedSubscription?.PrePlayDiscardedAccessUnits ?? 0));
+                        PrePlayDiscardedAccessUnits: sharedSubscription?.PrePlayDiscardedAccessUnits ?? 0,
+                        CaptureDiscontinuities: sharedSubscription?.CaptureDiscontinuityCount ?? captureRecovery.DiscontinuityCount,
+                        CaptureRecoverySilenceFrames: sharedSubscription?.RecoverySilenceFrameCount ?? captureRecovery.ReplacedSilenceFrameCount,
+                        ReceiverReportAgeMilliseconds: receiverReportAge,
+                        CaptureBuffer: captureBufferHealth));
                     minimumMediaSendGapMilliseconds = double.PositiveInfinity;
                     maximumMediaSendGapMilliseconds = 0;
                     lateMediaSends = 0;

@@ -33,13 +33,19 @@ jobs:
           "MIPLAY_TEST_FFMPEG=$($lines[-1])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Portable protocol, lifecycle and actual AAC tests
         run: dotnet test tests/MiPlay.Tests/MiPlay.Tests.csproj -c Release --logger "trx;LogFileName=portable.trx"
+      - name: Windows WinUI 3 application build
+        if: runner.os == 'Windows'
+        run: dotnet build src/MiPlay.Windows/MiPlay.Windows.csproj -c Release -p:Platform=x64 -p:WindowsAppSDKSelfContained=true
+      - name: Windows mute ownership and capture cleanup without real audio
+        if: runner.os == 'Windows'
+        run: dotnet test tests/MiPlay.Windows.Audio.Tests/MiPlay.Windows.Audio.Tests.csproj -c Release --logger "trx;LogFileName=windows-audio.trx"
       - name: Original Windows application build
         if: runner.os == 'Windows'
         run: dotnet build src/DLNACast.App/DLNACast.App.csproj -c Release -p:Platform=x64
       - name: Original Windows regressions
         if: runner.os == 'Windows'
         run: dotnet test tests/DLNACast.Tests/DLNACast.Tests.csproj -c Release -p:Platform=x64 --filter "FullyQualifiedName!~WindowsAudioPolicyTests" --logger "trx;LogFileName=legacy-windows.trx"
-      - name: Desktop UI bindings
+      - name: Legacy Avalonia UI bindings
         run: dotnet test tests/MiPlay.Desktop.Tests/MiPlay.Desktop.Tests.csproj -c Release --logger "trx;LogFileName=desktop-ui.trx"
       - name: Native resampler tests
         if: runner.os == 'macOS'
@@ -51,7 +57,7 @@ jobs:
         run: python scripts/package-desktop.py ${{ matrix.platform }}
       - name: Native Mac service lifecycle without audio capture
         if: runner.os == 'macOS'
-        run: python tests/smoke-desktop-engine.py "artifacts/desktop/0.5.11/osx-arm64/MiPlay Desktop.app/Contents/MacOS/MiPlay.Engine"
+        run: python tests/smoke-desktop-engine.py "artifacts/desktop/0.5.12/osx-arm64/MiPlay Desktop.app/Contents/MacOS/MiPlay.Engine"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

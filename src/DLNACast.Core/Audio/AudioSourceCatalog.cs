@@ -2,10 +2,11 @@ using System.Diagnostics;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Models;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 
 namespace DLNACast.Core.Audio;
 
-public sealed class AudioSourceCatalog : IAudioSourceCatalog
+public sealed class AudioSourceCatalog(bool activeSessionsOnly = false) : IAudioSourceCatalog
 {
     public AudioSourceItem GetDefaultOutputDevice()
     {
@@ -42,7 +43,10 @@ public sealed class AudioSourceCatalog : IAudioSourceCatalog
                 var displayName = string.IsNullOrWhiteSpace(title)
                     ? process.ProcessName
                     : $"{title} ({process.ProcessName})";
-                candidates.Add(new AudioSourceItem(process.Id.ToString(), displayName, process.Id));
+                candidates.Add(new AudioSourceItem(process.Id.ToString(), displayName, process.Id)
+                {
+                    ProcessStartedAt = activeSessionsOnly ? process.StartTime.ToUniversalTime() : null
+                });
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
             {
@@ -63,18 +67,21 @@ public sealed class AudioSourceCatalog : IAudioSourceCatalog
         _ => throw new ArgumentOutOfRangeException(nameof(selection))
     };
 
-    private static IReadOnlySet<int> GetActiveAudioProcessIds()
+    private IReadOnlySet<int> GetActiveAudioProcessIds()
     {
         var result = new HashSet<int>();
         using var enumerator = new MMDeviceEnumerator();
         foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
         {
+            using var endpoint = device;
             try
             {
-                var sessions = device.AudioSessionManager.Sessions;
+                var sessions = endpoint.AudioSessionManager.Sessions;
                 for (var i = 0; i < sessions.Count; i++)
                 {
-                    var processId = (int)sessions[i].GetProcessID;
+                    using var session = sessions[i];
+                    if (activeSessionsOnly && session.State != AudioSessionState.AudioSessionStateActive) continue;
+                    var processId = (int)session.GetProcessID;
                     if (processId > 0)
                     {
                         result.Add(processId);

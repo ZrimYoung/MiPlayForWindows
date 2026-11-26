@@ -1,0 +1,115 @@
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using MiPlay.Desktop;
+using MiPlay.Desktop.Services;
+using MiPlay.Platform.Windows;
+using MiPlay.Windows.ViewModels;
+using WinRT.Interop;
+
+namespace MiPlay.Windows;
+
+public partial class App : Application
+{
+    private IDesktopAudioPlatform? platform;
+    private DesktopStore? store;
+    private WindowsViewModel? viewModel;
+    private MainWindow? window;
+    private SettingsWindow? settingsWindow;
+    private TrayIconService? tray;
+    private TrayMenuWindow? trayMenu;
+    private Task? exitTask;
+    internal bool IsExiting { get; private set; }
+    internal bool HasTray => tray is not null;
+
+    public App()
+    {
+        InitializeComponent();
+        UnhandledException += (_, e) => store?.Log("unhandled", e.Exception.ToString());
+    }
+
+    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    {
+        try
+        {
+            DesktopController controller;
+            if (Program.ValidationReport is not null)
+            {
+                controller = Validation.WindowsUiValidation.CreateController(out platform, out store);
+            }
+            else
+            {
+                store = new DesktopStore(Environment.GetEnvironmentVariable("MIPLAY_PROFILE_DIRECTORY"));
+                platform = new WindowsAudioPlatform();
+                controller = new DesktopController(platform, new SpeakerDiscovery(), store);
+            }
+            viewModel = new WindowsViewModel(controller, DispatcherQueue.GetForCurrentThread());
+            window = new MainWindow(viewModel, this);
+            // Use the same native tray and closing path in explicit UI validation.
+            {
+                try
+                {
+                    trayMenu = new TrayMenuWindow(window.ShowAndActivate, viewModel.StopAsync, ExitAsync, () => ShowSettings());
+                    tray = new TrayIconService(WindowNative.GetWindowHandle(window),
+                        (_, _) => window.ShowAndActivate(), (x, y) => trayMenu.ShowAt(x, y));
+                }
+                catch (Exception e)
+                {
+                    store.Log("tray", e.Message);
+                    trayMenu?.Close(); trayMenu = null;
+                    window.ShowNotice("通知区图标不可用，关闭窗口时将退出应用。");
+                }
+            }
+            window.Activate();
+            store.Log("startup", "WinUI 3 window activated");
+            if (Program.ValidationReport is { } report)
+                _ = Validation.WindowsUiValidation.RunAsync(window, viewModel, controller, report, ExitAsync);
+            else viewModel.StartDiscovery();
+        }
+        catch (Exception e)
+        {
+            store?.Log("startup", e.ToString());
+            var error = new Window { Title = "MiPlay — 启动失败" };
+            error.Content = new Microsoft.UI.Xaml.Controls.TextBlock
+            {
+                Text = $"无法启动 MiPlay。\n{e.Message}", Margin = new Thickness(24),
+                TextWrapping = TextWrapping.Wrap
+            };
+            error.Closed += (_, _) => { platform?.Dispose(); Exit(); };
+            error.Activate();
+        }
+    }
+
+    internal Task ExitAsync() => exitTask ??= ExitCoreAsync();
+
+    internal SettingsWindow ShowSettings()
+    {
+        if (settingsWindow is null)
+        {
+            settingsWindow = new SettingsWindow(viewModel!);
+            settingsWindow.Closed += (_, _) => settingsWindow = null;
+        }
+        settingsWindow.ShowAndActivate();
+        return settingsWindow;
+    }
+
+    private async Task ExitCoreAsync()
+    {
+        IsExiting = true;
+        try
+        {
+            try { await DisposeBrowserBroadcastAsync(); }
+            catch (Exception e) { store?.Log("browser-shutdown", e.Message); }
+            if (viewModel is not null) await viewModel.DisposeAsync();
+        }
+        catch (Exception e) { store?.Log("shutdown", e.Message); }
+        finally
+        {
+            platform?.Dispose();
+            tray?.Dispose();
+            trayMenu?.Close();
+            settingsWindow?.Close();
+            window?.Close();
+            Exit();
+        }
+    }
+}

@@ -13,17 +13,42 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.5.11"
+VERSION = "0.5.12"
 
 
 def run(*args):
     subprocess.run([str(a) for a in args], cwd=ROOT, check=True)
 
 
+def reset_artifact_directory(path, artifacts):
+    resolved = path.resolve()
+    if not resolved.is_relative_to(artifacts.resolve()) or resolved == artifacts.resolve():
+        raise ValueError(f"Refusing to clean a path outside the artifact directory: {resolved}")
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+
+
+def copy_winui_resources(build_output, output):
+    # Unpackaged WinUI publish can omit the app PRI/XBF payload. Preserve the
+    # normal build's application resources beside the published executable.
+    pri = build_output / "MiPlay.Windows.pri"
+    xbf_files = list(build_output.rglob("*.xbf"))
+    if not pri.is_file() or not xbf_files:
+        raise RuntimeError("The Windows build did not produce the WinUI application PRI/XBF resources")
+    shutil.copy2(pri, output / pri.name)
+    for path in xbf_files:
+        destination = output / path.relative_to(build_output)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("platform", choices=["macos", "windows"])
     args = parser.parse_args()
+    if args.platform == "windows" and sys.platform != "win32":
+        parser.error("The WinUI 3 Windows package must be built on Windows with the .NET 10 SDK")
     spec = importlib.util.spec_from_file_location("ffmpeg_dependency", ROOT / "scripts/prepare-desktop-ffmpeg.py")
     dependency = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dependency)
@@ -31,8 +56,7 @@ def main():
     rid = "osx-arm64" if args.platform == "macos" else "win-x64"
     artifacts = ROOT / "artifacts/desktop"
     stage = artifacts / VERSION / rid
-    if stage.exists():
-        shutil.rmtree(stage)
+    reset_artifact_directory(stage, artifacts)
     if args.platform == "macos":
         app = stage / "MiPlay Desktop.app"
         output = app / "Contents/MacOS"
@@ -42,16 +66,25 @@ def main():
         output = stage / "MiPlayDesktop"
         resources = output
     output.mkdir(parents=True)
-    publish = [os.environ.get("MIPLAY_DOTNET", "dotnet"), "publish", ("src/MiPlay.Engine/MiPlay.Engine.csproj" if args.platform == "macos" else "src/MiPlay.Desktop/MiPlay.Desktop.csproj"),
+    dotnet = os.environ.get("MIPLAY_DOTNET", "dotnet")
+    project = "src/MiPlay.Engine/MiPlay.Engine.csproj" if args.platform == "macos" else "src/MiPlay.Windows/MiPlay.Windows.csproj"
+    publish = [dotnet, "publish", project,
                "-c", "Release", "-r", rid, "--self-contained", "true", "-o", str(output), "-m:1", "-p:UseSharedCompilation=false", f"-p:Version={VERSION}"]
     if args.platform == "windows":
-        publish.append("-p:DesktopPlatform=Windows")
+        build_output = artifacts / "build" / VERSION / rid
+        reset_artifact_directory(build_output, artifacts)
+        windows_properties = ["-p:Platform=x64", "-p:WindowsAppSDKSelfContained=true",
+                              "-p:PublishSingleFile=false", "-p:DebugType=None", "-p:DebugSymbols=false"]
+        run(dotnet, "build", project, "-c", "Release", "-r", rid, "--self-contained", "true",
+            "-o", build_output, "-m:1", "-p:UseSharedCompilation=false", f"-p:Version={VERSION}", *windows_properties)
+        publish += windows_properties
     else:
         # Keep managed PE assemblies inside the apphost rather than treating
         # loose .dll files in Contents/MacOS as unsigned nested native code.
         publish += ["-p:PublishSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=false", "-p:DebugType=None"]
     run(*publish)
     if args.platform == "windows":
+        copy_winui_resources(build_output, output)
         for binary in ffmpeg.parent.iterdir():
             if binary.name == "ffmpeg.exe" or binary.suffix.lower() == ".dll":
                 shutil.copy2(binary, output / binary.name)
@@ -62,7 +95,7 @@ def main():
         if sys.platform == "win32":
             encoders = subprocess.check_output([str(output / "ffmpeg.exe"), "-hide_banner", "-encoders"], text=True)
             if "aac_mf" not in encoders: raise RuntimeError("Packaged Windows FFmpeg does not provide aac_mf")
-            run(output / "MiPlay.Desktop.exe", "--self-check")
+            run(output / "MiPlay.Windows.exe", "--self-check")
     else:
         run("bash", "native/macos/build.sh", output)
         run("bash", "native/macos/build-app.sh", output)

@@ -6,9 +6,13 @@ public sealed record CaptureHealth(
     DateTimeOffset? LastAudiblePacketAt,
     long PacketCount)
 {
+    public CaptureBufferHealth? Buffer { get; init; }
+
     public bool IsContinuouslySilent(TimeSpan duration, DateTimeOffset? now = null)
     {
         var reference = LastAudiblePacketAt ?? StartedAt;
         return (now ?? DateTimeOffset.UtcNow) - reference >= duration;
     }
 }
+
+public sealed record CaptureBufferHealth(int BufferedMilliseconds, long Overruns, long Underruns);

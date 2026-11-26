@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 
 namespace DLNACast.Core.MiPlay;
@@ -13,9 +14,17 @@ internal sealed record MiPlayReceiverLatencyTelemetrySample(
 /// </summary>
 internal sealed class MiPlayReceiverLatencyTelemetry
 {
-    private MiPlayReceiverLatencyTelemetrySample? latest;
+    private Observation? latest;
 
-    public MiPlayReceiverLatencyTelemetrySample? Latest => Volatile.Read(ref latest);
+    public MiPlayReceiverLatencyTelemetrySample? Latest => Read().Sample;
+
+    public (MiPlayReceiverLatencyTelemetrySample? Sample, double? AgeMilliseconds) Read()
+    {
+        var observation = Volatile.Read(ref latest);
+        return observation is null
+            ? (null, null)
+            : (observation.Sample, Stopwatch.GetElapsedTime(observation.ObservedAt).TotalMilliseconds);
+    }
 
     public bool TryObserve(MiPlayRtspWireMessage message)
     {
@@ -25,9 +34,11 @@ internal sealed class MiPlayReceiverLatencyTelemetry
             return false;
         }
 
-        Volatile.Write(ref latest, sample);
+        Volatile.Write(ref latest, new Observation(sample!, Stopwatch.GetTimestamp()));
         return true;
     }
+
+    private sealed record Observation(MiPlayReceiverLatencyTelemetrySample Sample, long ObservedAt);
 
     internal static bool TryParse(
         MiPlayRtspWireMessage message,

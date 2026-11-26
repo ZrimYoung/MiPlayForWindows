@@ -79,6 +79,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
 
     private PcmFrameBuffer SourceBuffer { get; }
     internal SwitchableAudioCaptureSource Capture { get; }
+    internal CaptureBufferHealth CaptureBufferHealth =>
+        new(SourceBuffer.BufferedMilliseconds, SourceBuffer.Overruns, SourceBuffer.Underruns);
     internal bool IsAvailable { get { lock (gate) return disposed == 0 && startupFailure is null; } }
     internal long PrePlayDiscardedAccessUnits => Interlocked.Read(ref prePlayDiscardedAccessUnits);
 

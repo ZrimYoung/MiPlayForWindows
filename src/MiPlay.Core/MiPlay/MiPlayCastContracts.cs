@@ -53,7 +53,11 @@ public sealed record MiPlayCastDiagnostics(
     bool? ContainsAudiblePcm = null,
     int EncoderPendingInputFrames = 0,
     int EncoderBufferedAccessUnits = 0,
-    long PrePlayDiscardedAccessUnits = 0);
+    long PrePlayDiscardedAccessUnits = 0,
+    long CaptureDiscontinuities = 0,
+    long CaptureRecoverySilenceFrames = 0,
+    double? ReceiverReportAgeMilliseconds = null,
+    CaptureBufferHealth? CaptureBuffer = null);
 
 public sealed record MiPlaySystemAudioRequest(
     RendererDevice Renderer,

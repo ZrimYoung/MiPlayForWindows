@@ -39,9 +39,12 @@ public sealed class CastService : IAsyncDisposable
         platform.Suspending += OnSuspending;
     }
 
-    public async Task StartAsync(Speaker speaker, CancellationToken token = default, int delayMilliseconds = 1000, int audioBitRate = MiPlayProtocolConstants.AacBitRate)
+    public async Task StartAsync(Speaker speaker, CancellationToken token = default, int delayMilliseconds = 1000,
+        int audioBitRate = MiPlayProtocolConstants.AacBitRate, CaptureSelection.Process? process = null,
+        CaptureSelection.VirtualSystemMix? virtualMix = null)
     {
         MiPlayAudioQuality.Validate(audioBitRate);
+        if (process is not null && virtualMix is not null) throw new ArgumentException("虚拟声卡模式用于系统声音投放。");
         if (delayMilliseconds is < 0 or > 2000) throw new ArgumentOutOfRangeException(nameof(delayMilliseconds));
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await gate.WaitAsync(token).ConfigureAwait(false);
@@ -52,7 +55,7 @@ public sealed class CastService : IAsyncDisposable
             lifetime?.Dispose();
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             desiredDelayMilliseconds = delayMilliseconds;
-            run = RunAsync(speaker, ready, lifetime.Token, audioBitRate);
+            run = RunAsync(speaker, ready, lifetime.Token, audioBitRate, (CaptureSelection?)process ?? virtualMix);
         }
         finally { gate.Release(); }
         await ready.Task.ConfigureAwait(false);
@@ -108,7 +111,8 @@ public sealed class CastService : IAsyncDisposable
                 Failure = volumeWarning is null ? DesktopFailure.None : DesktopFailure.VolumeControl });
     }
 
-    private async Task RunAsync(Speaker selected, TaskCompletionSource ready, CancellationToken token, int audioBitRate)
+    private async Task RunAsync(Speaker selected, TaskCompletionSource ready, CancellationToken token, int audioBitRate,
+        CaptureSelection? requestedSource)
     {
         var everStreamed = false;
         volumeWarning = null;
@@ -150,10 +154,17 @@ public sealed class CastService : IAsyncDisposable
                     try
                     {
                         active = session;
-                        var output = platform.GetDefaultOutputDevice();
+                        CaptureSelection selection;
+                        if (requestedSource is null)
+                        {
+                            var output = platform.GetDefaultOutputDevice();
+                            selection = new CaptureSelection.SystemMix(output.Id, output.DisplayName);
+                        }
+                        else selection = requestedSource;
                         attempt.CancelAfter(TimeSpan.FromSeconds(30));
-                        await session.StartAsync(new(selected.Renderer,
-                            new CaptureSelection.SystemMix(output.Id, output.DisplayName), path, PlaybackDelayMicroseconds: Volatile.Read(ref desiredDelayMilliseconds) * 1000, AudioBitRate: audioBitRate), attempt.Token).ConfigureAwait(false);
+                        await session.StartAsync(new(selected.Renderer, selection, path,
+                            PlaybackDelayMicroseconds: Volatile.Read(ref desiredDelayMilliseconds) * 1000,
+                            AudioBitRate: audioBitRate), attempt.Token).ConfigureAwait(false);
                         attempt.CancelAfter(Timeout.InfiniteTimeSpan);
                         token.ThrowIfCancellationRequested();
                         everStreamed = true;
@@ -161,7 +172,7 @@ public sealed class CastService : IAsyncDisposable
                         Publish(new(DesktopCastState.Casting, volumeWarning ?? $"正在投放到 {selected.Name}",
                             volumeWarning is null ? DesktopFailure.None : DesktopFailure.VolumeControl, session.Diagnostics));
                         ready.TrySetResult();
-                        monitor = MonitorDefaultOutputAsync(session, output.Id, attempt.Token);
+                        monitor = MonitorSessionAsync(session, (selection as CaptureSelection.SystemMix)?.EndpointId, attempt.Token);
                         var winner = await Task.WhenAny(ended.Task, monitor).ConfigureAwait(false);
                         if (winner == monitor) await monitor.ConfigureAwait(false);
                         terminalDiagnostics = await ended.Task.WaitAsync(attempt.Token).ConfigureAwait(false);
@@ -200,7 +211,7 @@ public sealed class CastService : IAsyncDisposable
         }
     }
 
-    private async Task MonitorDefaultOutputAsync(ICastSession session, string previous, CancellationToken token)
+    private async Task MonitorSessionAsync(ICastSession session, string? previous, CancellationToken token)
     {
         int? lastVolume = null;
         SpeakerIdentity? lastIdentity = null;
@@ -224,6 +235,7 @@ public sealed class CastService : IAsyncDisposable
                 lastIdentity = identity;
                 ReceiverIdentityObserved?.Invoke(this, identity);
             }
+            if (previous is null) continue;
             AudioSourceItem output;
             try { output = platform.GetDefaultOutputDevice(); }
             catch (Exception ex) { throw new AudioCaptureException("无法读取系统输出设备。", ex); }
@@ -239,10 +251,14 @@ public sealed class CastService : IAsyncDisposable
     {
         if (exception is MiPlayBootstrapClosedException) return DesktopFailure.Compatibility;
         if (diagnostic?.FailureKind == MiPlayCastFailureKind.ReceiverBusy) return DesktopFailure.Busy;
-        if (diagnostic?.FailureKind == MiPlayCastFailureKind.CaptureFailed) return DesktopFailure.Capture;
+        var causes = AudioCaptureException.EnumerateCauses(exception).ToArray();
+        if (diagnostic?.FailureKind == MiPlayCastFailureKind.CaptureFailed ||
+            causes.Any(cause => cause.HResult == AudioCaptureException.WindowsDeviceInUseHResult)) return DesktopFailure.Capture;
         if (exception is UnauthorizedAccessException) return DesktopFailure.Permission;
-        if (exception is AudioCaptureException) return DesktopFailure.Capture;
-        var text = exception.ToString();
+        if (causes.Any(cause => cause is AudioCaptureException)) return DesktopFailure.Capture;
+        // Exception.ToString() includes stack parameter names such as
+        // ffmpegPath and encoderFactory even when capture failed before encoding.
+        var text = string.Join('\n', causes.Select(cause => cause.Message));
         if (text.Contains("SafetyInfo", StringComparison.OrdinalIgnoreCase) || text.Contains("SafetyAuth", StringComparison.OrdinalIgnoreCase) ||
             text.Contains("authentication", StringComparison.OrdinalIgnoreCase)) return DesktopFailure.Authentication;
         if (exception is FileNotFoundException || text.Contains("FFmpeg", StringComparison.OrdinalIgnoreCase) ||
@@ -260,6 +276,8 @@ public sealed class CastService : IAsyncDisposable
         DesktopFailure.Compatibility => "接收端在初始化握手时关闭了连接，尚未开始发送音频。当前连接方式可能不兼容。",
         DesktopFailure.Authentication => "音箱使用了当前版本尚未支持的认证流程，请导出诊断记录。",
         DesktopFailure.Encoder => "音频编码器缺失或运行失败，请检查测试包是否完整。",
+        DesktopFailure.Capture when AudioCaptureException.HasWindowsError(exception, AudioCaptureException.WindowsDeviceInUseHResult) =>
+            AudioCaptureException.WindowsDeviceInUseMessage,
         DesktopFailure.Capture => exception.Message,
         _ => $"投放失败：{exception.Message}"
     };
@@ -280,4 +298,25 @@ public sealed class CastService : IAsyncDisposable
     }
 }
 
-public sealed class AudioCaptureException(string message, Exception? inner = null) : Exception(message, inner);
+public sealed class AudioCaptureException(string message, Exception? inner = null) : Exception(message, inner)
+{
+    internal const int WindowsDeviceInvalidatedHResult = unchecked((int)0x88890004);
+    internal const int WindowsDeviceInUseHResult = unchecked((int)0x8889000A);
+    internal const string WindowsDeviceInUseMessage = "电脑音频输出正被占用，无法开始采集。请检查播放器是否启用了独占输出，切换为共享输出后重试。";
+
+    internal static bool HasWindowsError(Exception exception, int hresult) =>
+        EnumerateCauses(exception).Any(cause => cause.HResult == hresult);
+
+    internal static IEnumerable<Exception> EnumerateCauses(Exception exception)
+    {
+        yield return exception;
+        if (exception is AggregateException aggregate)
+        {
+            foreach (var cause in aggregate.InnerExceptions.SelectMany(EnumerateCauses)) yield return cause;
+        }
+        else if (exception.InnerException is { } inner)
+        {
+            foreach (var cause in EnumerateCauses(inner)) yield return cause;
+        }
+    }
+}

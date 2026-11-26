@@ -1,4 +1,6 @@
 using System.Net;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
@@ -87,6 +89,37 @@ public sealed class DesktopSessionTests
     }
 
     [Fact]
+    public async Task WindowsDeviceInUseReportsCaptureFailureAndSharedOutputHint()
+    {
+        using var platform = new FakePlatform();
+        var windowsError = new COMException("WASAPI initialization failed", unchecked((int)0x8889000A));
+        var captureFailure = new AudioCaptureException("Could not open output", new AggregateException(windowsError));
+        var session = new FakeSession { StartupFailure = captureFailure };
+        await using var service = Create(platform, new FakeDiscovery(), () => session);
+
+        Assert.Equal(DesktopFailure.Capture, CastService.ClassifyFailure(windowsError));
+        Assert.Same(captureFailure, await Assert.ThrowsAsync<AudioCaptureException>(
+            () => service.StartAsync(SpeakerAt("same", "192.168.1.3"))));
+        Assert.Equal(DesktopFailure.Capture, service.Status.Failure);
+        Assert.Contains("音频输出正被占用", service.Status.Message);
+        Assert.Contains("共享输出", service.Status.Message);
+    }
+
+    [Fact]
+    public void EncoderHeuristicUsesExceptionMessagesInsteadOfStackFrames()
+    {
+        var captureFailure = Assert.Throws<InvalidOperationException>(FailInFfmpegEncoderFactory);
+        Assert.Contains(nameof(FailInFfmpegEncoderFactory), captureFailure.ToString());
+        Assert.Equal(DesktopFailure.Unknown, CastService.ClassifyFailure(captureFailure));
+
+        var encoderFailure = new InvalidOperationException("Startup failed", new InvalidOperationException("FFmpeg exited"));
+        Assert.Equal(DesktopFailure.Encoder, CastService.ClassifyFailure(encoderFailure));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FailInFfmpegEncoderFactory() => throw new InvalidOperationException("Audio source could not be opened");
+
+    [Fact]
     public async Task DefaultOutputChangeRebindsCaptureAndSleepStopsIt()
     {
         using var platform = new FakePlatform();
@@ -98,6 +131,24 @@ public sealed class DesktopSessionTests
         platform.Sleep();
         await Eventually(() => service.Status.State == DesktopCastState.Idle);
         Assert.True(session.Disposed);
+    }
+
+    [Fact]
+    public async Task ProcessCaptureRetainsItsSelectionWithoutReadingDefaultOutput()
+    {
+        using var platform = new FakePlatform { DefaultOutputUnavailable = true };
+        var session = new FakeSession { ReceiverVolume = 42 };
+        await using var service = Create(platform, new FakeDiscovery(), () => session);
+        var volume = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.ReceiverVolumeObserved += (_, value) => volume.TrySetResult(value);
+        var process = new CaptureSelection.Process(42, "Music player") { StartedAt = DateTime.UtcNow };
+
+        await service.StartAsync(SpeakerAt("same", "192.168.1.3"), process: process);
+
+        Assert.Equal(process, session.Request!.Selection);
+        Assert.Equal(42, await volume.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(DesktopCastState.Casting, service.Status.State);
+        Assert.Null(session.Selection);
     }
 
     [Fact]
@@ -152,9 +203,11 @@ public sealed class DesktopSessionTests
     private sealed class FakePlatform : IDesktopAudioPlatform
     {
         public string OutputId = "default";
+        public bool DefaultOutputUnavailable;
         public event EventHandler? Suspending;
         public void Sleep() => Suspending?.Invoke(this, EventArgs.Empty);
-        public AudioSourceItem GetDefaultOutputDevice() => new(OutputId, OutputId);
+        public AudioSourceItem GetDefaultOutputDevice() => DefaultOutputUnavailable
+            ? throw new InvalidOperationException("No default audio device") : new(OutputId, OutputId);
         public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [GetDefaultOutputDevice()];
         public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
         public IAudioCaptureSource CreateCapture(CaptureSelection selection) => throw new NotSupportedException();
@@ -165,12 +218,15 @@ public sealed class DesktopSessionTests
     {
         public MiPlaySystemAudioRequest? Request;
         public CaptureSelection? Selection;
+        public int? ReceiverVolume { get; init; }
+        public Exception? StartupFailure { get; init; }
         public bool Stopped, Disposed, BlockStartup;
         public MiPlayCastDiagnostics Diagnostics { get; private set; } = new(MiPlayCastState.Idle, "");
         public event EventHandler<MiPlayCastDiagnostics>? DiagnosticsChanged;
         public async Task StartAsync(MiPlaySystemAudioRequest request, CancellationToken token)
         {
             Request = request;
+            if (StartupFailure is { } failure) throw failure;
             if (BlockStartup) await Task.Delay(Timeout.InfiniteTimeSpan, token);
             Diagnostics = new(MiPlayCastState.Streaming, ""); DiagnosticsChanged?.Invoke(this, Diagnostics);
         }

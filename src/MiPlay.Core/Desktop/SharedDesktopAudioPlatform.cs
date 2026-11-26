@@ -7,6 +7,9 @@ namespace MiPlay.Desktop.Services;
 /// <summary>One physical tap, bounded independent queues. A slow receiver cannot block another.</summary>
 public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : IDesktopAudioPlatform, IAsyncDisposable
 {
+    // Six AAC frames hold a 100 ms capture callback plus its partial-frame
+    // carry. This is burst capacity only: the pump never waits to fill it.
+    private const int CaptureBurstBufferMilliseconds = 128;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object sync = new();
     private readonly Dictionary<Subscription, PcmFrameBuffer> subscribers = [];
@@ -16,6 +19,7 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
     private Task? pump;
     private bool muted, disposed;
     public bool SupportsLocalMute => inner.SupportsLocalMute;
+    public bool SupportsVirtualAudioRoute => inner.SupportsVirtualAudioRoute;
     public event EventHandler? Suspending { add => inner.Suspending += value; remove => inner.Suspending -= value; }
     public AudioSourceItem GetDefaultOutputDevice() => inner.GetDefaultOutputDevice();
     public IReadOnlyList<AudioSourceItem> GetOutputDevices() => inner.GetOutputDevices();
@@ -43,11 +47,17 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            var selection = subscriber.Selection is CaptureSelection.SystemMix system
-                ? system with { MuteLocalOutput = muted } : subscriber.Selection;
+            var startPump = false;
+            var selection = subscriber.Selection switch
+            {
+                CaptureSelection.SystemMix system => system with { MuteLocalOutput = muted },
+                CaptureSelection.VirtualSystemMix virtualMix => virtualMix with { MuteLocalOutput = muted },
+                _ => subscriber.Selection
+            };
             if (capture is null)
             {
-                buffer = new(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAac, maximumMilliseconds: 44);
+                buffer = new(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAac,
+                    maximumMilliseconds: CaptureBurstBufferMilliseconds);
                 lifetime = new();
                 capture = new(inner, selection);
                 capture.CaptureFailed += OnFailure;
@@ -55,13 +65,16 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
                 {
                     // The shared tap lifetime must not belong to the first speaker.
                     await capture.StartAsync(buffer, lifetime.Token).ConfigureAwait(false);
-                    pump = PumpAsync(buffer, lifetime.Token);
+                    startPump = true;
                 }
                 catch { await ReleaseCaptureAsync().ConfigureAwait(false); throw; }
             }
             else await capture.SwitchAsync(selection, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             lock (sync) subscribers.Add(subscriber, destination);
+            // A capture may deliver its first batch inside StartAsync. Enroll
+            // the first destination before draining those captured samples.
+            if (startPump) pump = PumpAsync(buffer!, lifetime!.Token);
         }
         catch
         {
@@ -137,7 +150,16 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
     {
         public CaptureSelection Selection => selection;
         public bool IsRunning { get; private set; }
-        public CaptureHealth Health => owner.capture?.Health ?? new(DateTimeOffset.UtcNow, null, null, 0);
+        public CaptureHealth Health
+        {
+            get
+            {
+                var health = owner.capture?.Health ?? new(DateTimeOffset.UtcNow, null, null, 0);
+                return Volatile.Read(ref owner.buffer) is { } physical
+                    ? health with { Buffer = new(physical.BufferedMilliseconds, physical.Overruns, physical.Underruns) }
+                    : health;
+            }
+        }
         public event EventHandler<Exception>? CaptureFailed;
         public void Fail(Exception failure) => CaptureFailed?.Invoke(this, failure);
         public async Task StartAsync(PcmFrameBuffer destination, CancellationToken token)

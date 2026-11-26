@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="src/MiPlay.Core/MiPlay.Core.csproj" />
+  <Project Path="src/MiPlay.Platform.Windows/MiPlay.Platform.Windows.csproj" />
+  <Project Path="src/MiPlay.Windows/MiPlay.Windows.csproj" />
+  <Project Path="tests/MiPlay.Tests/MiPlay.Tests.csproj" />
+  <Project Path="tests/MiPlay.Windows.Audio.Tests/MiPlay.Windows.Audio.Tests.csproj" />
+</Solution>

@@ -1,4 +1,5 @@
 using DLNACast.Core.MiPlay;
+using DLNACast.Core.Models;
 
 namespace MiPlay.Desktop.Services;
 
@@ -7,7 +8,16 @@ public sealed record SpeakerCard(string Id, string Name, string Model, bool Onli
     string GroupId = "", string GroupName = "", string Channel = "", string Failure = "None");
 public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool Scanning,
     string DiscoveryMessage, bool MuteLocalOutput, bool SupportsLocalMute, long Revision = 0,
-    bool SynchronizedPlayback = true, int AudioBitRate = MiPlayProtocolConstants.AacBitRate);
+    bool SynchronizedPlayback = true, int AudioBitRate = MiPlayProtocolConstants.AacBitRate)
+{
+    public AudioSourceItem? AudioSource { get; init; }
+    public bool CanChangeAudioSource { get; init; }
+    public DesktopAudioRouteSettings AudioRoute { get; init; } = new();
+    public bool SupportsVirtualAudioRoute { get; init; }
+    public bool CanChangeAudioRoute { get; init; }
+    public IReadOnlyDictionary<string, SpeakerAudioDiagnostics> AudioDiagnostics { get; init; } =
+        new Dictionary<string, SpeakerAudioDiagnostics>();
+}
 
 /// <summary>UI-independent multi-speaker commands, persistence and continuous discovery.</summary>
 public sealed class DesktopController : IAsyncDisposable
@@ -30,6 +40,7 @@ public sealed class DesktopController : IAsyncDisposable
     private readonly TimeSpan scanInterval, offlineAfter;
     private readonly Func<DateTimeOffset> now;
     private DesktopSettings settings;
+    private AudioSourceItem? audioSource;
     private Task? discoveryTask;
     private bool scanning, disposed, modeChanging;
     private long revision;
@@ -52,6 +63,10 @@ public sealed class DesktopController : IAsyncDisposable
         settings = store.Load();
         if (!MiPlayAudioQuality.IsSupported(settings.AudioBitRate)) settings = settings with { AudioBitRate = 256_000 };
         settings = settings with { Speakers = settings.Speakers ?? new(), MuteLocalOutput = settings.MuteLocalOutput && platform.SupportsLocalMute };
+        if (!platform.SupportsVirtualAudioRoute || settings.AudioRoute is null ||
+            !Enum.IsDefined(settings.AudioRoute.Mode) ||
+            settings.AudioRoute is { Mode: DesktopAudioRouteMode.Virtual, VirtualEndpointId: null or "" })
+            settings = settings with { AudioRoute = new() };
         foreach (var (id, value) in settings.Speakers)
         {
             var preferences = value with { Volume = value.Volume is { } v ? Math.Clamp(v, 0, 100) : null,
@@ -73,9 +88,82 @@ public sealed class DesktopController : IAsyncDisposable
                     e.Preferences.DelayMilliseconds,
                     e.Preferences.GroupId, e.Preferences.GroupName, e.Preferences.Channel, e.Status.Failure.ToString())).ToArray(),
                     scanning, discoveryMessage, settings.MuteLocalOutput, platform.SupportsLocalMute, ++revision,
-                    settings.SynchronizedPlayback, settings.AudioBitRate);
+                    settings.SynchronizedPlayback, settings.AudioBitRate)
+                {
+                    AudioSource = audioSource,
+                    CanChangeAudioSource = CanChangeAudioSourceLocked() && settings.AudioRoute.Mode == DesktopAudioRouteMode.Direct,
+                    AudioRoute = settings.AudioRoute,
+                    SupportsVirtualAudioRoute = platform.SupportsVirtualAudioRoute,
+                    CanChangeAudioRoute = platform.SupportsVirtualAudioRoute && CanChangeAudioSourceLocked(),
+                    AudioDiagnostics = entries.Values
+                        .Select(entry => (entry.Id, Reading: SpeakerAudioDiagnostics.From(entry.Status.Diagnostics)))
+                        .Where(report => report.Reading is not null)
+                        .ToDictionary(report => report.Id, report => report.Reading!, StringComparer.OrdinalIgnoreCase)
+                };
         }
     }
+
+    public IReadOnlyList<AudioSourceItem> GetAudioApplications() => platform.GetCandidateProcesses();
+    public IReadOnlyList<AudioSourceItem> GetAudioRouteEndpoints() =>
+        platform.SupportsVirtualAudioRoute ? platform.GetOutputDevices() : [];
+
+    public async Task SetAudioRouteAsync(DesktopAudioRouteSettings requested)
+    {
+        ArgumentNullException.ThrowIfNull(requested);
+        if (!Enum.IsDefined(requested.Mode)) throw new ArgumentOutOfRangeException(nameof(requested));
+        await configurationGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+        try
+        {
+            var next = requested.Mode == DesktopAudioRouteMode.Direct ? new DesktopAudioRouteSettings() : requested;
+            if (next.Mode == DesktopAudioRouteMode.Virtual)
+            {
+                if (!platform.SupportsVirtualAudioRoute) throw new NotSupportedException("此平台不支持虚拟声卡投放。");
+                var endpoints = GetAudioRouteEndpoints();
+                var output = endpoints.FirstOrDefault(item => SameEndpoint(item.Id, next.VirtualEndpointId));
+                if (output is null) throw new InvalidOperationException("请选择已连接的虚拟播放设备。");
+                var monitor = next.MonitorEndpointId is { } monitorId
+                    ? endpoints.FirstOrDefault(item => SameEndpoint(item.Id, monitorId)) : null;
+                if (next.MonitorEndpointId is not null && (monitor is null || SameEndpoint(monitor.Id, output.Id)))
+                    throw new InvalidOperationException("请选择与虚拟设备不同的本地监听输出。");
+                next = new(DesktopAudioRouteMode.Virtual, output.Id, monitor?.Id);
+            }
+            lock (sync)
+            {
+                ObjectDisposedException.ThrowIf(disposed, this);
+                if (!CanChangeAudioSourceLocked()) throw new InvalidOperationException("请停止全部投放后切换采集方式。");
+                if (next.Mode == DesktopAudioRouteMode.Direct)
+                    next = settings.AudioRoute with { Mode = DesktopAudioRouteMode.Direct };
+                if (settings.AudioRoute == next) return;
+                var updated = settings with { AudioRoute = next };
+                store.Save(updated);
+                settings = updated;
+                if (next.Mode == DesktopAudioRouteMode.Virtual) audioSource = null;
+            }
+        }
+        finally { configurationGate.Release(); Publish(); }
+    }
+
+    private static bool SameEndpoint(string left, string? right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    public void SetAudioSource(AudioSourceItem? source)
+    {
+        lock (sync)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (audioSource == source) return;
+            if (!CanChangeAudioSourceLocked()) throw new InvalidOperationException("请停止全部投放后切换音频来源。");
+            if (settings.AudioRoute.Mode == DesktopAudioRouteMode.Virtual && source is not null)
+                throw new InvalidOperationException("选择单应用前，请在设置中切换为直接采集。");
+            if (source is not null && source.ProcessId is not > 0)
+                throw new ArgumentException("请选择有效的音频应用。", nameof(source));
+            audioSource = source;
+        }
+        Publish();
+    }
+
+    private bool CanChangeAudioSourceLocked() => !disposed && !modeChanging && entries.Values.All(e =>
+        !e.Wanted && e.Status.State is DesktopCastState.Idle or DesktopCastState.Error);
+
     public void StartDiscovery()
     {
         lock (sync)
@@ -266,12 +354,27 @@ public sealed class DesktopController : IAsyncDisposable
     public async Task SetMutedAsync(bool muted)
     {
         await configurationGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+        var lockVirtualStart = false;
         try
         {
+            lock (sync)
+            {
+                if (settings.AudioRoute.Mode == DesktopAudioRouteMode.Virtual)
+                {
+                    if (!CanChangeAudioSourceLocked())
+                        throw new InvalidOperationException("请停止投放后更改虚拟声卡模式的本机监听。");
+                    lockVirtualStart = modeChanging = true;
+                }
+            }
             await platform.SetMutedAsync(muted, lifetime.Token).ConfigureAwait(false);
             lock (sync) { settings = settings with { MuteLocalOutput = muted }; store.Save(settings); }
         }
-        finally { configurationGate.Release(); Publish(); }
+        finally
+        {
+            if (lockVirtualStart) lock (sync) modeChanging = false;
+            configurationGate.Release();
+            Publish();
+        }
     }
     public async Task SetSynchronizedPlaybackAsync(bool enabled)
     {
@@ -419,6 +522,8 @@ public sealed class DesktopController : IAsyncDisposable
     {
         CancellationToken token;
         Speaker speaker;
+        CaptureSelection.Process? process;
+        CaptureSelection.VirtualSystemMix? virtualMix;
         int delay, audioBitRate;
         lock (sync)
         {
@@ -429,13 +534,17 @@ public sealed class DesktopController : IAsyncDisposable
             speaker = entry.Speaker ?? throw new InvalidOperationException("等待音箱重新上线。");
             delay = entry.Preferences.DelayMilliseconds;
             audioBitRate = settings.AudioBitRate;
+            process = audioSource?.ProcessId is { } processId
+                ? new(processId, audioSource.DisplayName) { StartedAt = audioSource.ProcessStartedAt } : null;
+            virtualMix = settings.AudioRoute is { Mode: DesktopAudioRouteMode.Virtual, VirtualEndpointId: { } endpoint }
+                ? new(endpoint, settings.AudioRoute.MonitorEndpointId) : null;
             Save(entry);
         }
         try
         {
             int? volume; lock (sync) volume = entry.Preferences.Volume;
             if (volume is { } value) await entry.Service.SetVolumeAsync(value, token).ConfigureAwait(false);
-            await entry.Service.StartAsync(speaker, token, delay, audioBitRate).ConfigureAwait(false);
+            await entry.Service.StartAsync(speaker, token, delay, audioBitRate, process, virtualMix).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { store.Log("start", ex.Message); }

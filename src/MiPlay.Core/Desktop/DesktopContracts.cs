@@ -7,10 +7,18 @@ namespace MiPlay.Desktop.Services;
 public interface IDesktopAudioPlatform : IAudioSourceCatalog, IDisposable
 {
     bool SupportsLocalMute => false;
+    bool SupportsVirtualAudioRoute => false;
     AudioSourceItem GetDefaultOutputDevice();
     event EventHandler? Suspending;
     IMediaPacingClock CreateMediaClock();
 }
+
+public enum DesktopAudioRouteMode { Direct, Virtual }
+
+public sealed record DesktopAudioRouteSettings(
+    DesktopAudioRouteMode Mode = DesktopAudioRouteMode.Direct,
+    string? VirtualEndpointId = null,
+    string? MonitorEndpointId = null);
 
 public sealed record Speaker(string Id, string Name, string Model, RendererDevice Renderer,
     SpeakerIdentity? Identity = null)
