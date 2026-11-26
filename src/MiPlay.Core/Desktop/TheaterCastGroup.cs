@@ -2,13 +2,14 @@ using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using MiPlay.Core.Audio;
+using MiPlay.Desktop;
 
 namespace MiPlay.Desktop.Services;
 
 /// <summary>Runs a fixed speaker layout on one processed audio timeline.</summary>
 public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDiscovery discovery,
     Func<ICastSession>? sessionFactory = null, Func<string>? encoderPath = null,
-    IAacEncoderFactory? encoderFactory = null) : IAsyncDisposable
+    IAacEncoderFactory? encoderFactory = null, DesktopStore? diagnosticsStore = null) : IAsyncDisposable
 {
     private readonly Lock gate = new();
     private Run? current;
@@ -137,10 +138,25 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             PublishMembers();
             var mixes = run.Members.Where(member => member.Assignment.Mix is not null)
                 .ToDictionary(member => member.Route, member => member.Assignment.Mix!);
-            run.Shared = await MiPlaySharedAudioSession.StartTheaterAsync(audio,
-                run.Members.Select(member => member.Route).ToArray(), path,
-                run.Token, encoderFactory, run.AudioBitRate, mixes).ConfigureAwait(false);
-            await Task.WhenAll(run.Members.Select(StartInitialMemberAsync)).ConfigureAwait(false);
+            var routes = run.Members.Select(member => member.Route).ToArray();
+            for (var index = 0; index < run.Members.Length; index++)
+            {
+                var member = run.Members[index];
+                var shared = await MiPlaySharedAudioSession.StartTheaterAsync(audio, routes, path,
+                    run.Token, encoderFactory, run.AudioBitRate, mixes).ConfigureAwait(false);
+                run.Shared = shared;
+                try { await StartMemberAsync(run, member).ConfigureAwait(false); }
+                catch (InvalidOperationException) when (!run.Token.IsCancellationRequested &&
+                    index + 1 < run.Members.Length && member.Service.Status.Failure is not (DesktopFailure.Capture or DesktopFailure.Encoder))
+                {
+                    run.Shared = null;
+                    await shared.DisposeAsync().ConfigureAwait(false);
+                    continue;
+                }
+
+                await Task.WhenAll(run.Members.Skip(index + 1).Select(JoinInitialMemberAsync)).ConfigureAwait(false);
+                return;
+            }
         }
         catch
         {
@@ -149,10 +165,13 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             throw;
         }
 
-        async Task StartInitialMemberAsync(Member member)
+        async Task JoinInitialMemberAsync(Member member)
         {
             try { await StartMemberAsync(run, member).ConfigureAwait(false); }
-            catch { run.Lifetime.Cancel(); throw; }
+            catch (InvalidOperationException) when (!run.Token.IsCancellationRequested && member.Service.Status.State == DesktopCastState.Error)
+            {
+                // Keep the running receivers on the shared clock. This member can be retried.
+            }
         }
     }
 
@@ -161,10 +180,19 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         TheaterSpeakerAssignment assignment;
         Speaker speaker;
         lock (gate) { assignment = member.Assignment; speaker = member.Speaker; }
-        if (assignment.Volume is { } volume)
-            await member.Service.SetVolumeAsync(volume, run.Token).ConfigureAwait(false);
-        await member.Service.StartTheaterAsync(speaker, run.Token,
-            assignment.DelayMilliseconds, run.AudioBitRate, run.Shared!, member.Route).ConfigureAwait(false);
+        try
+        {
+            if (assignment.Volume is { } volume)
+                await member.Service.SetVolumeAsync(volume, run.Token).ConfigureAwait(false);
+            await member.Service.StartTheaterAsync(speaker, run.Token,
+                assignment.DelayMilliseconds, run.AudioBitRate, run.Shared!, member.Route).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            var message = $"「{speaker.Name}」启动投放失败。{exception.Message}";
+            diagnosticsStore?.Log("theater-start", message, member.Service.Status);
+            throw new InvalidOperationException(message, exception);
+        }
     }
 
     private async Task StopRunAsync(Run run)
@@ -210,7 +238,21 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         }
     }
 
-    private void OnMemberStatusChanged(object? sender, CastStatus status) => PublishMembers();
+    private void OnMemberStatusChanged(object? sender, CastStatus status)
+    {
+        if (diagnosticsStore is not null && status.State == DesktopCastState.Error)
+        {
+            string? name = null;
+            lock (gate)
+            {
+                if (current is { Startup.IsCompletedSuccessfully: true } run)
+                    name = run.Members.FirstOrDefault(member => ReferenceEquals(member.Service, sender))?.Speaker.Name;
+            }
+            if (name is not null)
+                diagnosticsStore.Log("theater", $"「{name}」{status.Diagnostics?.LastError ?? status.Message}", status);
+        }
+        PublishMembers();
+    }
     private void PublishMembers() => MembersChanged?.Invoke(this, EventArgs.Empty);
 
     private sealed class Member(TheaterSpeakerAssignment assignment, Speaker speaker, AudioChannelRoute route, CastService service)

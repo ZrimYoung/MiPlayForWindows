@@ -194,7 +194,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
 
     internal static async Task<MiPlaySharedAudioSession> StartTheaterAsync(
         IAsyncEnumerable<TheaterAudioBlock> audio,
-        IReadOnlyList<AudioChannelRoute> participantRoutes,
+        IReadOnlyList<AudioChannelRoute> routes,
         string ffmpegPath,
         CancellationToken cancellationToken,
         IAacEncoderFactory? encoderFactory,
@@ -202,26 +202,28 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix> mixes)
     {
         ArgumentNullException.ThrowIfNull(audio);
-        ArgumentNullException.ThrowIfNull(participantRoutes);
+        ArgumentNullException.ThrowIfNull(routes);
         ArgumentNullException.ThrowIfNull(mixes);
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         MiPlayAudioQuality.Validate(audioBitRate);
-        if (participantRoutes.Count is < 1 or > MaximumParticipantCount || participantRoutes.Any(route => !route.IsTheater()))
-            throw new ArgumentOutOfRangeException(nameof(participantRoutes));
-        if (!new HashSet<AudioChannelRoute>(participantRoutes.Where(route => route.IsTheaterMix())).SetEquals(mixes.Keys))
+        if (routes.Count is < 1 or > MaximumParticipantCount || routes.Any(route => !route.IsTheater()))
+            throw new ArgumentOutOfRangeException(nameof(routes));
+        if (!new HashSet<AudioChannelRoute>(routes.Where(route => route.IsTheaterMix())).SetEquals(mixes.Keys))
             throw new ArgumentException("Each custom theater route needs exactly one stereo mix.", nameof(mixes));
 
         var lifetime = new CancellationTokenSource();
         var encoders = new Dictionary<AudioChannelRoute, MiPlaySharedRouteEncoder>();
         try
         {
-            foreach (var route in participantRoutes.Distinct())
+            foreach (var route in routes.Distinct())
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 encoders.Add(route, new MiPlaySharedRouteEncoder(route, ffmpegPath,
                     lifetime.Token, encoderFactory, audioBitRate));
             }
-            return new(participantRoutes.Count, encoders, null, null, lifetime,
+            // Establish the shared media clock with one receiver. Others join that clock
+            // after their own handshake and cannot cancel its startup barriers.
+            return new(1, encoders, null, null, lifetime,
                 drainBeforeMediaReady: true, disposeWhenEmpty: false, theaterAudio: audio, theaterMixes: mixes);
         }
         catch

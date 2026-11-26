@@ -224,7 +224,9 @@ public sealed partial class TheaterWindow : Window
         {
             if (closing || preview is not null) throw new InvalidOperationException("请先结束录音端检测。");
             if (playback is not null) throw new InvalidOperationException("家庭影院已在播放。");
-            if (assignments.Count == 0 && startLocal is null) throw new InvalidOperationException("请选择至少一个播放目标。");
+            if (assignments.Count == 0 && startLocal is null)
+                throw new InvalidOperationException(networkRows.Any(row => row.HasDevice)
+                    ? "所选音响均离线，刷新设备后重试。" : "请选择至少一个播放目标。");
             lease = controller.BeginTheaterPlayback();
             playback = new();
             try
@@ -460,7 +462,12 @@ public sealed partial class TheaterWindow : Window
         LocalEnabled.IsEnabled = idle || allowLocalToggle;
         Beat.IsEnabled = idle || calibrating;
         Beat.Content = calibrating ? "停止校准节拍" : "播放校准节拍";
-        foreach (var row in networkRows) row.UpdateControls(idle, activeRoutes.ContainsKey(row));
+        foreach (var row in networkRows)
+        {
+            var active = activeRoutes.ContainsKey(row);
+            row.UpdateControls(idle, active);
+            if (allowLocalToggle && row.HasDevice && !active) row.ShowOffline();
+        }
         localRow?.UpdateControls(idle, playback is not null && LocalEnabled.IsOn);
         if (idle) SetStatus("");
     }

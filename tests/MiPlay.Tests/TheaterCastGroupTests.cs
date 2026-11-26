@@ -2,12 +2,14 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Threading.Channels;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 using MiPlay.Core.Audio;
+using MiPlay.Desktop;
 using MiPlay.Desktop.Services;
 
 namespace MiPlay.Tests;
@@ -111,6 +113,78 @@ public sealed class TheaterCastGroupTests
         Assert.Empty(group.Members);
     }
 
+    [Fact]
+    public async Task StartupFailureNamesTheReceiverAndRecordsItsReason()
+    {
+        var directory = Directory.CreateTempSubdirectory("miplay-theater-");
+        try
+        {
+            var receiver = Speaker("rear-pair-left", 11);
+            var cause = new IOException("Receiver device-info response has an unexpected sequence.");
+            using var platform = new Output();
+            await using var group = new TheaterCastGroup(platform, new Discovery(receiver), () => throw cause,
+                () => "fake", new EncoderFactory(), new DesktopStore(directory.FullName));
+
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => group.StartAsync(Input(),
+                [new(receiver.Id, TheaterSpeakerRole.FrontLeft)], [receiver]));
+
+            Assert.Contains(receiver.Name, failure.Message);
+            Assert.Same(cause, failure.InnerException);
+            Assert.Empty(group.Members);
+            var line = Assert.Single(await File.ReadAllLinesAsync(Path.Combine(directory.FullName, "diagnostics.jsonl")));
+            using var diagnostic = JsonDocument.Parse(line);
+            Assert.Equal("theater-start", diagnostic.RootElement.GetProperty("category").GetString());
+            Assert.Equal(failure.Message, diagnostic.RootElement.GetProperty("message").GetString());
+            Assert.Equal("Error", diagnostic.RootElement.GetProperty("state").GetString());
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AFailedStartupMemberLeavesAHealthyMemberPlayingAndCanBeRetried(bool healthyFirst)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var healthySpeaker = Speaker("front", 11);
+        var failedSpeaker = Speaker("rear", 12);
+        var healthy = new Transport();
+        var failed = new Transport(new IOException("Receiver rejected its first bootstrap."));
+        var recovered = new Transport();
+        var attempts = 0;
+        var failedAttempt = healthyFirst ? 2 : 1;
+        using var platform = new Output();
+        await using var group = new TheaterCastGroup(platform, new Discovery(healthySpeaker, failedSpeaker), () =>
+        {
+            var attempt = Interlocked.Increment(ref attempts);
+            if (attempt == failedAttempt) return failed;
+            return attempt <= 2 ? healthy : recovered;
+        }, () => "fake", new EncoderFactory());
+        TheaterSpeakerAssignment front = new(healthySpeaker.Id, TheaterSpeakerRole.FrontLeft,
+            Mix: new([TheaterChannel.FrontLeft], []));
+        TheaterSpeakerAssignment rear = new(failedSpeaker.Id, TheaterSpeakerRole.SurroundRight,
+            Mix: new([], [TheaterChannel.FrontRight]));
+
+        await group.StartAsync(Input(), healthyFirst ? [front, rear] : [rear, front], [healthySpeaker, failedSpeaker],
+            cancellationToken: timeout.Token);
+
+        Assert.Equal(DesktopCastState.Casting, Member(healthySpeaker).Status.State);
+        Assert.Equal(DesktopCastState.Error, Member(failedSpeaker).Status.State);
+        Assert.Equal<byte>([0, 240, 0, 0], healthy.FirstPcm!);
+
+        await group.RetryMemberAsync(failedSpeaker.Id, timeout.Token);
+
+        Assert.Equal(DesktopCastState.Casting, Member(healthySpeaker).Status.State);
+        Assert.Equal(DesktopCastState.Casting, Member(failedSpeaker).Status.State);
+        Assert.True(recovered.IsLateJoin);
+        Assert.Same(healthy.Request!.SharedAudioSession, recovered.Request!.SharedAudioSession);
+        Assert.NotEqual(healthy.Request.ChannelRoute, recovered.Request.ChannelRoute);
+        Assert.Equal<byte>([0, 0, 0, 16], recovered.FirstPcm!);
+
+        TheaterMemberStatus Member(Speaker speaker) =>
+            Assert.Single(group.Members, member => member.Assignment.SpeakerId == speaker.Id);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -204,7 +278,7 @@ public sealed class TheaterCastGroupTests
         public ValueTask DisposeAsync() { output.Writer.TryComplete(); return ValueTask.CompletedTask; }
     }
 
-    private sealed class Transport : ICastSession
+    private sealed class Transport(Exception? startupFailure = null) : ICastSession
     {
         private MiPlaySharedAudioSession.MiPlaySharedAudioSubscription? subscription;
         private CancellationTokenSource? lifetime;
@@ -226,6 +300,7 @@ public sealed class TheaterCastGroupTests
             IsLateJoin = subscription.IsLateJoin;
             try
             {
+                if (startupFailure is not null) throw startupFailure;
                 await subscription.SynchronizeOpenAsync(cancellationToken);
                 await subscription.PrepareMediaStartupAsync(cancellationToken);
                 var offset = await subscription.SynchronizeTimeOffsetAsync(2_000_000, cancellationToken);

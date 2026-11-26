@@ -171,7 +171,8 @@ public sealed class DesktopController : IAsyncDisposable
             .Select(entry => entry.Speaker!).ToArray();
     }
 
-    public TheaterCastGroup CreateTheaterCastGroup() => new(platform, discovery, theaterSessionFactory, encoderPath);
+    public TheaterCastGroup CreateTheaterCastGroup() => new(platform, discovery, theaterSessionFactory, encoderPath,
+        diagnosticsStore: store);
 
     public IDisposable BeginTheaterPlayback()
     {

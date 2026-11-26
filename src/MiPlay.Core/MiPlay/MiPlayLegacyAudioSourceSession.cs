@@ -234,13 +234,17 @@ public sealed class MiPlayLegacyAudioSourceSession
     {
         if (frame.Command == MiPlayProtocolConstants.GetDeviceInfoAcknowledgementCommand)
         {
-            if (deviceInfoAcknowledged ||
-                frame.Sequence != GetDeviceInfoSequence ||
-                !MiPlayLegacyDeviceInfoPayloadCodec.TryDecode(frame.Payload, out _, out var bytesConsumed) ||
-                bytesConsumed != frame.Payload.Length)
-            {
-                return Stop(frame.Command, frame.Sequence, "0x001f must be one parseable, same-sequence device-info payload and may occur only once.");
-            }
+            if (frame.Sequence != GetDeviceInfoSequence)
+                return Stop(frame.Command, frame.Sequence,
+                    $"0x001f device-info sequence {frame.Sequence} did not match request {GetDeviceInfoSequence}.");
+            if (deviceInfoAcknowledged)
+                return Stop(frame.Command, frame.Sequence, "0x001f repeated the device-info acknowledgement.");
+            if (!MiPlayLegacyDeviceInfoPayloadCodec.TryDecode(frame.Payload, out _, out var bytesConsumed))
+                return Stop(frame.Command, frame.Sequence,
+                    $"0x001f returned an unsupported device-info payload ({frame.Payload.Length} bytes).");
+            if (bytesConsumed != frame.Payload.Length)
+                return Stop(frame.Command, frame.Sequence,
+                    $"0x001f contained {frame.Payload.Length - bytesConsumed} bytes after the device-info map.");
 
             deviceInfoAcknowledged = true;
         }

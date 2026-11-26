@@ -190,6 +190,7 @@ public sealed partial class TheaterWindow
         var assignments = new List<TheaterSpeakerAssignment>();
         rowIds = [];
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var online = controller.GetOnlineTheaterSpeakers().Select(speaker => speaker.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var row in rows)
         {
             if (row.Device.SelectedItem is not OutputChoice { Key: not null } device)
@@ -197,8 +198,11 @@ public sealed partial class TheaterWindow
                 if (row == audition) throw new InvalidOperationException("请先选择要试听的音响。");
                 continue;
             }
-            if (!device.Online || device.SpeakerIds.Length == 0)
-                throw new InvalidOperationException($"等待「{device.Name}」上线。");
+            if (device.SpeakerIds.Length == 0 || !device.SpeakerIds.All(online.Contains))
+            {
+                if (row == audition) throw new InvalidOperationException($"等待「{device.Name}」上线后再试听。");
+                continue;
+            }
             var mix = row == audition ? auditionMix! : row.GetMix();
             ValidateMix(mix, device.Name);
             rowIds.Add(row, device.SpeakerIds);
@@ -264,6 +268,7 @@ public sealed partial class TheaterWindow
         internal string SavedName { get; set; } = "";
         internal int DelayMilliseconds => double.IsFinite(Delay.Value) ? (int)Math.Clamp(Delay.Value, 0, 2000) : 1000;
         internal int VolumePercent => double.IsFinite(Volume.Value) ? (int)Math.Clamp(Volume.Value, 0, 100) : 25;
+        internal bool HasDevice => Device.SelectedItem is OutputChoice { Key: not null };
         internal void SetMix(TheaterStereoMix mix) { left.Set(mix.Left); right.Set(mix.Right); }
         internal TheaterStereoMix GetMix() => new(left.Get(), right.Get());
         internal OutputSettings ToSettings() => new(SavedDeviceKey, SavedName, GetMix(), DelayMilliseconds, VolumePercent);
@@ -276,6 +281,12 @@ public sealed partial class TheaterWindow
             TestLeft.IsEnabled = TestRight.IsEnabled = editable;
             Delay.IsEnabled = Volume.IsEnabled = editable || adjustable;
             if (editable) { State.Visibility = Visibility.Collapsed; Retry.Visibility = Visibility.Collapsed; }
+        }
+
+        internal void ShowOffline()
+        {
+            State.Text = "音响离线，本次未投放";
+            State.Visibility = Visibility.Visible;
         }
     }
 
