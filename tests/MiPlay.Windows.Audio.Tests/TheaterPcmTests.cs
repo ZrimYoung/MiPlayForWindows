@@ -61,12 +61,14 @@ public sealed class TheaterPcmTests
     {
         TheaterChannel[] stereo = [TheaterChannel.FrontLeft, TheaterChannel.FrontRight];
         var native = new TheaterAudioBlock(1024, stereo, [.5f, .5f, 1f, -1f], true);
-        Assert.Same(native, new TheaterSurroundProcessor(0).Process(native));
+        var cut = new TheaterSurroundProcessor(0).Process(native);
+        Assert.Equal<float>([.5f, .5f, 0, 0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 0, 0], cut.InterleavedSamples);
         var ambient = new TheaterSurroundProcessor(1).Process(native);
         Assert.Equal(1024, ambient.FirstSample);
         Assert.True(ambient.Discontinuity);
-        Assert.Equal(TheaterChannel.BackCenter, ambient.Channels[2]);
-        Assert.Equal(new[] { .5f, .5f, 0f, 1f, -1f }, ambient.InterleavedSamples[..5]);
-        Assert.InRange(ambient.InterleavedSamples[5], .1f, 1f);
+        Assert.Same(TheaterAudioBlock.Surround71Layout, ambient.Channels);
+        Assert.Equal<float>([.5f, .5f, 0, 0, 0, 0, 0, 0, 1, -1, 0, 0], ambient.InterleavedSamples[..12]);
+        Assert.InRange(ambient.InterleavedSamples[12], .1f, 1f);
+        Assert.InRange(Math.Abs(ambient.InterleavedSamples[13]), .1f, 1f);
     }
 }

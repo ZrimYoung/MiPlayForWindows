@@ -40,7 +40,7 @@ internal sealed class MiPlaySharedAccessUnitBroadcast
         AudioChannelRoute route,
         Action<long>? beforeActivate)
     {
-        if (!Enum.IsDefined(route))
+        if (!Enum.IsDefined(route) && !route.IsTheaterMix())
         {
             throw new ArgumentOutOfRangeException(nameof(route));
         }
@@ -73,7 +73,7 @@ internal sealed class MiPlaySharedAccessUnitBroadcast
         CancellationToken cancellationToken,
         Func<long>? lastCompletedIndex = null)
     {
-        if (!Enum.IsDefined(route))
+        if (!Enum.IsDefined(route) && !route.IsTheaterMix())
         {
             throw new ArgumentOutOfRangeException(nameof(route));
         }

@@ -13,11 +13,13 @@ internal static class MiPlayTheaterPcmProjection
 {
     private const float FoldGain = 0.70710678f;
     private static readonly PcmFrameFormat Format = PcmFrameFormat.MiPlayAac;
+    private delegate void StereoProjection(ReadOnlySpan<float> sourceFrame, out float left, out float right);
 
     internal static async IAsyncEnumerable<MiPlayTheaterPcmFrame> ProjectAsync(
         IAsyncEnumerable<TheaterAudioBlock> input,
         IReadOnlyCollection<AudioChannelRoute> routes,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix>? mixes = null)
     {
         var output = routes.ToDictionary(route => route, _ => new byte[Format.BytesPerFrame]);
         var hasCenter = routes.Contains(AudioChannelRoute.TheaterFrontCenter);
@@ -28,7 +30,7 @@ internal static class MiPlayTheaterPcmProjection
         var filled = 0;
         var discontinuity = false;
         TheaterChannel[]? lastChannels = null;
-        Dictionary<AudioChannelRoute, ChannelGain[]>? gains = null;
+        Dictionary<AudioChannelRoute, StereoProjection>? projections = null;
 
         await foreach (var block in input.WithCancellation(cancellationToken).ConfigureAwait(false))
         {
@@ -48,7 +50,8 @@ internal static class MiPlayTheaterPcmProjection
                 lastChannels = block.Channels.ToArray();
                 if (lastChannels.Distinct().Count() != lastChannels.Length)
                     throw new InvalidDataException("影院 PCM 声道布局包含重复声道。");
-                gains = routes.ToDictionary(route => route, route => GetGains(route, lastChannels, hasCenter));
+                projections = routes.ToDictionary(route => route, route =>
+                    CreateProjection(route, lastChannels, hasCenter, mixes?.GetValueOrDefault(route)));
             }
 
             discontinuity |= block.Discontinuity;
@@ -59,7 +62,7 @@ internal static class MiPlayTheaterPcmProjection
                 foreach (var pair in output)
                 {
                     WriteStereoPcm(block.InterleavedSamples, block.Channels.Count, offset, count,
-                        gains![pair.Key], pair.Value, filled);
+                        projections![pair.Key], pair.Value, filled);
                 }
                 offset += count;
                 filled += count;
@@ -71,6 +74,23 @@ internal static class MiPlayTheaterPcmProjection
                 discontinuity = false;
             }
         }
+    }
+
+    private static StereoProjection CreateProjection(AudioChannelRoute route, TheaterChannel[] layout,
+        bool hasCenter, TheaterStereoMix? mix)
+    {
+        if (mix is not null) return new TheaterStereoMixer(mix, layout).Mix;
+        var gains = GetGains(route, layout, hasCenter);
+        return (ReadOnlySpan<float> sourceFrame, out float left, out float right) =>
+        {
+            var mono = 0f;
+            foreach (var gain in gains)
+            {
+                var value = sourceFrame[gain.Index];
+                if (float.IsFinite(value)) mono += Math.Clamp(value, -1f, 1f) * gain.Gain;
+            }
+            left = right = mono;
+        };
     }
 
     private static ChannelGain[] GetGains(AudioChannelRoute route, TheaterChannel[] layout, bool hasCenter)
@@ -97,23 +117,20 @@ internal static class MiPlayTheaterPcmProjection
         hasCenter ? [(front, 1f)] : [(front, 1f), (TheaterChannel.FrontCenter, FoldGain)];
 
     private static void WriteStereoPcm(float[] input, int channels, int sourceOffset, int count,
-        ChannelGain[] gains, byte[] output, int destinationOffset)
+        StereoProjection projection, byte[] output, int destinationOffset)
     {
         for (var frame = 0; frame < count; frame++)
         {
-            var source = (sourceOffset + frame) * channels;
-            var sample = 0f;
-            foreach (var gain in gains)
-            {
-                var value = input[source + gain.Index];
-                if (float.IsFinite(value)) sample += Math.Clamp(value, -1f, 1f) * gain.Gain;
-            }
-            var pcm = (short)Math.Clamp(MathF.Round(sample * 32_768f), short.MinValue, short.MaxValue);
+            projection(input.AsSpan((sourceOffset + frame) * channels, channels), out var left, out var right);
             var destination = (destinationOffset + frame) * 4;
-            BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(destination, 2), pcm);
-            BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(destination + 2, 2), pcm);
+            BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(destination, 2), ToPcm(left));
+            BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(destination + 2, 2), ToPcm(right));
         }
     }
+
+    private static short ToPcm(float sample) => float.IsFinite(sample)
+        ? (short)Math.Clamp(MathF.Round(sample * 32_768f), short.MinValue, short.MaxValue)
+        : (short)0;
 
     private readonly record struct ChannelGain(int Index, float Gain);
 }

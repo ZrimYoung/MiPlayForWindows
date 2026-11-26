@@ -75,7 +75,7 @@ public sealed record MiPlaySystemAudioRequest(
         ArgumentNullException.ThrowIfNull(Renderer);
         ArgumentNullException.ThrowIfNull(Selection);
         ArgumentException.ThrowIfNullOrWhiteSpace(FfmpegPath);
-        if (!Enum.IsDefined(ChannelRoute))
+        if (!Enum.IsDefined(ChannelRoute) && !ChannelRoute.IsTheaterMix())
         {
             throw new ArgumentOutOfRangeException(nameof(ChannelRoute));
         }
@@ -84,6 +84,8 @@ public sealed record MiPlaySystemAudioRequest(
         {
             throw new ArgumentException("A theater route requires a shared theater audio source.", nameof(ChannelRoute));
         }
+        if (ChannelRoute.IsTheaterMix() && !SharedAudioSession!.HasTheaterRoute(ChannelRoute))
+            throw new ArgumentException("The theater stereo route is not registered in this session.", nameof(ChannelRoute));
         if (SharedAudioSession is not null && PairSynchronization is not null)
         {
             throw new ArgumentException(

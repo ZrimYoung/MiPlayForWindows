@@ -27,7 +27,7 @@
         <ComboBox x:Name="Mode" Header="声道处理" HorizontalAlignment="Stretch" SelectedIndex="0"
                   SelectionChanged="OnModeChanged">
           <ComboBoxItem Content="原始声道" />
-          <ComboBoxItem Content="按立体声生成环境环绕" />
+          <ComboBoxItem Content="补充后方环境声" />
         </ComboBox>
       </StackPanel>
       <Border Padding="14" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
@@ -38,8 +38,20 @@
           <Button x:Name="Meter" Content="检测录音端" Click="OnMeter" />
         </StackPanel>
       </Border>
-      <TextBlock Text="分配音箱" Style="{StaticResource SubtitleTextBlockStyle}" />
+      <Grid ColumnSpacing="12">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+        <TextBlock Text="音响声道分配" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+        <Button Grid.Column="1" x:Name="AddOutput" Content="添加音响" Click="OnAddOutput" />
+      </Grid>
       <StackPanel x:Name="SpeakerRows" Spacing="8" />
+      <ToggleSwitch x:Name="LocalEnabled" Header="电脑直连音响" OnContent="输出" OffContent="关闭" Toggled="OnLocalToggled" />
+      <StackPanel x:Name="LocalRows" Spacing="8" Visibility="Collapsed" />
+      <Expander x:Name="Calibration" Header="手动同步校准" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+        <StackPanel Spacing="10">
+          <TextBlock Text="播放同一组节拍声。给先响的音响加延迟，直到听到的节拍合在一起。" TextWrapping="Wrap" />
+          <Button x:Name="Beat" Content="播放校准节拍" Click="OnBeat" />
+        </StackPanel>
+      </Expander>
       <StackPanel Orientation="Horizontal" Spacing="8">
         <Button x:Name="Start" Style="{StaticResource AccentButtonStyle}" Content="开始投放" Click="OnStart" />
         <Button x:Name="Stop" Content="停止" Click="OnStop" IsEnabled="False" />

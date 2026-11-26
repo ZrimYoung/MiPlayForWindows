@@ -160,9 +160,36 @@ internal static class WindowsUiValidation
             var theater = window.OpenTheater() ?? throw new InvalidOperationException("无法打开家庭影院窗口");
             await Until(() => theater.RootElement.IsLoaded && theater.RootElement.ActualWidth > 0);
             var theaterFormat = (ComboBox)theater.RootElement.FindName("CaptureFormat");
-            var theaterRoles = (StackPanel)theater.RootElement.FindName("SpeakerRows");
-            Check(theater.AppWindow.Id != window.AppWindow.Id && theaterFormat.Items.Count == 4 && theaterRoles.Children.Count == 7,
-                "家庭影院独立显示采集格式和七个音箱角色");
+            var theaterOutputs = (StackPanel)theater.RootElement.FindName("SpeakerRows");
+            theater.RootElement.UpdateLayout();
+            Check(theater.AppWindow.Id != window.AppWindow.Id && theaterFormat.Items.Count == 4 && theaterOutputs.Children.Count == 1,
+                "家庭影院独立显示采集格式和可配置的音响分配");
+            var theaterSpeaker = Find<ComboBox>(theaterOutputs).Single();
+            var pairChoice = theaterSpeaker.Items.OfType<TheaterWindow.OutputChoice>().Single(choice => choice.StereoPair);
+            theaterSpeaker.SelectedItem = pairChoice;
+            Check(pairChoice.SpeakerIds.SequenceEqual(new[] { "left", "right" }) &&
+                theaterSpeaker.Items.OfType<TheaterWindow.OutputChoice>().Count(choice => choice.Key is not null) == 2,
+                "立体声组合在同一行选择，并保留原有的左右成员");
+            var channelPickers = Find<DropDownButton>(theaterOutputs).ToArray();
+            static CheckBox[] ChannelBoxes(DropDownButton picker) =>
+                ((StackPanel)((Flyout)picker.Flyout).Content).Children.OfType<CheckBox>().ToArray();
+            var leftBoxes = ChannelBoxes(channelPickers[0]);
+            var rightBoxes = ChannelBoxes(channelPickers[1]);
+            leftBoxes.Single(box => (string)box.Content == "后左").IsChecked = true;
+            Check(leftBoxes.Length == 8 && rightBoxes.Length == 8 && leftBoxes.Count(box => box.IsChecked == true) == 3 &&
+                rightBoxes.Single(box => (string)box.Content == "后左").IsChecked == false,
+                "左右输出独立显示八个可多选的来源声道");
+            var localSpeaker = (ToggleSwitch)theater.RootElement.FindName("LocalEnabled");
+            var localOutputs = (StackPanel)theater.RootElement.FindName("LocalRows");
+            var calibration = (Expander)theater.RootElement.FindName("Calibration");
+            var beat = (Button)theater.RootElement.FindName("Beat");
+            Check(!localSpeaker.IsOn && localOutputs.Visibility == Visibility.Collapsed, "电脑直连音响默认关闭");
+            localSpeaker.IsOn = true;
+            calibration.IsExpanded = true;
+            await Until(() => localOutputs.Visibility == Visibility.Visible && beat.IsLoaded);
+            Check(Find<DropDownButton>(localOutputs).Count() == 2 && beat.IsEnabled && (string)beat.Content == "播放校准节拍",
+                "电脑音响有独立左右选择，手动同步工具等候用户启动节拍");
+            localSpeaker.IsOn = false;
             using (controller.BeginTheaterPlayback())
                 Check(vm.StopCommand.CanExecute(null) && !source.IsEnabled, "家庭影院运行时可全部停止并锁定普通采集");
             await Until(() => source.IsEnabled);

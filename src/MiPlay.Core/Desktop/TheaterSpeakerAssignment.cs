@@ -1,4 +1,5 @@
 using DLNACast.Core.Audio;
+using MiPlay.Core.Audio;
 
 namespace MiPlay.Desktop.Services;
 
@@ -14,7 +15,8 @@ public enum TheaterSpeakerRole
 }
 
 public sealed record TheaterSpeakerAssignment(
-    string SpeakerId, TheaterSpeakerRole Role, int DelayMilliseconds = 1000, int? Volume = null);
+    string SpeakerId, TheaterSpeakerRole Role, int DelayMilliseconds = 1000, int? Volume = null,
+    TheaterStereoMix? Mix = null);
 
 public sealed record TheaterMemberStatus(TheaterSpeakerAssignment Assignment, string Name, CastStatus Status);
 

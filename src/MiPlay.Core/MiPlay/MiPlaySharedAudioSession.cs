@@ -13,7 +13,7 @@ namespace DLNACast.Core.MiPlay;
 /// </summary>
 public sealed class MiPlaySharedAudioSession : IAsyncDisposable
 {
-    private const int MaximumParticipantCount = 63;
+    private const int MaximumParticipantCount = AudioChannelRoutes.MaximumSharedRoutes;
     private readonly Lock gate = new();
     private readonly int startupParticipantCount;
     private readonly MiPlaySharedMediaCoordinator mediaCoordinator;
@@ -29,6 +29,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
     private readonly MiPlayCaptureDiscontinuityRecovery captureRecovery =
         new(PcmFrameFormat.MiPlayAac);
     private readonly IAsyncEnumerable<TheaterAudioBlock>? theaterAudio;
+    private readonly IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix>? theaterMixes;
     private CaptureHealth? theaterHealth;
     private long theaterDiscontinuities;
     private readonly CancellationTokenSource lifetime;
@@ -59,7 +60,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         CancellationTokenSource lifetime,
         bool drainBeforeMediaReady,
         bool disposeWhenEmpty,
-        IAsyncEnumerable<TheaterAudioBlock>? theaterAudio = null)
+        IAsyncEnumerable<TheaterAudioBlock>? theaterAudio = null,
+        IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix>? theaterMixes = null)
     {
         startupParticipantCount = participantCount;
         this.lifetime = lifetime;
@@ -81,12 +83,14 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         SourceBuffer = sourceBuffer;
         Capture = capture;
         this.theaterAudio = theaterAudio;
+        this.theaterMixes = theaterMixes;
         if (theaterAudio is not null) theaterHealth = new(DateTimeOffset.UtcNow, null, null, 0);
     }
 
     private PcmFrameBuffer? SourceBuffer { get; }
     private SwitchableAudioCaptureSource? Capture { get; }
     internal bool UsesTheaterAudio => theaterAudio is not null;
+    internal bool HasTheaterRoute(AudioChannelRoute route) => UsesTheaterAudio && routeEncoders.ContainsKey(route);
     internal CaptureHealth CaptureHealth => Capture?.Health ?? Volatile.Read(ref theaterHealth)!;
     internal CaptureBufferHealth? CaptureBufferHealth => SourceBuffer is { } buffer
         ? new(buffer.BufferedMilliseconds, buffer.Overruns, buffer.Underruns)
@@ -194,14 +198,18 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         string ffmpegPath,
         CancellationToken cancellationToken,
         IAacEncoderFactory? encoderFactory,
-        int audioBitRate)
+        int audioBitRate,
+        IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix> mixes)
     {
         ArgumentNullException.ThrowIfNull(audio);
         ArgumentNullException.ThrowIfNull(participantRoutes);
+        ArgumentNullException.ThrowIfNull(mixes);
         ArgumentException.ThrowIfNullOrWhiteSpace(ffmpegPath);
         MiPlayAudioQuality.Validate(audioBitRate);
         if (participantRoutes.Count is < 1 or > MaximumParticipantCount || participantRoutes.Any(route => !route.IsTheater()))
             throw new ArgumentOutOfRangeException(nameof(participantRoutes));
+        if (!new HashSet<AudioChannelRoute>(participantRoutes.Where(route => route.IsTheaterMix())).SetEquals(mixes.Keys))
+            throw new ArgumentException("Each custom theater route needs exactly one stereo mix.", nameof(mixes));
 
         var lifetime = new CancellationTokenSource();
         var encoders = new Dictionary<AudioChannelRoute, MiPlaySharedRouteEncoder>();
@@ -214,7 +222,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
                     lifetime.Token, encoderFactory, audioBitRate));
             }
             return new(participantRoutes.Count, encoders, null, null, lifetime,
-                drainBeforeMediaReady: true, disposeWhenEmpty: false, theaterAudio: audio);
+                drainBeforeMediaReady: true, disposeWhenEmpty: false, theaterAudio: audio, theaterMixes: mixes);
         }
         catch
         {
@@ -376,7 +384,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         try
         {
             await foreach (var frame in MiPlayTheaterPcmProjection.ProjectAsync(
-                theaterAudio!, routeEncoders.Keys.ToArray(), cancellationToken).ConfigureAwait(false))
+                theaterAudio!, routeEncoders.Keys.ToArray(), cancellationToken, theaterMixes).ConfigureAwait(false))
             {
                 await explicitCapturePlaybackGate.WaitUntilResumedAsync(cancellationToken).ConfigureAwait(false);
                 if (frame.Discontinuity) Interlocked.Increment(ref theaterDiscontinuities);

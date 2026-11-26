@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Text.Json;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -8,6 +7,7 @@ using Microsoft.UI.Xaml.Media;
 using MiPlay.Core.Audio;
 using MiPlay.Desktop.Services;
 using MiPlay.Platform.Windows;
+using MiPlay.Windows.ViewModels;
 using global::Windows.Graphics;
 using WinRT.Interop;
 
@@ -15,23 +15,21 @@ namespace MiPlay.Windows;
 
 public sealed partial class TheaterWindow : Window
 {
-    private static readonly (TheaterSpeakerRole Role, string Name)[] Roles =
-    [
-        (TheaterSpeakerRole.FrontLeft, "前置左"), (TheaterSpeakerRole.FrontRight, "前置右"),
-        (TheaterSpeakerRole.FrontCenter, "中置"), (TheaterSpeakerRole.SurroundMono, "单只环绕"),
-        (TheaterSpeakerRole.SurroundLeft, "左环绕"), (TheaterSpeakerRole.SurroundRight, "右环绕"),
-        (TheaterSpeakerRole.LowFrequency, "低音炮")
-    ];
     private readonly DesktopController controller;
     private readonly TheaterCastGroup group;
     private readonly string profilePath;
-    private readonly List<SpeakerRow> rows = [];
     private readonly SemaphoreSlim playbackGate = new(1, 1);
+    private readonly object localGate = new();
+    private readonly Dictionary<OutputRow, ActiveRoute> activeRoutes = [];
     private CancellationTokenSource? preview;
     private Task? previewDrain;
     private CancellationTokenSource? playback;
     private IDisposable? lease;
-    private bool closing;
+    private Task? localFeed;
+    private WindowsTheaterLocalOutput? localOutput;
+    private string? activeCaptureId;
+    private int feedLocal;
+    private bool allowLocalToggle, calibrating, closing, updatingLocalToggle;
     internal FrameworkElement RootElement => Root;
 
     internal TheaterWindow(DesktopController controller, string profileDirectory)
@@ -56,12 +54,12 @@ public sealed partial class TheaterWindow : Window
             sender.Hide();
         };
         group.MembersChanged += OnMembersChanged;
-        foreach (var (role, name) in Roles) AddRow(role, name);
         var saved = Load();
         CaptureFormat.SelectedIndex = Enum.IsDefined(saved.CaptureMode) ? (int)saved.CaptureMode : 0;
         Mode.SelectedIndex = saved.SurroundStrength > 0 ? 1 : 0;
-        Strength.Value = saved.SurroundStrength > 0 ? saved.SurroundStrength * 100 : 50;
-        RefreshChoices(saved.EndpointId, saved.Speakers);
+        Strength.Value = saved.SurroundStrength > 0 ? Math.Clamp(saved.SurroundStrength * 100, 1, 100) : 50;
+        LoadRoutes(saved);
+        RefreshChoices(saved.EndpointId);
         UpdateControls();
     }
 
@@ -69,24 +67,25 @@ public sealed partial class TheaterWindow : Window
     {
         if (playback is null && preview is null)
         {
-            try { RefreshChoices(SelectedEndpoint?.Id, CurrentSpeakers()); }
+            try { RefreshChoices(SelectedEndpoint?.Id); }
             catch (Exception ex) { ShowError(ex.Message); }
         }
         AppWindow.Show();
+        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+            presenter.Restore();
         Activate();
     }
 
     internal async Task CloseAsync()
     {
         closing = true;
-        preview?.Cancel();
         group.MembersChanged -= OnMembersChanged;
-        try
+        try { await StopAsync(); }
+        finally
         {
-            await StopAsync();
-            await group.DisposeAsync();
+            try { await group.DisposeAsync(); }
+            finally { Close(); }
         }
-        finally { Close(); }
     }
 
     internal async Task StopAsync()
@@ -100,100 +99,86 @@ public sealed partial class TheaterWindow : Window
             catch (Exception ex) { if (!closing) ShowError(ex.Message); }
         }
         await playbackGate.WaitAsync();
-        try { await group.StopAsync(); }
+        try { await StopPlaybackCoreAsync(); }
+        finally { playbackGate.Release(); }
+    }
+
+    private async Task StopPlaybackCoreAsync()
+    {
+        playback?.Cancel();
+        try
+        {
+            await group.StopAsync();
+            if (localFeed is not null) await localFeed;
+        }
         finally
         {
-            ReleasePlayback();
-            playbackGate.Release();
+            try
+            {
+                await Task.WhenAll(activeRoutes.Values.SelectMany(route =>
+                    new[] { route.Delay.DisposeAsync().AsTask(), route.Volume.DisposeAsync().AsTask() }));
+            }
+            finally
+            {
+                activeRoutes.Clear();
+                localFeed = null;
+                playback?.Dispose();
+                playback = null;
+                lease?.Dispose();
+                lease = null;
+                calibrating = allowLocalToggle = false;
+                activeCaptureId = null;
+                SetLocalOutput(null);
+                if (!closing) UpdateControls();
+            }
         }
     }
 
     private TheaterCaptureEndpoint? SelectedEndpoint => Endpoint.SelectedItem as TheaterCaptureEndpoint;
     private float SurroundStrength => Mode.SelectedIndex == 1 ? (float)(Strength.Value / 100) : 0;
 
-    private void AddRow(TheaterSpeakerRole role, string name)
-    {
-        var picker = new ComboBox { Header = name, DisplayMemberPath = nameof(SpeakerChoice.DisplayName),
-            HorizontalAlignment = HorizontalAlignment.Stretch };
-        var volume = new NumberBox { Header = "音量 %", Minimum = 0, Maximum = 100, Value = 25, SmallChange = 1 };
-        var delay = new NumberBox { Header = "延迟 ms", Minimum = 0, Maximum = 2000, Value = 1000, SmallChange = 1 };
-        var test = new Button { Content = "试听", VerticalAlignment = VerticalAlignment.Bottom };
-        var apply = new Button { Content = "应用", VerticalAlignment = VerticalAlignment.Bottom, IsEnabled = false };
-        var state = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        var grid = new Grid { ColumnSpacing = 8 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        foreach (var _ in new[] { volume, delay })
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(94) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        FrameworkElement[] controls = [picker, volume, delay, test, apply];
-        for (int i = 0; i < controls.Length; i++)
-        {
-            Grid.SetColumn(controls[i], i);
-            grid.Children.Add(controls[i]);
-        }
-        var content = new StackPanel { Spacing = 4, Children = { grid, state } };
-        SpeakerRows.Children.Add(content);
-        var row = new SpeakerRow(role, picker, volume, delay, test, apply, state);
-        rows.Add(row);
-        test.Click += async (_, _) => await RunAsync(async () =>
-        {
-            if (playback is null) await TestSpeakerAsync(row);
-            else if (GetAssignment(row) is { } assignment) await group.RetryMemberAsync(assignment.SpeakerId);
-        });
-        apply.Click += async (_, _) => await RunAsync(async () =>
-        {
-            if (GetAssignment(row) is not { } assignment) return;
-            await group.SetDelayAsync(assignment.SpeakerId, assignment.DelayMilliseconds);
-            await group.SetVolumeAsync(assignment.SpeakerId, assignment.Volume!.Value);
-            SaveProfile();
-        });
-    }
-
-    private void RefreshChoices(string? endpointId, IReadOnlyList<SavedSpeaker> saved)
-    {
-        var endpoints = WindowsTheaterCapture.GetEndpoints();
-        Endpoint.ItemsSource = endpoints;
-        Endpoint.SelectedItem = endpoints.FirstOrDefault(endpoint => endpoint.Id == endpointId);
-
-        var online = controller.GetOnlineTheaterSpeakers().OrderBy(speaker => speaker.Name).ToArray();
-        foreach (var row in rows)
-        {
-            var previous = saved.FirstOrDefault(speaker => speaker.Assignment.Role == row.Role);
-            var choices = new List<SpeakerChoice> { new(null, "未分配") };
-            choices.AddRange(online.Select(speaker => new SpeakerChoice(speaker.Id, speaker.Name)));
-            if (previous is not null && choices.All(choice => choice.Id != previous.Assignment.SpeakerId))
-                choices.Add(new(previous.Assignment.SpeakerId, previous.Name, Online: false));
-            row.Picker.ItemsSource = choices;
-            row.Picker.SelectedItem = choices.FirstOrDefault(choice => choice.Id == previous?.Assignment.SpeakerId) ?? choices[0];
-            row.Delay.Value = previous?.Assignment.DelayMilliseconds ?? 1000;
-            row.Volume.Value = previous?.Assignment.Volume ?? 25;
-        }
-    }
-
     private void OnModeChanged(object sender, SelectionChangedEventArgs args)
     {
         if (Strength is not null) Strength.IsEnabled = playback is null && preview is null && Mode.SelectedIndex == 1;
     }
+
     private async void OnRefresh(object sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
-        await controller.RefreshAsync();
-        RefreshChoices(SelectedEndpoint?.Id, CurrentSpeakers());
+        Refresh.IsEnabled = false;
+        try
+        {
+            await controller.RefreshAsync();
+            while (!closing && controller.Snapshot.Scanning) await Task.Delay(50);
+            if (!closing && playback is null && preview is null) RefreshChoices(SelectedEndpoint?.Id);
+        }
+        finally { if (!closing) Refresh.IsEnabled = playback is null && preview is null; }
     });
+
     private void OnSave(object sender, RoutedEventArgs args)
     {
         try { SaveProfile(); Status.Text = "已保存配置"; }
         catch (Exception ex) { ShowError(ex.Message); }
     }
+
     private async void OnStart(object sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
         var endpoint = SelectedEndpoint ?? throw new InvalidOperationException("请选择虚拟声卡的录音端。");
-        var assignments = CurrentSpeakers().Select(speaker => speaker.Assignment).ToArray();
-        SaveProfile();
+        var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
+        var local = LocalEnabled.IsOn ? PrepareLocal(null, endpoint.Id) : null;
         await StartAsync(WindowsTheaterCapture.ReadAsync(endpoint.Id, SurroundStrength, OnReading,
-            (TheaterCaptureMode)CaptureFormat.SelectedIndex), assignments);
+            (TheaterCaptureMode)CaptureFormat.SelectedIndex), assignments, rowIds, local, endpoint.Id, true, false);
     });
+
+    private async void OnBeat(object sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (calibrating) { await StopAsync(); return; }
+        var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
+        var local = LocalEnabled.IsOn ? PrepareLocal(null, SelectedEndpoint?.Id) : null;
+        await StartAsync(TheaterBeat.ReadAsync(), assignments, rowIds, local, SelectedEndpoint?.Id, true, true);
+    });
+
     private async void OnStop(object sender, RoutedEventArgs args) => await RunAsync(StopAsync);
+
     private async void OnMeter(object sender, RoutedEventArgs args)
     {
         if (preview is not null) { preview.Cancel(); return; }
@@ -224,74 +209,205 @@ public sealed partial class TheaterWindow : Window
             .ConfigureAwait(false)) { }
     }
 
-    private async Task StartAsync(IAsyncEnumerable<TheaterAudioBlock> audio, IReadOnlyList<TheaterSpeakerAssignment> assignments)
+    private async Task StartAsync(IAsyncEnumerable<TheaterAudioBlock> audio, IReadOnlyList<TheaterSpeakerAssignment> assignments,
+        Dictionary<OutputRow, string[]> rowIds, WindowsTheaterLocalOutput? startLocal, string? captureId,
+        bool localToggle, bool beat)
     {
         await playbackGate.WaitAsync();
+        var localTransferred = false;
         try
         {
             if (closing || preview is not null) throw new InvalidOperationException("请先结束录音端检测。");
             if (playback is not null) throw new InvalidOperationException("家庭影院已在播放。");
+            if (assignments.Count == 0 && startLocal is null) throw new InvalidOperationException("请选择至少一个播放目标。");
             lease = controller.BeginTheaterPlayback();
             playback = new();
-            UpdateControls();
             try
             {
-                await group.StartAsync(audio, assignments, controller.GetOnlineTheaterSpeakers(),
-                    controller.Snapshot.AudioBitRate, playback.Token);
+                var token = playback.Token;
+                activeCaptureId = captureId;
+                allowLocalToggle = localToggle;
+                calibrating = beat;
+                Volatile.Write(ref feedLocal, assignments.Count == 0 ? 1 : 0);
+                SetLocalOutput(startLocal);
+                localTransferred = true;
+                foreach (var (row, ids) in rowIds)
+                    activeRoutes.Add(row, new(ids,
+                        new LatestValueSender(120, value => SendGroupValueAsync(ids, value, true, token), () => { }),
+                        new LatestValueSender(120, value => SendGroupValueAsync(ids, value, false, token), () => { })));
+                UpdateControls();
+                Status.Text = beat ? "正在准备校准节拍" : "正在准备播放";
+                var source = FeedLocalAsync(audio, token);
+                if (assignments.Count == 0)
+                {
+                    localFeed = Task.Run(() => DrainLocalAsync(source, token));
+                    Status.Text = beat ? "正在播放校准节拍 · 电脑音响" : "正在播放 · 电脑音响";
+                }
+                else
+                {
+                    await group.StartAsync(source, assignments, controller.GetOnlineTheaterSpeakers(),
+                        controller.Snapshot.AudioBitRate, token);
+                }
             }
             catch
             {
-                try { await group.StopAsync(); }
-                finally { ReleasePlayback(); }
+                await StopPlaybackCoreAsync();
                 throw;
             }
         }
-        finally { playbackGate.Release(); }
-    }
-
-    private void ReleasePlayback()
-    {
-        playback?.Dispose();
-        playback = null;
-        lease?.Dispose();
-        lease = null;
-        if (!closing) UpdateControls();
-    }
-
-    private async Task TestSpeakerAsync(SpeakerRow row)
-    {
-        var assignment = GetAssignment(row) ?? throw new InvalidOperationException("请先给该位置分配音箱。");
-        await StartAsync(TestTone(), [assignment with { Volume = null }]);
-        var token = playback?.Token ?? new CancellationToken(true);
-        try { await Task.Delay(TimeSpan.FromSeconds(5), token); }
-        finally { await StopAsync(); }
-    }
-
-    private static async IAsyncEnumerable<TheaterAudioBlock> TestTone(
-        [EnumeratorCancellation] CancellationToken token = default)
-    {
-        TheaterChannel[] channels = [TheaterChannel.FrontLeft, TheaterChannel.FrontRight,
-            TheaterChannel.FrontCenter, TheaterChannel.LowFrequency, TheaterChannel.BackCenter,
-            TheaterChannel.SideLeft, TheaterChannel.SideRight];
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
-        long first = 0;
-        while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+        finally
         {
-            var data = new float[960 * channels.Length];
-            for (int frame = 0; frame < 960; frame++)
+            if (!localTransferred) startLocal?.Dispose();
+            playbackGate.Release();
+        }
+    }
+
+    private async Task DrainLocalAsync(IAsyncEnumerable<TheaterAudioBlock> audio, CancellationToken token)
+    {
+        try { await foreach (var _ in audio.WithCancellation(token).ConfigureAwait(false)) { } }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            DispatcherQueue.TryEnqueue(() =>
             {
-                var cursor = (first + frame) % 48_000;
-                if (cursor >= 17_280) continue;
-                var envelope = Math.Min(1, Math.Min(cursor, 17_280 - cursor) / 480f);
-                for (int channel = 0; channel < channels.Length; channel++)
+                if (closing || token.IsCancellationRequested) return;
+                ShowError(ex.Message);
+                _ = StopAsync();
+            });
+        }
+    }
+
+    private async IAsyncEnumerable<TheaterAudioBlock> FeedLocalAsync(
+        IAsyncEnumerable<TheaterAudioBlock> audio, [EnumeratorCancellation] CancellationToken token)
+    {
+        await foreach (var block in audio.WithCancellation(token).ConfigureAwait(false))
+        {
+            // The network senders may discard audio during their handshake.
+            WindowsTheaterLocalOutput? failed = null;
+            Exception? failure = null;
+            if (Volatile.Read(ref feedLocal) != 0)
+            {
+                lock (localGate)
                 {
-                    var hz = channels[channel] == TheaterChannel.LowFrequency ? 70 : 440;
-                    data[frame * channels.Length + channel] = .05f * envelope * MathF.Sin((float)(hz * Math.Tau * cursor / 48_000));
+                    try { localOutput?.Push(block); }
+                    catch (Exception ex)
+                    {
+                        failed = localOutput;
+                        localOutput = null;
+                        failure = ex;
+                    }
                 }
             }
-            yield return new(first, channels, data);
-            first += 960;
+            if (failure is not null)
+            {
+                try { failed?.Dispose(); }
+                catch (Exception ex) { System.Diagnostics.Trace.TraceWarning(ex.Message); }
+                var message = failure.Message;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (closing || token.IsCancellationRequested) return;
+                    updatingLocalToggle = true;
+                    try { LocalEnabled.IsOn = false; }
+                    finally { updatingLocalToggle = false; }
+                    ShowError($"电脑音响输出中断。{message}");
+                    if (activeRoutes.Count == 0) _ = StopAsync();
+                });
+            }
+            yield return block;
         }
+    }
+
+    private WindowsTheaterLocalOutput PrepareLocal(TheaterStereoMix? mix, string? captureId)
+    {
+        var row = localRow ?? throw new InvalidOperationException("电脑音响设置不可用。");
+        if (row.Device.SelectedItem is not OutputChoice { Key: { } id, Online: true } device)
+            throw new InvalidOperationException("请选择可用的电脑播放设备。");
+        mix ??= row.GetMix();
+        ValidateMix(mix, device.Name);
+        return new(id, mix, row.DelayMilliseconds, row.VolumePercent, captureId);
+    }
+
+    private void SetLocalOutput(WindowsTheaterLocalOutput? next)
+    {
+        WindowsTheaterLocalOutput? previous;
+        lock (localGate)
+        {
+            previous = localOutput;
+            localOutput = next;
+        }
+        if (!ReferenceEquals(previous, next)) previous?.Dispose();
+    }
+
+    private async void OnLocalToggled(object sender, RoutedEventArgs args)
+    {
+        if (localRow is null) return;
+        LocalRows.Visibility = LocalEnabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        if (updatingLocalToggle || playback is null || !allowLocalToggle) return;
+        await RunAsync(async () =>
+        {
+            if (!LocalEnabled.IsOn)
+            {
+                SetLocalOutput(null);
+                if (activeRoutes.Count == 0) await StopAsync();
+                return;
+            }
+            try { SetLocalOutput(PrepareLocal(null, activeCaptureId)); }
+            catch
+            {
+                updatingLocalToggle = true;
+                try { LocalEnabled.IsOn = false; }
+                finally { updatingLocalToggle = false; }
+                throw;
+            }
+        });
+    }
+
+    private void ApplyDelay(OutputRow row)
+    {
+        if (playback is null) return;
+        if (row.Local) { lock (localGate) localOutput?.SetDelay(row.DelayMilliseconds); }
+        else if (activeRoutes.TryGetValue(row, out var route)) route.Delay.Schedule(row.DelayMilliseconds);
+    }
+
+    private void ApplyVolume(OutputRow row)
+    {
+        if (playback is null) return;
+        if (row.Local) { lock (localGate) localOutput?.SetVolume(row.VolumePercent); }
+        else if (activeRoutes.TryGetValue(row, out var route)) route.Volume.Schedule(row.VolumePercent);
+    }
+
+    private async Task SendGroupValueAsync(string[] ids, int value, bool delay, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return;
+        try
+        {
+            await Task.WhenAll(ids.Select(id => delay
+                ? group.SetDelayAsync(id, value, token) : group.SetVolumeAsync(id, value, token))).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!closing && !token.IsCancellationRequested) ShowError(ex.Message);
+            });
+        }
+    }
+
+    private async Task TestOutputAsync(OutputRow row, bool left)
+    {
+        var mix = row.GetMix();
+        var channels = left ? mix.Left : mix.Right;
+        if (channels.Count == 0) throw new InvalidOperationException("这一侧当前设为静音。");
+        var isolated = left ? new TheaterStereoMix(channels, []) : new TheaterStereoMix([], channels);
+        Dictionary<OutputRow, string[]> rows = [];
+        var assignments = row.Local ? [] : BuildAssignments([row], row, isolated, out rows);
+        var local = row.Local ? PrepareLocal(isolated, SelectedEndpoint?.Id) : null;
+        await StartAsync(TheaterBeat.ReadAsync(), assignments, rows, local, SelectedEndpoint?.Id, false, false);
+        var run = playback;
+        if (run is null) return;
+        try { await Task.Delay(TimeSpan.FromSeconds(5), run.Token); }
+        finally { if (ReferenceEquals(run, playback)) await StopAsync(); }
     }
 
     private void OnReading(TheaterCaptureReading reading) => DispatcherQueue.TryEnqueue(() =>
@@ -305,42 +421,42 @@ public sealed partial class TheaterWindow : Window
 
     private static string ChannelName(TheaterChannel channel) => channel switch
     {
-        TheaterChannel.FrontLeft => "左前", TheaterChannel.FrontRight => "右前",
+        TheaterChannel.FrontLeft => "前左", TheaterChannel.FrontRight => "前右",
         TheaterChannel.FrontCenter => "中置", TheaterChannel.LowFrequency => "低频",
-        TheaterChannel.BackLeft => "左后", TheaterChannel.BackRight => "右后",
-        TheaterChannel.SideLeft => "左环绕", TheaterChannel.SideRight => "右环绕", _ => "后方"
+        TheaterChannel.BackLeft => "后左", TheaterChannel.BackRight => "后右",
+        TheaterChannel.SideLeft => "侧左", TheaterChannel.SideRight => "侧右", _ => "后中"
     };
 
     private void OnMembersChanged(object? sender, EventArgs args) => DispatcherQueue.TryEnqueue(() =>
     {
-        if (closing || playback is null) return;
+        if (closing || playback is null || playback.IsCancellationRequested) return;
         var members = group.Members;
-        foreach (var row in rows)
+        var playing = members.Count(member => member.Status.State == DesktopCastState.Casting);
+        if (playing > 0) Volatile.Write(ref feedLocal, 1);
+        foreach (var (row, route) in activeRoutes)
         {
-            var member = members.FirstOrDefault(member => member.Assignment.Role == row.Role);
-            row.State.Text = member?.Status.Message ?? "";
-            row.Test.Content = "补连";
-            row.Test.IsEnabled = member?.Status.State is DesktopCastState.Error or DesktopCastState.Idle;
-            row.Apply.IsEnabled = member is not null;
+            var states = members.Where(member => route.SpeakerIds.Contains(member.Assignment.SpeakerId, StringComparer.OrdinalIgnoreCase)).ToArray();
+            row.State.Text = string.Join(" · ", states.Select(member => $"{member.Name} {member.Status.Message}"));
+            row.State.Visibility = states.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            row.Retry.Visibility = states.Any(member => member.Status.State is DesktopCastState.Error or DesktopCastState.Idle)
+                ? Visibility.Visible : Visibility.Collapsed;
         }
-        Status.Text = $"{members.Count(member => member.Status.State == DesktopCastState.Casting)} / {members.Count} 台音箱正在播放";
+        Status.Text = $"{(calibrating ? "校准节拍 · " : "")}{playing} / {members.Count} 台网络音响正在播放";
     });
 
     private void UpdateControls()
     {
         var idle = playback is null && preview is null;
-        Endpoint.IsEnabled = CaptureFormat.IsEnabled = Mode.IsEnabled = Refresh.IsEnabled = Start.IsEnabled = idle;
+        Endpoint.IsEnabled = CaptureFormat.IsEnabled = Mode.IsEnabled = Refresh.IsEnabled = Start.IsEnabled = AddOutput.IsEnabled = idle;
         Strength.IsEnabled = idle && Mode.SelectedIndex == 1;
         Meter.Content = preview is null ? "检测录音端" : "停止检测";
         Meter.IsEnabled = playback is null;
         Stop.IsEnabled = playback is not null;
-        foreach (var row in rows)
-        {
-            row.Picker.IsEnabled = row.Test.IsEnabled = idle;
-            row.Test.Content = idle ? "试听" : "补连";
-            row.Apply.IsEnabled = false;
-            if (idle) row.State.Text = "";
-        }
+        LocalEnabled.IsEnabled = idle || allowLocalToggle;
+        Beat.IsEnabled = idle || calibrating;
+        Beat.Content = calibrating ? "停止校准节拍" : "播放校准节拍";
+        foreach (var row in networkRows) row.UpdateControls(idle, activeRoutes.ContainsKey(row));
+        localRow?.UpdateControls(idle, playback is not null && LocalEnabled.IsOn);
         if (idle) Status.Text = "";
     }
 
@@ -354,37 +470,40 @@ public sealed partial class TheaterWindow : Window
 
     private void ShowError(string message) { Error.Message = message; Error.IsOpen = true; }
 
-    private static TheaterSpeakerAssignment? GetAssignment(SpeakerRow row) =>
-        row.Picker.SelectedItem is SpeakerChoice { Id: { } id }
-            ? new(id, row.Role, int.CreateSaturating(double.IsFinite(row.Delay.Value) ? row.Delay.Value : 1000),
-                int.CreateSaturating(double.IsFinite(row.Volume.Value) ? row.Volume.Value : 25))
-            : null;
+    private sealed record ActiveRoute(string[] SpeakerIds, LatestValueSender Delay, LatestValueSender Volume);
+}
 
-    private SavedSpeaker[] CurrentSpeakers() => rows.Select(row => (Row: row, Assignment: GetAssignment(row)))
-        .Where(item => item.Assignment is not null)
-        .Select(item => new SavedSpeaker(item.Assignment!, ((SpeakerChoice)item.Row.Picker.SelectedItem).Name)).ToArray();
-
-    private void SaveProfile()
+internal static class TheaterBeat
+{
+    internal static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
+        [EnumeratorCancellation] CancellationToken token = default)
     {
-        var temporary = profilePath + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(new TheaterProfile(SelectedEndpoint?.Id,
-            SurroundStrength, CurrentSpeakers(), (TheaterCaptureMode)CaptureFormat.SelectedIndex)));
-        File.Move(temporary, profilePath, true);
+        var channels = TheaterAudioBlock.Surround71Layout;
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
+        long first = 0;
+        const int block = TheaterAudioBlock.SampleRate / 50;
+        const long period = TheaterAudioBlock.SampleRate * 3L;
+        const long accent = TheaterAudioBlock.SampleRate * 3 / 10;
+        const int pulseLength = TheaterAudioBlock.SampleRate / 24;
+        while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+        {
+            var data = new float[block * channels.Count];
+            for (var frame = 0; frame < block; frame++)
+            {
+                var cursor = (first + frame) % period;
+                var accentPulse = cursor >= accent && cursor < accent + pulseLength;
+                if (accentPulse) cursor -= accent;
+                if (cursor >= pulseLength) continue;
+                var enveloped = Math.Min(1, Math.Min(cursor, pulseLength - cursor) / 144f);
+                var gain = enveloped * (accentPulse ? .025f : .05f);
+                for (var channel = 0; channel < channels.Count; channel++)
+                {
+                    var hz = channels[channel] == TheaterChannel.LowFrequency ? 70 : 900;
+                    data[frame * channels.Count + channel] = gain * MathF.Sin((float)(hz * Math.Tau * cursor / TheaterAudioBlock.SampleRate));
+                }
+            }
+            yield return new(first, channels, data);
+            first += block;
+        }
     }
-
-    private TheaterProfile Load()
-    {
-        try { return JsonSerializer.Deserialize<TheaterProfile>(File.ReadAllText(profilePath)) ?? new(null, 0, []); }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return new(null, 0, []); }
-    }
-
-    public sealed record SpeakerChoice(string? Id, string Name, bool Online = true)
-    {
-        public string DisplayName => Online ? Name : $"离线 · {Name}";
-    }
-    private sealed record SpeakerRow(TheaterSpeakerRole Role, ComboBox Picker, NumberBox Volume, NumberBox Delay,
-        Button Test, Button Apply, TextBlock State);
-    private sealed record SavedSpeaker(TheaterSpeakerAssignment Assignment, string Name);
-    private sealed record TheaterProfile(string? EndpointId, float SurroundStrength, SavedSpeaker[] Speakers,
-        TheaterCaptureMode CaptureMode = TheaterCaptureMode.EndpointFormat);
 }

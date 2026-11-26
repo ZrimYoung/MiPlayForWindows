@@ -72,6 +72,31 @@ public sealed class TheaterCastGroupTests
         Assert.Empty(group.Members);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CustomDestinationKeepsIndependentLeftAndRightOrAnExplicitlySilentMix(bool silent)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var receiver = Speaker("destination", 11);
+        var transport = new Transport();
+        using var platform = new Output();
+        await using var group = new TheaterCastGroup(platform, new Discovery(receiver), () => transport,
+            () => "fake", new EncoderFactory());
+        List<TheaterChannel> left = silent ? [] : [TheaterChannel.FrontLeft];
+        List<TheaterChannel> right = silent ? [] : [TheaterChannel.FrontRight];
+        var started = group.StartAsync(Input(), [new(receiver.Id, TheaterSpeakerRole.FrontCenter, Mix: new(left, right))],
+            [receiver], cancellationToken: timeout.Token);
+        left.Add(TheaterChannel.FrontCenter);
+        right.Clear();
+        await started;
+
+        Assert.Equal<byte>(silent ? [0, 0, 0, 0] : [0, 240, 0, 16], transport.FirstPcm!);
+        Assert.True(transport.Request!.ChannelRoute.IsTheaterMix());
+        var unknown = transport.Request with { ChannelRoute = AudioChannelRoutes.TheaterMixRoute(1) };
+        Assert.Throws<ArgumentException>(unknown.Validate);
+    }
+
     [Fact]
     public async Task RequiredOfflineRolePreventsOpeningAnEncoderOrReceiver()
     {
@@ -86,8 +111,10 @@ public sealed class TheaterCastGroupTests
         Assert.Empty(group.Members);
     }
 
-    [Fact]
-    public async Task MissingMemberRejoinsByStableIdentityAtTheSharedTimeline()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingMemberRejoinsByStableIdentityAtTheSharedTimeline(bool customPair)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var left = Speaker("left", 11);
@@ -101,14 +128,19 @@ public sealed class TheaterCastGroupTests
             transports.Writer.TryWrite(transport);
             return transport;
         }, () => "fake", new EncoderFactory());
-        await group.StartAsync(Input(),
-            [new(left.Id, TheaterSpeakerRole.FrontLeft), new(right.Id, TheaterSpeakerRole.FrontRight)],
+        TheaterSpeakerAssignment[] targets = customPair
+            ? [new(left.Id, TheaterSpeakerRole.FrontLeft, Mix: new([TheaterChannel.FrontLeft], [TheaterChannel.FrontLeft])),
+               new(right.Id, TheaterSpeakerRole.FrontLeft, Mix: new([TheaterChannel.FrontRight], [TheaterChannel.FrontRight]))]
+            : [new(left.Id, TheaterSpeakerRole.FrontLeft), new(right.Id, TheaterSpeakerRole.FrontRight)];
+        await group.StartAsync(Input(), targets,
             [left, right], cancellationToken: timeout.Token);
         var first = await transports.Reader.ReadAsync(timeout.Token);
         var second = await transports.Reader.ReadAsync(timeout.Token);
         var disconnected = first.Request!.Renderer.Udn == right.Id ? first : second;
         var surviving = ReferenceEquals(disconnected, first) ? second : first;
         Assert.Same(disconnected.Request!.SharedAudioSession, surviving.Request!.SharedAudioSession);
+        Assert.NotEqual(disconnected.Request.ChannelRoute, surviving.Request.ChannelRoute);
+        if (customPair) Assert.Equal<byte>([0, 240, 0, 240], surviving.FirstPcm!);
         disconnected.Disconnect();
         var rejoined = await transports.Reader.ReadAsync(timeout.Token);
         await rejoined.Ready.Task.WaitAsync(timeout.Token);
@@ -116,8 +148,8 @@ public sealed class TheaterCastGroupTests
         Assert.True(rejoined.IsLateJoin);
         Assert.Same(surviving.Request.SharedAudioSession, rejoined.Request!.SharedAudioSession);
         Assert.Equal(rightAfterRediscovery.Renderer.Address, rejoined.Request.Renderer.Address);
-        Assert.Equal(AudioChannelRoute.TheaterFrontRight, rejoined.Request.ChannelRoute);
-        Assert.Equal<byte>([161, 22, 161, 22], rejoined.FirstPcm!);
+        Assert.Equal(disconnected.Request.ChannelRoute, rejoined.Request.ChannelRoute);
+        Assert.Equal<byte>(customPair ? [0, 16, 0, 16] : [161, 22, 161, 22], rejoined.FirstPcm!);
     }
 
     private static async IAsyncEnumerable<TheaterAudioBlock> Input(
