@@ -156,13 +156,18 @@ public sealed partial class TheaterWindow : Window
 
     private void OnSave(object sender, RoutedEventArgs args)
     {
-        try { SaveProfile(); Status.Text = "已保存配置"; }
+        try { SaveProfile(); SetStatus("已保存配置"); }
         catch (Exception ex) { ShowError(ex.Message); }
     }
 
     private async void OnStart(object sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
-        var endpoint = SelectedEndpoint ?? throw new InvalidOperationException("请选择虚拟声卡的录音端。");
+        if (SelectedEndpoint is not { } endpoint)
+        {
+            CaptureOptions.IsExpanded = true;
+            Endpoint.Focus(FocusState.Programmatic);
+            throw new InvalidOperationException("请选择虚拟声卡的录音端。");
+        }
         var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
         var local = LocalEnabled.IsOn ? PrepareLocal(null, endpoint.Id) : null;
         await StartAsync(WindowsTheaterCapture.ReadAsync(endpoint.Id, SurroundStrength, OnReading,
@@ -236,12 +241,12 @@ public sealed partial class TheaterWindow : Window
                         new LatestValueSender(120, value => SendGroupValueAsync(ids, value, true, token), () => { }),
                         new LatestValueSender(120, value => SendGroupValueAsync(ids, value, false, token), () => { })));
                 UpdateControls();
-                Status.Text = beat ? "正在准备校准节拍" : "正在准备播放";
+                SetStatus(beat ? "正在准备校准节拍" : "正在准备播放");
                 var source = FeedLocalAsync(audio, token);
                 if (assignments.Count == 0)
                 {
                     localFeed = Task.Run(() => DrainLocalAsync(source, token));
-                    Status.Text = beat ? "正在播放校准节拍 · 电脑音响" : "正在播放 · 电脑音响";
+                    SetStatus(beat ? "正在播放校准节拍 · 电脑音响" : "正在播放 · 电脑音响");
                 }
                 else
                 {
@@ -441,7 +446,7 @@ public sealed partial class TheaterWindow : Window
             row.Retry.Visibility = states.Any(member => member.Status.State is DesktopCastState.Error or DesktopCastState.Idle)
                 ? Visibility.Visible : Visibility.Collapsed;
         }
-        Status.Text = $"{(calibrating ? "校准节拍 · " : "")}{playing} / {members.Count} 台网络音响正在播放";
+        SetStatus($"{(calibrating ? "校准节拍 · " : "")}{playing} / {members.Count} 台网络音响正在播放");
     });
 
     private void UpdateControls()
@@ -457,7 +462,13 @@ public sealed partial class TheaterWindow : Window
         Beat.Content = calibrating ? "停止校准节拍" : "播放校准节拍";
         foreach (var row in networkRows) row.UpdateControls(idle, activeRoutes.ContainsKey(row));
         localRow?.UpdateControls(idle, playback is not null && LocalEnabled.IsOn);
-        if (idle) Status.Text = "";
+        if (idle) SetStatus("");
+    }
+
+    private void SetStatus(string text)
+    {
+        Status.Text = text;
+        Status.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async Task RunAsync(Func<Task> operation)

@@ -1,64 +1,69 @@
 <Window x:Class="MiPlay.Windows.TheaterWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-  <ScrollViewer x:Name="Root" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
-                Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
-    <StackPanel Margin="28,20" Spacing="16" MaxWidth="900">
-      <TextBlock Text="家庭影院" Style="{StaticResource TitleTextBlockStyle}" />
-      <Grid ColumnSpacing="12">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-        <ComboBox x:Name="Endpoint" Header="录音端点" HorizontalAlignment="Stretch" DisplayMemberPath="Name" />
-        <Button Grid.Column="1" x:Name="Refresh" Content="刷新设备" VerticalAlignment="Bottom" Click="OnRefresh" />
-      </Grid>
-      <TextBlock Text="把播放器输出到与此录音端配对的虚拟播放端。" TextWrapping="Wrap"
-                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-      <Grid ColumnSpacing="16">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-        <ComboBox x:Name="CaptureFormat" Header="采集格式" HorizontalAlignment="Stretch" SelectedIndex="0">
-          <ComboBoxItem Content="跟随录音端格式" />
-          <ComboBoxItem Content="独占 5.1（后环绕）" />
-          <ComboBoxItem Content="独占 5.1（侧环绕）" />
-          <ComboBoxItem Content="独占 7.1" />
-        </ComboBox>
-        <Slider Grid.Column="1" x:Name="Strength" Header="环绕强度" Minimum="1" Maximum="100"
-                Value="50" StepFrequency="1" IsEnabled="False" />
-      </Grid>
-      <StackPanel>
-        <ComboBox x:Name="Mode" Header="声道处理" HorizontalAlignment="Stretch" SelectedIndex="0"
-                  SelectionChanged="OnModeChanged">
-          <ComboBoxItem Content="原始声道" />
-          <ComboBoxItem Content="补充后方环境声" />
-        </ComboBox>
+  <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="28,20" Spacing="16" MaxWidth="900">
+        <TextBlock Text="家庭影院" Style="{StaticResource TitleTextBlockStyle}" />
+        <Expander x:Name="CaptureOptions" Header="录音与声道处理" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+          <StackPanel Spacing="12">
+            <ComboBox x:Name="Endpoint" Header="录音端点" HorizontalAlignment="Stretch" DisplayMemberPath="Name" />
+            <TextBlock Text="把播放器输出到与此录音端配对的虚拟播放端。" TextWrapping="Wrap"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <Grid ColumnSpacing="16">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <ComboBox x:Name="CaptureFormat" Header="采集格式" HorizontalAlignment="Stretch" SelectedIndex="0">
+                <ComboBoxItem Content="跟随录音端格式" />
+                <ComboBoxItem Content="独占 5.1（后环绕）" />
+                <ComboBoxItem Content="独占 5.1（侧环绕）" />
+                <ComboBoxItem Content="独占 7.1" />
+              </ComboBox>
+              <Slider Grid.Column="1" x:Name="Strength" Header="环绕强度" Minimum="1" Maximum="100"
+                      Value="50" StepFrequency="1" IsEnabled="False" />
+            </Grid>
+            <ComboBox x:Name="Mode" Header="声道处理" HorizontalAlignment="Stretch" SelectedIndex="0"
+                      SelectionChanged="OnModeChanged">
+              <ComboBoxItem Content="原始声道" />
+              <ComboBoxItem Content="补充后方环境声" />
+            </ComboBox>
+            <Border Padding="14" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+              <StackPanel Spacing="6">
+                <TextBlock x:Name="InputFormat" Text="等待录音端信号" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                <TextBlock x:Name="ChannelLevels" TextWrapping="Wrap" />
+                <TextBlock x:Name="CaptureDetails" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Button x:Name="Meter" Content="检测录音端" Click="OnMeter" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Expander>
+        <Expander x:Name="Calibration" Header="手动同步校准" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+          <StackPanel Spacing="10">
+            <TextBlock Text="播放同一组节拍声。给先响的音响加延迟，直到听到的节拍合在一起。" TextWrapping="Wrap" />
+            <Button x:Name="Beat" Content="播放校准节拍" Click="OnBeat" />
+          </StackPanel>
+        </Expander>
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+          <TextBlock Text="音响声道分配" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+            <Button x:Name="Refresh" Content="刷新设备" Click="OnRefresh" />
+            <Button x:Name="AddOutput" Content="添加音响" Click="OnAddOutput" />
+          </StackPanel>
+        </Grid>
+        <StackPanel x:Name="SpeakerRows" Spacing="8" />
+        <ToggleSwitch x:Name="LocalEnabled" Header="电脑直连音响" OnContent="输出" OffContent="关闭" Toggled="OnLocalToggled" />
+        <StackPanel x:Name="LocalRows" Spacing="8" Visibility="Collapsed" />
       </StackPanel>
-      <Border Padding="14" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
-        <StackPanel Spacing="6">
-          <TextBlock x:Name="InputFormat" Text="等待录音端信号" Style="{StaticResource BodyStrongTextBlockStyle}" />
-          <TextBlock x:Name="ChannelLevels" TextWrapping="Wrap" />
-          <TextBlock x:Name="CaptureDetails" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-          <Button x:Name="Meter" Content="检测录音端" Click="OnMeter" />
-        </StackPanel>
-      </Border>
-      <Grid ColumnSpacing="12">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-        <TextBlock Text="音响声道分配" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
-        <Button Grid.Column="1" x:Name="AddOutput" Content="添加音响" Click="OnAddOutput" />
-      </Grid>
-      <StackPanel x:Name="SpeakerRows" Spacing="8" />
-      <ToggleSwitch x:Name="LocalEnabled" Header="电脑直连音响" OnContent="输出" OffContent="关闭" Toggled="OnLocalToggled" />
-      <StackPanel x:Name="LocalRows" Spacing="8" Visibility="Collapsed" />
-      <Expander x:Name="Calibration" Header="手动同步校准" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-        <StackPanel Spacing="10">
-          <TextBlock Text="播放同一组节拍声。给先响的音响加延迟，直到听到的节拍合在一起。" TextWrapping="Wrap" />
-          <Button x:Name="Beat" Content="播放校准节拍" Click="OnBeat" />
-        </StackPanel>
-      </Expander>
+    </ScrollViewer>
+    <StackPanel Grid.Row="1" Padding="28,12" Spacing="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
       <StackPanel Orientation="Horizontal" Spacing="8">
         <Button x:Name="Start" Style="{StaticResource AccentButtonStyle}" Content="开始投放" Click="OnStart" />
         <Button x:Name="Stop" Content="停止" Click="OnStop" IsEnabled="False" />
         <Button x:Name="Save" Content="保存配置" Click="OnSave" />
       </StackPanel>
-      <TextBlock x:Name="Status" TextWrapping="Wrap" />
+      <TextBlock x:Name="Status" TextWrapping="Wrap" Visibility="Collapsed" />
       <InfoBar x:Name="Error" IsOpen="False" IsClosable="True" Severity="Error" />
     </StackPanel>
-  </ScrollViewer>
+  </Grid>
 </Window>
