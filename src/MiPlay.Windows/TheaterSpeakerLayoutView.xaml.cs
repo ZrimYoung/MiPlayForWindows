@@ -1,7 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using MiPlay.Core.Audio;
 
@@ -76,9 +75,8 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
         if (button.ReadLocalValue(HorizontalAlignmentProperty) == DependencyProperty.UnsetValue)
             button.HorizontalAlignment = HorizontalAlignment.Center;
         button.Content = new StackPanel { Spacing = 0, Children = { title, detail } };
-        var flyout = new Flyout { Placement = FlyoutPlacementMode.Auto };
+        var flyout = new Flyout();
         button.Flyout = flyout;
-        button.Loaded += (_, _) => flyout.XamlRoot = button.XamlRoot;
         var header = $"{name} · {code}";
         var marker = new Marker(button, detail, flyout, channel, header, code);
         AutomationProperties.SetName(button, header);
