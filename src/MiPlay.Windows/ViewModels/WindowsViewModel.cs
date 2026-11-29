@@ -222,6 +222,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
         ApplyAudioRoute(snapshot);
         Scanning = snapshot.Scanning;
         DiscoveryHint = snapshot.DiscoveryMessage;
+        ApplySourceRouting(snapshot);
 
         var wasEmpty = IsEmpty;
         var previousStatus = StatusText;

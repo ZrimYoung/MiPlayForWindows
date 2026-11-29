@@ -1,0 +1,71 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:local="using:MiPlay.Windows" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="MiPlay.Windows.QuickControlWindow">
+  <Grid x:Name="Root" Background="Transparent">
+    <Grid.Resources>
+      <local:BooleanVisibilityConverter x:Key="VisibleWhenTrue" />
+    </Grid.Resources>
+    <Border x:Name="OpaqueBackground" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" IsHitTestVisible="False" />
+    <Image x:Name="AlbumBackground" Stretch="UniformToFill" IsHitTestVisible="False" />
+    <Grid Padding="18" RowSpacing="14">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <TextBlock Text="MiPlay" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+          <Button Content="打开" Click="OnOpen" />
+          <Button Content="设置" Click="OnSettings" />
+        </StackPanel>
+      </Grid>
+      <local:NowPlayingCard x:Name="MediaCard" Grid.Row="1" />
+      <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Spacing="12">
+          <TextBlock Text="{Binding DiscoveryHint}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+          <TextBlock Text="等待音箱出现" Visibility="{Binding IsEmpty, Converter={StaticResource VisibleWhenTrue}}" />
+          <ItemsControl ItemsSource="{Binding Items}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Spacing="10" />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="8" Padding="12">
+                  <StackPanel Spacing="8">
+                    <Grid ColumnSpacing="10">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <StackPanel>
+                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding StateText}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+                      </StackPanel>
+                      <Button Grid.Column="1" Content="{Binding SelectionLabel}" Command="{Binding ToggleCommand}" IsEnabled="{Binding CanToggle}" VerticalAlignment="Center" />
+                    </Grid>
+                    <StackPanel Visibility="{Binding HasControls, Converter={StaticResource VisibleWhenTrue}}">
+                      <TextBlock Text="{Binding VolumeLabel}" Style="{StaticResource CaptionTextBlockStyle}" />
+                      <Slider Value="{Binding Volume, Mode=TwoWay}" Minimum="0" Maximum="100" StepFrequency="1" IsEnabled="{Binding CanAdjustVolume}" AutomationProperties.Name="音箱音量" />
+                    </StackPanel>
+                    <Button Content="连接缺失成员" Command="{Binding RecoverCommand}" Visibility="{Binding CanRecover, Converter={StaticResource VisibleWhenTrue}}" />
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <InfoBar IsOpen="{Binding HasError}" Message="{Binding ErrorText}" Severity="Error" IsClosable="False" />
+        </StackPanel>
+      </ScrollViewer>
+      <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8">
+        <Button Content="重新扫描" Command="{Binding RefreshCommand}" />
+        <Button Content="全部停止" Command="{Binding StopCommand}" />
+      </StackPanel>
+    </Grid>
+  </Grid>
+</Window>

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -44,9 +45,14 @@ def copy_winui_resources(build_output, output):
 
 
 def main():
+    global VERSION
     parser = argparse.ArgumentParser()
     parser.add_argument("platform", choices=["macos", "windows"])
+    parser.add_argument("--version", default=VERSION, help="Unique local build version")
     args = parser.parse_args()
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?", args.version):
+        parser.error("Version must have the form 0.7.0 or 0.7.0-preview.1")
+    VERSION = args.version
     if args.platform == "windows" and sys.platform != "win32":
         parser.error("The WinUI 3 Windows package must be built on Windows with the .NET 10 SDK")
     spec = importlib.util.spec_from_file_location("ffmpeg_dependency", ROOT / "scripts/prepare-desktop-ffmpeg.py")

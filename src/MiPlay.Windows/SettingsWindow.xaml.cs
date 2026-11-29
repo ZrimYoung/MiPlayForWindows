@@ -2,7 +2,9 @@ using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using MiPlay.Windows.Appearance;
 using MiPlay.Windows.ViewModels;
 using global::Windows.Graphics;
 using WinRT.Interop;
@@ -13,16 +15,19 @@ public sealed partial class SettingsWindow : Window
 {
     private readonly AppWindow appWindow;
     private readonly WindowsViewModel viewModel;
+    private readonly App application;
+    private readonly WindowAppearance appearance;
     internal FrameworkElement RootElement => Root;
 
-    public SettingsWindow(WindowsViewModel viewModel)
+    public SettingsWindow(WindowsViewModel viewModel, App application)
     {
         this.viewModel = viewModel;
+        this.application = application;
         InitializeComponent();
         Root.DataContext = viewModel;
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
-        SystemBackdrop = new MicaBackdrop();
+        appearance = new(this, Root, AlbumBackground, application.Appearance, application.NowPlaying);
         var handle = WindowNative.GetWindowHandle(this);
         var id = Win32Interop.GetWindowIdFromWindow(handle);
         appWindow = AppWindow.GetFromWindowId(id);
@@ -31,7 +36,7 @@ public sealed partial class SettingsWindow : Window
         if (File.Exists(icon)) appWindow.SetIcon(icon);
         var scale = Math.Max(1, GetDpiForWindow(handle) / 96d);
         var area = DisplayArea.GetFromWindowId(id, DisplayAreaFallback.Primary).WorkArea;
-        var width = Math.Min((int)(560 * scale), area.Width - 32);
+        var width = Math.Min((int)(870 * scale), area.Width - 32);
         var height = Math.Min((int)(760 * scale), area.Height - 32);
         appWindow.MoveAndResize(new RectInt32(area.X + (area.Width - width) / 2,
             area.Y + (area.Height - height) / 2, width, height));
@@ -45,6 +50,8 @@ public sealed partial class SettingsWindow : Window
             };
         }
         Activated += OnAudioRouteActivated;
+        InitializePreferences();
+        SettingsNavigation.SelectedItem = AppearanceCategory;
     }
 
     public void ShowAndActivate()
@@ -57,7 +64,10 @@ public sealed partial class SettingsWindow : Window
     private async void OnAudioRouteActivated(object sender, WindowActivatedEventArgs args)
     {
         if (args.WindowActivationState != WindowActivationState.Deactivated)
+        {
             await viewModel.RefreshAudioRouteEndpointsAsync();
+            await viewModel.RefreshDirectOutputDevicesAsync();
+        }
     }
 
     private async void OnRefreshAudioRouteEndpoints(object sender, RoutedEventArgs args) =>

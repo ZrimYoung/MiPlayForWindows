@@ -47,6 +47,7 @@ public partial class App : Application
             }
             desktopController = controller;
             viewModel = new WindowsViewModel(controller, DispatcherQueue.GetForCurrentThread());
+            InitializePresentation(controller);
             viewModel.StopTheater = async () =>
             {
                 if (synchronizationWindow is not null) await synchronizationWindow.StopAsync();
@@ -59,7 +60,7 @@ public partial class App : Application
                 {
                     trayMenu = new TrayMenuWindow(window.ShowAndActivate, viewModel.StopAsync, ExitAsync, () => ShowSettings());
                     tray = new TrayIconService(WindowNative.GetWindowHandle(window),
-                        (_, _) => window.ShowAndActivate(), (x, y) => trayMenu.ShowAt(x, y));
+                        ShowQuickControl, (x, y) => trayMenu.ShowAt(x, y));
                 }
                 catch (Exception e)
                 {
@@ -108,7 +109,7 @@ public partial class App : Application
     {
         if (settingsWindow is null)
         {
-            settingsWindow = new SettingsWindow(viewModel!);
+            settingsWindow = new SettingsWindow(viewModel!, this);
             settingsWindow.Closed += (_, _) => settingsWindow = null;
         }
         settingsWindow.ShowAndActivate();
@@ -141,6 +142,8 @@ public partial class App : Application
             catch (Exception e) { store?.Log("browser-shutdown", e.Message); }
             try { if (theaterWindow is not null) await theaterWindow.CloseAsync(); }
             catch (Exception e) { store?.Log("theater-shutdown", e.Message); }
+            try { if (mediaBridge is not null) await mediaBridge.DisposeAsync(); }
+            catch (Exception e) { store?.Log("media-shutdown", e.Message); }
             if (viewModel is not null) await viewModel.DisposeAsync();
         }
         catch (Exception e) { store?.Log("shutdown", e.Message); }
@@ -149,6 +152,7 @@ public partial class App : Application
             platform?.Dispose();
             tray?.Dispose();
             trayMenu?.Close();
+            quickControl?.Close();
             settingsWindow?.Close();
             window?.Close();
             Exit();

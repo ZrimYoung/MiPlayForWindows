@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
 using MiPlay.Windows.ViewModels;
+using MiPlay.Windows.Appearance;
 using global::Windows.Graphics;
 using WinRT.Interop;
 
@@ -17,10 +18,12 @@ public sealed partial class MainWindow : Window
     private readonly App application;
     private readonly WindowsViewModel viewModel;
     private readonly AppWindow appWindow;
+    private readonly WindowAppearance appearance;
     internal FrameworkElement RootElement => Root;
     internal SettingsWindow OpenSettings() => application.ShowSettings();
     internal TheaterWindow? OpenTheater() => application.ShowTheater();
     internal OutputSynchronizationWindow? OpenSynchronization() => application.ShowSynchronization();
+    internal QuickControlWindow QuickControl => application.GetQuickControl();
 
     public MainWindow(WindowsViewModel viewModel, App application)
     {
@@ -32,6 +35,8 @@ public sealed partial class MainWindow : Window
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
         SystemBackdrop = new MicaBackdrop();
+        MediaCard.ViewModel = application.NowPlaying;
+        appearance = new(this, Root, AlbumBackground, application.Appearance, application.NowPlaying);
         var handle = WindowNative.GetWindowHandle(this);
         var id = Win32Interop.GetWindowIdFromWindow(handle);
         appWindow = AppWindow.GetFromWindowId(id);
