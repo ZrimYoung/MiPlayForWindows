@@ -1,6 +1,9 @@
 using System.Text.Json;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
 using MiPlay.Core.Audio;
 using MiPlay.Desktop.Services;
 using MiPlay.Platform.Windows;
@@ -24,8 +27,7 @@ public sealed partial class TheaterWindow
     {
         localRow = AddOutputRow(true, profile.Local ?? new(null, "", FrontMix(), 1000, 25));
         var saved = profile.Outputs ?? MigrateSpeakerRoles(profile.Speakers);
-        if (saved.Length == 0) AddOutputRow(false, new(null, "", FrontMix(), 1000, 25));
-        else foreach (var output in saved) AddOutputRow(false, output);
+        foreach (var output in saved.Where(output => output.DeviceKey is not null)) AddOutputRow(false, output);
         LocalEnabled.IsOn = profile.LocalEnabled;
         LocalRows.Visibility = LocalEnabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -58,50 +60,29 @@ public sealed partial class TheaterWindow
 
     private OutputRow AddOutputRow(bool local, OutputSettings previous)
     {
-        var picker = new ComboBox { Header = local ? "电脑播放设备" : "音响或立体声组合",
-            DisplayMemberPath = nameof(OutputChoice.DisplayName), HorizontalAlignment = HorizontalAlignment.Stretch,
-            PlaceholderText = "选择播放设备" };
-        var left = new ChannelPicker("左声道");
-        var right = new ChannelPicker("右声道");
-        var volume = new NumberBox { Header = "音量 %", Minimum = 0, Maximum = 100,
-            Value = Math.Clamp(previous.Volume, 0, 100), SmallChange = 1, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
-        var delay = new NumberBox { Header = "延迟 ms", Minimum = 0, Maximum = 2000,
-            Value = Math.Clamp(previous.DelayMilliseconds, 0, 2000), SmallChange = 1, LargeChange = 10,
-            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
-        var testLeft = new Button { Content = "试听左" };
-        var testRight = new Button { Content = "试听右" };
-        var retry = new Button { Content = "补连", Visibility = Visibility.Collapsed };
-        var presetFront = new Button { Content = "前置预设" };
-        var presetRear = new Button { Content = "后置预设" };
-        var remove = new Button { Content = "移除" };
-        var state = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-        var settings = new StackPanel { Spacing = 10, Children = { picker, Pair(left.Control, right.Control), Pair(volume, delay) } };
-        var presets = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
-            Children = { presetFront, presetRear } };
-        if (!local) presets.Children.Add(remove);
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
-            Children = { testLeft, testRight, retry } };
-        settings.Children.Add(presets);
-        settings.Children.Add(actions);
-        settings.Children.Add(state);
-        var card = new Border { Padding = new Thickness(14), CornerRadius = new CornerRadius(8),
-            Background = Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush", out var brush)
-                ? brush as Microsoft.UI.Xaml.Media.Brush : null,
-            Child = settings };
-        var row = new OutputRow(local, picker, left, right, delay, volume, presets, testLeft, testRight, retry, state)
+        var row = new OutputRow(local, previous);
+        if (local) LocalRows.Children.Add(row.Card);
+        else
         {
-            SavedDeviceKey = previous.DeviceKey, SavedName = previous.Name
-        };
-        row.SetMix(previous.Mix ?? new([], []));
-        if (local) LocalRows.Children.Add(card);
-        else { networkRows.Add(row); SpeakerRows.Children.Add(card); }
+            networkRows.Add(row);
+            SpeakerRows.Children.Add(row.Card);
+            row.AcceptDeviceChange = candidate =>
+            {
+                if (CanUseChoice(candidate, row)) return true;
+                ShowError($"「{candidate.Name}」已分配给另一个输出。");
+                return false;
+            };
+        }
 
-        presetFront.Click += (_, _) => row.SetMix(FrontMix());
-        presetRear.Click += (_, _) => row.SetMix(RearMix());
-        remove.Click += (_, _) => { networkRows.Remove(row); SpeakerRows.Children.Remove(card); };
-        testLeft.Click += async (_, _) => await RunAsync(() => TestOutputAsync(row, true));
-        testRight.Click += async (_, _) => await RunAsync(() => TestOutputAsync(row, false));
-        retry.Click += async (_, _) => await RunAsync(async () =>
+        row.Changed += RefreshRoutingPresentation;
+        row.Remove.Click += (_, _) =>
+        {
+            networkRows.Remove(row);
+            SpeakerRows.Children.Remove(row.Card);
+            RefreshRoutingPresentation();
+        };
+        row.Audition.Click += async (_, _) => await RunAsync(() => TestOutputAsync(row));
+        row.Retry.Click += async (_, _) => await RunAsync(async () =>
         {
             if (!activeRoutes.TryGetValue(row, out var route)) return;
             foreach (var id in route.SpeakerIds)
@@ -109,16 +90,8 @@ public sealed partial class TheaterWindow
                     member.Status.State is DesktopCastState.Error or DesktopCastState.Idle))
                     await group.RetryMemberAsync(id);
         });
-        delay.ValueChanged += (_, _) => ApplyDelay(row);
-        volume.ValueChanged += (_, _) => ApplyVolume(row);
-        picker.SelectionChanged += (_, _) =>
-        {
-            if (picker.SelectedItem is OutputChoice item)
-            {
-                row.SavedDeviceKey = item.Key;
-                row.SavedName = item.Name;
-            }
-        };
+        row.Delay.ValueChanged += (_, _) => ApplyDelay(row);
+        row.Volume.ValueChanged += (_, _) => ApplyVolume(row);
         return row;
     }
 
@@ -145,6 +118,18 @@ public sealed partial class TheaterWindow
             SetChoices(localRow, localChoices);
         }
 
+        RefreshNetworkChoices();
+    }
+
+    private void RefreshNetworkChoices()
+    {
+        var choices = GetNetworkChoices();
+        foreach (var row in networkRows) SetChoices(row, choices);
+        RefreshRoutingPresentation();
+    }
+
+    private List<OutputChoice> GetNetworkChoices()
+    {
         var cards = controller.Snapshot.Speakers;
         var choices = new List<OutputChoice>();
         foreach (var grouped in cards.Where(card => !string.IsNullOrWhiteSpace(card.GroupId))
@@ -155,13 +140,16 @@ public sealed partial class TheaterWindow
             if (left is null && right is null) continue;
             var name = grouped.FirstOrDefault(card => !string.IsNullOrWhiteSpace(card.GroupName))?.GroupName
                 ?? grouped.First().Name;
-            choices.Add(new("group:" + grouped.Key, name, left?.Online == true && right?.Online == true,
-                left is not null && right is not null ? [left.Id, right.Id] : [], StereoPair: true));
+            var members = new List<OutputMember>(2);
+            if (left is not null) members.Add(new(left.Id, Right: false, left.Online, left.Name));
+            if (right is not null) members.Add(new(right.Id, Right: true, right.Online, right.Name));
+            choices.Add(new("group:" + grouped.Key, name, members.Any(member => member.Online),
+                members.ToArray(), StereoPair: true));
         }
         choices.AddRange(cards.Where(card => string.IsNullOrWhiteSpace(card.GroupId) ||
                  networkRows.Any(row => row.SavedDeviceKey == "speaker:" + card.Id))
-            .Select(card => new OutputChoice("speaker:" + card.Id, card.Name, card.Online, [card.Id])));
-        foreach (var row in networkRows) SetChoices(row, choices);
+            .Select(card => new OutputChoice("speaker:" + card.Id, card.Name, card.Online, [new(card.Id, Right: false, card.Online, card.Name)])));
+        return choices;
     }
 
     private static void SetChoices(OutputRow row, IEnumerable<OutputChoice> available)
@@ -169,7 +157,6 @@ public sealed partial class TheaterWindow
         var choices = available.OrderBy(choice => choice.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
         if (row.SavedDeviceKey is { } saved && choices.All(choice => choice.Key != saved))
             choices.Add(new(saved, row.SavedName, false, []));
-        if (!row.Local) choices.Insert(0, new(null, "未分配", true, []));
         row.Device.ItemsSource = choices;
         row.Device.SelectedItem = choices.FirstOrDefault(choice => choice.Key == row.SavedDeviceKey);
     }
@@ -178,10 +165,61 @@ public sealed partial class TheaterWindow
     {
         try
         {
-            AddOutputRow(false, new(null, "", networkRows.Count == 0 && !LocalEnabled.IsOn ? FrontMix() : RearMix(), 1000, 25));
-            RefreshChoices(SelectedEndpoint?.Id);
+            var items = new MenuFlyout();
+            foreach (var choice in GetNetworkChoices().Where(CanAddChoice)
+                .OrderByDescending(choice => choice.Online).ThenBy(choice => choice.Name, StringComparer.CurrentCultureIgnoreCase))
+            {
+                var device = new MenuFlyoutSubItem { Text = choice.DisplayName };
+                var front = new MenuFlyoutItem { Text = "设为前置" };
+                var rear = new MenuFlyoutItem { Text = "设为后置" };
+                front.Click += (_, _) => AddSelectedOutput(choice.Key!, rear: false);
+                rear.Click += (_, _) => AddSelectedOutput(choice.Key!, rear: true);
+                device.Items.Add(front);
+                device.Items.Add(rear);
+                items.Items.Add(device);
+            }
+            if (items.Items.Count == 0)
+                items.Items.Add(new MenuFlyoutItem { Text = "暂无可添加的音响", IsEnabled = false });
+            items.ShowAt((FrameworkElement)sender);
         }
         catch (Exception ex) { ShowError(ex.Message); }
+    }
+
+    internal IReadOnlyList<OutputChoice> NetworkOutputChoices => GetNetworkChoices();
+
+    private void AddSelectedOutput(string key, bool rear)
+    {
+        Error.IsOpen = false;
+        try
+        {
+            if (!AddNetworkOutput(key, rear)) ShowError("这台音响已添加或当前不可用。");
+        }
+        catch (Exception ex) { ShowError(ex.Message); }
+    }
+
+    internal bool AddNetworkOutput(string key, bool rear)
+    {
+        var choices = GetNetworkChoices();
+        var choice = choices.FirstOrDefault(choice => choice.Key == key);
+        if (choice is null || !CanAddChoice(choice)) return false;
+        var row = AddOutputRow(false, new(choice.Key, choice.Name, rear ? RearMix() : FrontMix(), 1000, 25));
+        SetChoices(row, choices);
+        RefreshRoutingPresentation();
+        return true;
+    }
+
+    private bool CanAddChoice(OutputChoice choice) => CanUseChoice(choice, ownRow: null);
+
+    private bool CanUseChoice(OutputChoice choice, OutputRow? ownRow)
+    {
+        var speakerIds = choice.Members.Select(member => member.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in networkRows)
+        {
+            if (row == ownRow) continue;
+            if (row.SavedDeviceKey == choice.Key || row.Choice?.Members.Any(member => speakerIds.Contains(member.Id)) == true)
+                return false;
+        }
+        return true;
     }
 
     private IReadOnlyList<TheaterSpeakerAssignment> BuildAssignments(IEnumerable<OutputRow> rows, OutputRow? audition,
@@ -198,19 +236,34 @@ public sealed partial class TheaterWindow
                 if (row == audition) throw new InvalidOperationException("请先选择要试听的音响。");
                 continue;
             }
-            if (device.SpeakerIds.Length == 0 || !device.SpeakerIds.All(online.Contains))
+            var available = device.Members.Where(member => online.Contains(member.Id)).ToArray();
+            if (available.Length == 0)
             {
                 if (row == audition) throw new InvalidOperationException($"等待「{device.Name}」上线后再试听。");
                 continue;
             }
             var mix = row == audition ? auditionMix! : row.GetMix();
-            ValidateMix(mix, device.Name);
-            rowIds.Add(row, device.SpeakerIds);
-            for (int i = 0; i < device.SpeakerIds.Length; i++)
+            if (mix.Left.Count == 0 && mix.Right.Count == 0)
             {
-                string id = device.SpeakerIds[i];
+                if (row == audition) ValidateMix(mix, device.Name);
+                continue;
+            }
+            if (device.StereoPair)
+            {
+                var configured = available.Where(member => (member.Right ? mix.Right : mix.Left).Count > 0).ToArray();
+                if (configured.Length == 0)
+                {
+                    if (row == audition) throw new InvalidOperationException($"「{device.Name}」要试听的一侧未连接。");
+                    continue;
+                }
+                if (row == audition) available = configured;
+            }
+            rowIds.Add(row, available.Select(member => member.Id).ToArray());
+            foreach (var member in available)
+            {
+                string id = member.Id;
                 if (!used.Add(id)) throw new InvalidOperationException($"「{device.Name}」和另一个输出使用了同一台音响。");
-                var channel = i == 0 ? mix.Left : mix.Right;
+                var channel = member.Right ? mix.Right : mix.Left;
                 var output = device.StereoPair ? new TheaterStereoMix(channel, channel) : mix;
                 assignments.Add(new(id, TheaterSpeakerRole.FrontLeft, row.DelayMilliseconds,
                     row == audition ? null : row.VolumePercent, output));
@@ -241,8 +294,11 @@ public sealed partial class TheaterWindow
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return new(); }
     }
 
-    public sealed record OutputChoice(string? Key, string Name, bool Online, string[] SpeakerIds, bool StereoPair = false)
+    public sealed record OutputMember(string Id, bool Right, bool Online, string? Name = null);
+
+    public sealed record OutputChoice(string? Key, string Name, bool Online, OutputMember[] Members, bool StereoPair = false)
     {
+        public string[] SpeakerIds => Members.Select(member => member.Id).ToArray();
         public string DisplayName => !Online ? $"离线 · {Name}" : StereoPair ? $"{Name} · 立体声组合" : Name;
     }
 
@@ -252,41 +308,179 @@ public sealed partial class TheaterWindow
         TheaterCaptureMode CaptureMode = TheaterCaptureMode.EndpointFormat, OutputSettings[]? Outputs = null,
         bool LocalEnabled = false, OutputSettings? Local = null, SavedSpeaker[]? Speakers = null);
 
-    private sealed class OutputRow(bool local, ComboBox device, ChannelPicker left, ChannelPicker right,
-        NumberBox delay, NumberBox volume, StackPanel presets, Button testLeft, Button testRight, Button retry, TextBlock state)
+    private sealed class OutputRow
     {
-        internal bool Local { get; } = local;
-        internal ComboBox Device { get; } = device;
-        internal NumberBox Delay { get; } = delay;
-        internal NumberBox Volume { get; } = volume;
-        internal StackPanel Presets { get; } = presets;
-        internal Button TestLeft { get; } = testLeft;
-        internal Button TestRight { get; } = testRight;
-        internal Button Retry { get; } = retry;
-        internal TextBlock State { get; } = state;
+        private readonly ChannelPicker left = new("左声道");
+        private readonly ChannelPicker right = new("右声道");
+        private readonly TextBlock title = new() { TextWrapping = TextWrapping.Wrap };
+        private readonly TextBlock summary = new() { TextWrapping = TextWrapping.Wrap };
+        private readonly Button presetFront = new() { Content = "前置预设" };
+        private readonly Button presetRear = new() { Content = "后置预设" };
+        private readonly ToggleButton settings = new() { Content = "设置" };
+        private bool editable = true;
+
+        internal event Action? Changed;
+        internal Func<OutputChoice, bool>? AcceptDeviceChange { get; set; }
+
+        internal bool Local { get; }
+        internal Border Card { get; }
+        internal ComboBox Device { get; }
+        internal NumberBox Delay { get; }
+        internal NumberBox Volume { get; }
+        internal Button Audition { get; } = new() { Content = "试听" };
+        internal Button Retry { get; } = new() { Content = "补连", Visibility = Visibility.Collapsed };
+        internal Button Remove { get; } = new() { Content = "移除" };
+        internal TextBlock State { get; } = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         internal string? SavedDeviceKey { get; set; }
         internal string SavedName { get; set; } = "";
+        internal OutputChoice? Choice => Device.SelectedItem as OutputChoice;
         internal int DelayMilliseconds => double.IsFinite(Delay.Value) ? (int)Math.Clamp(Delay.Value, 0, 2000) : 1000;
         internal int VolumePercent => double.IsFinite(Volume.Value) ? (int)Math.Clamp(Volume.Value, 0, 100) : 25;
-        internal bool HasDevice => Device.SelectedItem is OutputChoice { Key: not null };
-        internal void SetMix(TheaterStereoMix mix) { left.Set(mix.Left); right.Set(mix.Right); }
+        internal bool HasDevice => Choice?.Key is not null;
+        internal bool CanAudition => CanAuditionSide(right: false) || CanAuditionSide(right: true);
+
+        internal OutputRow(bool local, OutputSettings previous)
+        {
+            Local = local;
+            SavedDeviceKey = previous.DeviceKey;
+            SavedName = previous.Name;
+            Device = new()
+            {
+                Header = local ? "电脑播放设备" : "音响或立体声组合", DisplayMemberPath = nameof(OutputChoice.DisplayName),
+                HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = "选择播放设备"
+            };
+            Volume = new()
+            {
+                Header = "音量 %", Minimum = 0, Maximum = 100, Value = Math.Clamp(previous.Volume, 0, 100),
+                SmallChange = 1, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+            };
+            Delay = new()
+            {
+                Header = "延迟 ms", Minimum = 0, Maximum = 2000, Value = Math.Clamp(previous.DelayMilliseconds, 0, 2000),
+                SmallChange = 1, LargeChange = 10, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+            };
+            if (Application.Current.Resources.TryGetValue("BodyStrongTextBlockStyle", out var style) && style is Style bodyStrong)
+                title.Style = bodyStrong;
+            if (Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush", out var secondary) && secondary is Brush textBrush)
+                summary.Foreground = textBrush;
+
+            var heading = new Grid { ColumnSpacing = 12 };
+            heading.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+            heading.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Auto) });
+            var text = new StackPanel { Spacing = 3, Children = { title, summary, State } };
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Top,
+                Children = { Audition, Retry, settings } };
+            Grid.SetColumn(actions, 1);
+            heading.Children.Add(text);
+            heading.Children.Add(actions);
+
+            var presets = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
+                Children = { presetFront, presetRear } };
+            if (!local) presets.Children.Add(Remove);
+            var details = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed,
+                Children = { Device, presets, Pair(left.Control, right.Control), Pair(Volume, Delay) } };
+            settings.Checked += (_, _) => details.Visibility = Visibility.Visible;
+            settings.Unchecked += (_, _) => details.Visibility = Visibility.Collapsed;
+            Card = new()
+            {
+                Padding = new Thickness(12), CornerRadius = new CornerRadius(8),
+                Background = Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush", out var brush)
+                    ? brush as Brush : null,
+                Child = new StackPanel { Spacing = 10, Children = { heading, details } }
+            };
+
+            SetMix(previous.Mix ?? new([], []));
+            left.Changed += OnChanged;
+            right.Changed += OnChanged;
+            presetFront.Click += (_, _) => SetMix(FrontMix());
+            presetRear.Click += (_, _) => SetMix(RearMix());
+            Device.SelectionChanged += (_, _) =>
+            {
+                if (Choice is not { } choice) return;
+                if (choice.Key != SavedDeviceKey && AcceptDeviceChange?.Invoke(choice) == false)
+                {
+                    Device.SelectedItem = Device.Items.OfType<OutputChoice>().FirstOrDefault(current => current.Key == SavedDeviceKey);
+                    return;
+                }
+                SavedDeviceKey = choice.Key;
+                SavedName = choice.Name;
+                OnChanged();
+            };
+        }
+
+        internal void SetMix(TheaterStereoMix mix)
+        {
+            left.Set(mix.Left);
+            right.Set(mix.Right);
+            OnChanged();
+        }
+
         internal TheaterStereoMix GetMix() => new(left.Get(), right.Get());
         internal OutputSettings ToSettings() => new(SavedDeviceKey, SavedName, GetMix(), DelayMilliseconds, VolumePercent);
 
+        internal bool CanAuditionSide(bool right)
+        {
+            if (Choice is not { Key: not null, Online: true } choice) return false;
+            var mix = GetMix();
+            if ((right ? mix.Right : mix.Left).Count == 0) return false;
+            return !choice.StereoPair || choice.Members.Any(member => member.Online && member.Right == right);
+        }
+
+        internal string? GetMissingSides(IReadOnlyCollection<string> activeSpeakerIds)
+        {
+            if (Choice is not { StereoPair: true } choice) return null;
+            var missingLeft = !choice.Members.Any(member => !member.Right && activeSpeakerIds.Contains(member.Id, StringComparer.OrdinalIgnoreCase));
+            var missingRight = !choice.Members.Any(member => member.Right && activeSpeakerIds.Contains(member.Id, StringComparer.OrdinalIgnoreCase));
+            if (missingLeft && missingRight) return "左右音响未连接";
+            return missingLeft ? "左音响未连接" : missingRight ? "右音响未连接" : null;
+        }
+
+        private void OnChanged()
+        {
+            title.Text = Choice?.Name ?? (SavedName.Length > 0 ? SavedName : Local ? "选择电脑播放设备" : "选择音响");
+            summary.Text = $"左 · {left.Summary}   右 · {right.Summary}";
+            AutomationProperties.SetName(settings, $"设置 {title.Text}");
+            AutomationProperties.SetName(Audition, $"试听 {title.Text}");
+            AutomationProperties.SetName(Retry, $"补连 {title.Text}");
+            AutomationProperties.SetName(Remove, $"移除 {title.Text}");
+            Audition.IsEnabled = editable && CanAudition;
+            if (editable) UpdateIdleStatus();
+            Changed?.Invoke();
+        }
+
         internal void UpdateControls(bool editable, bool adjustable)
         {
+            this.editable = editable;
             Device.IsEnabled = left.Control.IsEnabled = right.Control.IsEnabled = editable;
-            Presets.IsHitTestVisible = editable;
-            foreach (var item in Presets.Children.OfType<Button>()) item.IsEnabled = editable;
-            TestLeft.IsEnabled = TestRight.IsEnabled = editable;
+            presetFront.IsEnabled = presetRear.IsEnabled = Remove.IsEnabled = editable;
+            Audition.IsEnabled = editable && CanAudition;
             Delay.IsEnabled = Volume.IsEnabled = editable || adjustable;
-            if (editable) { State.Visibility = Visibility.Collapsed; Retry.Visibility = Visibility.Collapsed; }
+            if (editable) UpdateIdleStatus();
+        }
+
+        private void UpdateIdleStatus()
+        {
+            var message = GetUnavailableReason();
+            if (message is null && Choice is { StereoPair: true } choice)
+                message = GetMissingSides(choice.Members.Where(member => member.Online).Select(member => member.Id).ToArray());
+            State.Text = message ?? "";
+            State.Visibility = message is null ? Visibility.Collapsed : Visibility.Visible;
+            Retry.Visibility = Visibility.Collapsed;
         }
 
         internal void ShowOffline()
         {
-            State.Text = "音响离线，本次未投放";
+            State.Text = $"{GetUnavailableReason() ?? "音响未连接"}，本次未投放";
             State.Visibility = Visibility.Visible;
+        }
+
+        private string? GetUnavailableReason()
+        {
+            if (Choice is not { } choice) return null;
+            if (!choice.Online) return "音响离线";
+            var mix = GetMix();
+            if (mix.Left.Count == 0 && mix.Right.Count == 0) return "未分配声道";
+            return CanAudition ? null : "在线一侧未分配声道";
         }
     }
 
@@ -294,7 +488,10 @@ public sealed partial class TheaterWindow
     {
         private readonly Dictionary<TheaterChannel, CheckBox> boxes = [];
         private readonly TextBlock summary = new() { TextWrapping = TextWrapping.Wrap };
+        private bool setting;
         internal DropDownButton Control { get; }
+        internal string Summary => summary.Text;
+        internal event Action? Changed;
 
         internal ChannelPicker(string title)
         {
@@ -303,8 +500,8 @@ public sealed partial class TheaterWindow
             {
                 var box = new CheckBox { Content = ChannelName(channel) };
                 boxes.Add(channel, box);
-                box.Checked += (_, _) => UpdateSummary();
-                box.Unchecked += (_, _) => UpdateSummary();
+                box.Checked += (_, _) => OnCheckChanged();
+                box.Unchecked += (_, _) => OnCheckChanged();
                 list.Children.Add(box);
             }
             var label = new TextBlock { Text = title };
@@ -315,15 +512,24 @@ public sealed partial class TheaterWindow
                 Content = new StackPanel { Spacing = 3, Children = { label, summary } },
                 Flyout = new Flyout { Content = list }
             };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Control, title + "来源，可多选");
+            AutomationProperties.SetName(Control, title + "来源，可多选");
             UpdateSummary();
         }
 
         internal TheaterChannel[] Get() => boxes.Where(entry => entry.Value.IsChecked == true).Select(entry => entry.Key).ToArray();
         internal void Set(IReadOnlyList<TheaterChannel>? channels)
         {
-            foreach (var (channel, box) in boxes) box.IsChecked = channels?.Contains(channel) == true;
+            setting = true;
+            try { foreach (var (channel, box) in boxes) box.IsChecked = channels?.Contains(channel) == true; }
+            finally { setting = false; }
             UpdateSummary();
+        }
+
+        private void OnCheckChanged()
+        {
+            if (setting) return;
+            UpdateSummary();
+            Changed?.Invoke();
         }
 
         private void UpdateSummary()

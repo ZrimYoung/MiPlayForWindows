@@ -1,0 +1,101 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using MiPlay.Desktop.Services;
+using MiPlay.Platform.Windows;
+
+namespace MiPlay.Windows;
+
+public sealed partial class TheaterWindow
+{
+    private readonly TheaterSpeakerLayoutView speakerLayout = new();
+    private TheaterCaptureReading? lastReading;
+    private long discoveryRevision;
+    private SpeakerTopology[] knownTopology = [];
+    private bool dashboardReady;
+
+    private void OnWorkspaceSizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        var wide = args.NewSize.Width >= 740;
+        Workspace.ColumnSpacing = wide ? 16 : 0;
+        LayoutColumn.Width = new GridLength(wide ? Math.Min(380, args.NewSize.Width * .44) : 0);
+        Grid.SetColumn(LayoutHost, wide ? 1 : 0);
+        Grid.SetRow(OutputPane, wide ? 0 : 1);
+    }
+
+    private void OnEndpointChanged(object sender, SelectionChangedEventArgs args)
+    {
+        lastReading = null;
+        RefreshRoutingPresentation();
+    }
+
+    private void UpdateInputSummary()
+    {
+        if (SelectedEndpoint is not { } endpoint)
+        {
+            InputSummary.Text = "请选择音源";
+            return;
+        }
+
+        var observing = preview is not null || (playback is not null && !calibrating && audition is null);
+        if (lastReading is { } reading)
+        {
+            var hasSignal = reading.Peaks.Any(peak => peak > .0001f);
+            var status = hasSignal ? "有信号" : "暂无信号";
+            InputSummary.Text = $"{endpoint.Name} · {reading.Channels.Count} 声道 · {(observing ? status : $"上次检测{status}")}";
+        }
+        else
+        {
+            var format = CaptureFormat.SelectedIndex > 0 && CaptureFormat.SelectedItem is ComboBoxItem { Content: string name }
+                ? $" · {name}" : "";
+            InputSummary.Text = $"{endpoint.Name}{format} · {(observing ? "等待播放器出声" : "待检测")}";
+        }
+    }
+
+    private void RefreshRoutingPresentation()
+    {
+        if (!dashboardReady) return;
+        UpdateInputSummary();
+        var rows = networkRows.Concat(LocalEnabled.IsOn && localRow is { } local ? [local] : Array.Empty<OutputRow>());
+        var assignments = new List<TheaterSpeakerLayoutView.Assignment>();
+        var available = 0;
+        foreach (var row in rows)
+        {
+            if (row.Choice is not { Key: not null } device) continue;
+            if (row.CanAudition) available++;
+            var left = device.StereoPair ? device.Members.FirstOrDefault(member => !member.Right) : null;
+            var right = device.StereoPair ? device.Members.FirstOrDefault(member => member.Right) : null;
+            assignments.Add(new(device.Name, row.GetMix(), device.Online, device.StereoPair,
+                device.StereoPair ? left?.Online == true : null, device.StereoPair ? right?.Online == true : null,
+                left?.Name, right?.Name));
+        }
+        speakerLayout.SetAssignments(assignments);
+
+        var idle = playback is null && audition is null;
+        Start.Content = available == 0 ? "开始投放" : $"投放到 {available} 组音响";
+        Start.IsEnabled = idle && SelectedEndpoint is not null && available > 0;
+        Calibration.IsEnabled = idle && preview is null && available > 0 && calibrationDialog is null;
+        EmptyOutputs.Visibility = networkRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        Readiness.Text = !idle || preview is not null ? "" : SelectedEndpoint is null ? "先选择音源" :
+            available == 0 ? "请添加可用音响并分配声道" : "";
+        Readiness.Visibility = Readiness.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnDiscoveryChanged(object? sender, DesktopSnapshot snapshot)
+    {
+        // The controller also publishes playback progress. Only rebind the list when a scan changes the topology.
+        if (snapshot.Scanning) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (closing || !dashboardReady || snapshot.Revision <= discoveryRevision || playback is not null || audition is not null) return;
+            discoveryRevision = snapshot.Revision;
+            var topology = snapshot.Speakers.Select(card => new SpeakerTopology(card.Id, card.Name, card.Online,
+                card.GroupId, card.GroupName, card.Channel)).OrderBy(card => card.Id, StringComparer.Ordinal).ToArray();
+            if (knownTopology.SequenceEqual(topology)) return;
+            knownTopology = topology;
+            RefreshNetworkChoices();
+            UpdateControls();
+        });
+    }
+
+    private sealed record SpeakerTopology(string Id, string Name, bool Online, string Group, string GroupName, string Channel);
+}

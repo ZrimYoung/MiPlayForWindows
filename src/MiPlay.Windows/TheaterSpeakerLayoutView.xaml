@@ -1,0 +1,88 @@
+<UserControl
+    x:Class="MiPlay.Windows.TheaterSpeakerLayoutView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    MinWidth="276" MaxWidth="390" HorizontalAlignment="Stretch" VerticalAlignment="Top">
+  <UserControl.Resources>
+    <Style x:Key="MappedSpeakerButton" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}" />
+  </UserControl.Resources>
+
+  <Border Padding="12" CornerRadius="12" BorderThickness="1"
+          BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+          Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+    <Grid RowSpacing="8">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+      <TextBlock Text="7.1 理论摆位" Style="{StaticResource BodyStrongTextBlockStyle}"
+                 AutomationProperties.HeadingLevel="Level3" />
+
+      <Border Grid.Row="1" CornerRadius="10" Padding="4,6,4,4" BorderThickness="1"
+              BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+              Background="{ThemeResource LayerFillColorDefaultBrush}">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="56" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="62" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="56" />
+          </Grid.ColumnDefinitions>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="25" />
+            <RowDefinition Height="48" />
+            <RowDefinition Height="44" />
+            <RowDefinition Height="51" />
+            <RowDefinition Height="50" />
+          </Grid.RowDefinitions>
+
+          <Grid Grid.ColumnSpan="5" Grid.RowSpan="5" IsHitTestVisible="False"
+                AutomationProperties.AccessibilityView="Raw">
+            <Ellipse Width="216" Height="154" Margin="0,56,0,0" HorizontalAlignment="Center" VerticalAlignment="Top"
+                     Stroke="{ThemeResource DividerStrokeColorDefaultBrush}" />
+            <Ellipse Width="144" Height="107" Margin="0,78,0,0" HorizontalAlignment="Center" VerticalAlignment="Top"
+                     Stroke="{ThemeResource DividerStrokeColorDefaultBrush}" />
+          </Grid>
+
+          <StackPanel Grid.ColumnSpan="5" Spacing="3" HorizontalAlignment="Center" IsHitTestVisible="False">
+            <TextBlock Text="屏幕" HorizontalAlignment="Center" FontSize="10"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <Border Height="3" Width="100" CornerRadius="2" Background="{ThemeResource ControlStrongStrokeColorDefaultBrush}" />
+          </StackPanel>
+
+          <Button x:Name="FrontLeft" Grid.Row="1" Grid.ColumnSpan="2" Margin="15,0,0,0" HorizontalAlignment="Left" />
+          <Button x:Name="FrontCenter" Grid.Row="1" Grid.Column="2" />
+          <Button x:Name="FrontRight" Grid.Row="1" Grid.Column="3" Grid.ColumnSpan="2" Margin="0,0,15,0"
+                  HorizontalAlignment="Right" />
+          <Button x:Name="LowFrequency" Grid.Row="2" Grid.Column="3" Grid.ColumnSpan="2" Margin="0,0,7,0"
+                  HorizontalAlignment="Right" />
+
+          <StackPanel Grid.Row="2" Grid.Column="2" Grid.RowSpan="2" Spacing="3"
+                      HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,9,0,0" IsHitTestVisible="False">
+            <Grid Width="40" Height="40">
+              <Ellipse Fill="{ThemeResource ControlAltFillColorSecondaryBrush}" />
+              <Ellipse Width="9" Height="9" Margin="0,8,0,0" VerticalAlignment="Top"
+                       Fill="{ThemeResource TextFillColorSecondaryBrush}" />
+              <Border Height="11" Width="18" Margin="0,0,0,8" VerticalAlignment="Bottom" CornerRadius="7,7,2,2"
+                      Background="{ThemeResource TextFillColorSecondaryBrush}" />
+            </Grid>
+            <TextBlock Text="听音位" HorizontalAlignment="Center" FontSize="11"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          </StackPanel>
+
+          <Button x:Name="SideLeft" Grid.Row="3" Grid.Column="0" />
+          <Button x:Name="SideRight" Grid.Row="3" Grid.Column="4" />
+          <Button x:Name="BackLeft" Grid.Row="4" Grid.ColumnSpan="2" Margin="0,0,5,0" HorizontalAlignment="Right" />
+          <Button x:Name="BackRight" Grid.Row="4" Grid.Column="3" Grid.ColumnSpan="2" Margin="5,0,0,0"
+                  HorizontalAlignment="Left" />
+        </Grid>
+      </Border>
+
+      <TextBlock Grid.Row="2" FontSize="11" TextWrapping="Wrap"
+                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                 Text="悬停或点按声道查看输出。低频位置仅作示意。" />
+    </Grid>
+  </Border>
+</UserControl>

@@ -6,6 +6,7 @@ using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Windowing;
@@ -161,15 +162,26 @@ internal static class WindowsUiValidation
             await Until(() => theater.RootElement.IsLoaded && theater.RootElement.ActualWidth > 0);
             var theaterFormat = (ComboBox)theater.RootElement.FindName("CaptureFormat");
             var theaterOutputs = (StackPanel)theater.RootElement.FindName("SpeakerRows");
+            var layout = (TheaterSpeakerLayoutView)((ContentControl)theater.RootElement.FindName("LayoutHost")).Content;
+            var input = (TextBlock)theater.RootElement.FindName("InputSummary");
+            var startTheater = (Button)theater.RootElement.FindName("Start");
             theater.RootElement.UpdateLayout();
-            Check(theater.AppWindow.Id != window.AppWindow.Id && theaterFormat.Items.Count == 4 && theaterOutputs.Children.Count == 1,
-                "家庭影院独立显示采集格式和可配置的音响分配");
-            var theaterSpeaker = Find<ComboBox>(theaterOutputs).Single();
-            var pairChoice = theaterSpeaker.Items.OfType<TheaterWindow.OutputChoice>().Single(choice => choice.StereoPair);
-            theaterSpeaker.SelectedItem = pairChoice;
+            Check(theater.AppWindow.Id != window.AppWindow.Id && theaterFormat.Items.Count == 4 && theaterOutputs.Children.Count == 0 &&
+                input.Text == "请选择音源" && !startTheater.IsEnabled, "首页显示尚未选择的音源和真实空状态");
+            var markerNames = new[] { "FrontLeft", "FrontCenter", "FrontRight", "LowFrequency", "SideLeft", "SideRight", "BackLeft", "BackRight" };
+            string MarkerTooltip(string name) => ((TextBlock)ToolTipService.GetToolTip((Button)layout.FindName(name))).Text;
+            Check(markerNames.All(name => layout.FindName(name) is Button { IsTabStop: true }) &&
+                markerNames.All(name => MarkerTooltip(name).Contains("未分配")), "7.1 八个标准声道可用键盘访问并说明未分配状态");
+            var pairChoice = theater.NetworkOutputChoices.Single(choice => choice.StereoPair);
             Check(pairChoice.SpeakerIds.SequenceEqual(new[] { "left", "right" }) &&
-                theaterSpeaker.Items.OfType<TheaterWindow.OutputChoice>().Count(choice => choice.Key is not null) == 2,
-                "立体声组合在同一行选择，并保留原有的左右成员");
+                theater.AddNetworkOutput(pairChoice.Key!, rear: false) && !theater.AddNetworkOutput(pairChoice.Key!, rear: true) &&
+                theaterOutputs.Children.Count == 1, "音响列表直接按角色添加，一个立体声组合占一行且不会重复加入");
+            Check(MarkerTooltip("FrontLeft").Contains("客厅立体声") && MarkerTooltip("FrontLeft").Contains("左侧音响") &&
+                MarkerTooltip("FrontRight").Contains("右侧音响"), "摆位图显示立体声组和实际输出侧");
+            theater.RootElement.UpdateLayout();
+            var rowSettings = Find<ToggleButton>(theaterOutputs).Single(button => button.Content is "设置");
+            rowSettings.IsChecked = true;
+            theater.RootElement.UpdateLayout();
             var channelPickers = Find<DropDownButton>(theaterOutputs).ToArray();
             static CheckBox[] ChannelBoxes(DropDownButton picker) =>
                 ((StackPanel)((Flyout)picker.Flyout).Content).Children.OfType<CheckBox>().ToArray();
@@ -177,19 +189,30 @@ internal static class WindowsUiValidation
             var rightBoxes = ChannelBoxes(channelPickers[1]);
             leftBoxes.Single(box => (string)box.Content == "后左").IsChecked = true;
             Check(leftBoxes.Length == 8 && rightBoxes.Length == 8 && leftBoxes.Count(box => box.IsChecked == true) == 3 &&
-                rightBoxes.Single(box => (string)box.Content == "后左").IsChecked == false,
-                "左右输出独立显示八个可多选的来源声道");
+                rightBoxes.Single(box => (string)box.Content == "后左").IsChecked == false &&
+                MarkerTooltip("BackLeft").Contains("客厅立体声") && MarkerTooltip("BackLeft").Contains("左侧音响"),
+                "编辑左侧声道即时更新摆位图，不改变右侧配置");
+            rowSettings.IsChecked = false;
+            var backLeft = (Button)layout.FindName("BackLeft");
+            var routeFlyout = (Flyout)backLeft.Flyout;
+            routeFlyout.ShowAt(backLeft);
+            await Until(() => routeFlyout.IsOpen && routeFlyout.Content is FrameworkElement { IsLoaded: true });
+            Check(Find<TextBlock>((FrameworkElement)routeFlyout.Content).Any(label => label.Text.Contains("客厅左")),
+                "声道弹窗显示立体声组合中实际分配的音响名称");
+            routeFlyout.Hide();
             var localSpeaker = (ToggleSwitch)theater.RootElement.FindName("LocalEnabled");
             var localOutputs = (StackPanel)theater.RootElement.FindName("LocalRows");
-            var calibration = (Expander)theater.RootElement.FindName("Calibration");
-            var beat = (Button)theater.RootElement.FindName("Beat");
+            var calibration = (Button)theater.RootElement.FindName("Calibration");
             Check(!localSpeaker.IsOn && localOutputs.Visibility == Visibility.Collapsed, "电脑直连音响默认关闭");
             localSpeaker.IsOn = true;
-            calibration.IsExpanded = true;
-            await Until(() => localOutputs.Visibility == Visibility.Visible && beat.IsLoaded);
-            Check(Find<DropDownButton>(localOutputs).Count() == 2 && beat.IsEnabled && (string)beat.Content == "播放校准节拍",
-                "电脑音响有独立左右选择，手动同步工具等候用户启动节拍");
+            await Until(() => localOutputs.Visibility == Visibility.Visible);
+            Check(localOutputs.Children.Count == 1 && calibration.IsEnabled, "电脑音响拥有独立输出行，选择音响后可打开校准");
             localSpeaker.IsOn = false;
+            var calibrationPreview = new TheaterDelayCalibrationDialog(theater.RootElement.XamlRoot,
+                [new("pair", "客厅立体声", 1000, true, _ => { })], () => Task.CompletedTask, () => Task.CompletedTask);
+            Check(calibrationPreview.DeviceRows.Children.Count == 1 && calibrationPreview.BeatButton.IsEnabled &&
+                (string)calibrationPreview.BeatButton.Content == "播放校准节拍", "校准弹窗合并节拍和每组音响的延迟");
+            await ValidateAuditionSignalAsync();
             using (controller.BeginTheaterPlayback())
                 Check(vm.StopCommand.CanExecute(null) && !source.IsEnabled, "家庭影院运行时可全部停止并锁定普通采集");
             await Until(() => source.IsEnabled);
@@ -221,6 +244,22 @@ internal static class WindowsUiValidation
             }, new JsonSerializerOptions { WriteIndented = true }));
             await exit();
         }
+    }
+
+    private static async Task ValidateAuditionSignalAsync()
+    {
+        var signal = new TheaterAuditionSignal();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await using var samples = signal.ReadAsync(timeout.Token).GetAsyncEnumerator();
+        Check(await samples.MoveNextAsync() && samples.Current.InterleavedSamples.All(sample => sample == 0),
+            "试听在连接阶段保持静音");
+        signal.SelectSide(right: false);
+        var left = await samples.MoveNextAsync() && samples.Current.InterleavedSamples.Chunk(2).Any(frame => frame[0] != 0) &&
+            samples.Current.InterleavedSamples.Chunk(2).All(frame => frame[1] == 0);
+        signal.SelectSide(right: true);
+        var right = await samples.MoveNextAsync() && samples.Current.InterleavedSamples.Chunk(2).Any(frame => frame[1] != 0) &&
+            samples.Current.InterleavedSamples.Chunk(2).All(frame => frame[0] == 0);
+        Check(left && right, "一次试听依次发出隔离的左右测试音");
     }
     private static string SettingsScreenshot(string report) => Path.Combine(Path.GetDirectoryName(report)!,
         Path.GetFileNameWithoutExtension(report) + "-settings.png");

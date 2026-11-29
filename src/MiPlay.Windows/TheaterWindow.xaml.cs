@@ -24,6 +24,8 @@ public sealed partial class TheaterWindow : Window
     private CancellationTokenSource? preview;
     private Task? previewDrain;
     private CancellationTokenSource? playback;
+    private CancellationTokenSource? audition;
+    private TheaterDelayCalibrationDialog? calibrationDialog;
     private IDisposable? lease;
     private Task? localFeed;
     private WindowsTheaterLocalOutput? localOutput;
@@ -38,11 +40,12 @@ public sealed partial class TheaterWindow : Window
         group = controller.CreateTheaterCastGroup();
         profilePath = Path.Combine(profileDirectory, "theater.json");
         InitializeComponent();
+        LayoutHost.Content = speakerLayout;
         Title = "MiPlay — 家庭影院";
         SystemBackdrop = new MicaBackdrop();
         var handle = WindowNative.GetWindowHandle(this);
         var area = DisplayArea.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(handle), DisplayAreaFallback.Primary).WorkArea;
-        var width = Math.Min(920, area.Width - 32);
+        var width = Math.Min(1250, area.Width - 32);
         var height = Math.Min(920, area.Height - 32);
         AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - width) / 2,
             area.Y + (area.Height - height) / 2, width, height));
@@ -60,6 +63,8 @@ public sealed partial class TheaterWindow : Window
         Strength.Value = saved.SurroundStrength > 0 ? Math.Clamp(saved.SurroundStrength * 100, 1, 100) : 50;
         LoadRoutes(saved);
         RefreshChoices(saved.EndpointId);
+        dashboardReady = true;
+        controller.Changed += OnDiscoveryChanged;
         UpdateControls();
     }
 
@@ -79,7 +84,9 @@ public sealed partial class TheaterWindow : Window
     internal async Task CloseAsync()
     {
         closing = true;
+        controller.Changed -= OnDiscoveryChanged;
         group.MembersChanged -= OnMembersChanged;
+        calibrationDialog?.Close();
         try { await StopAsync(); }
         finally
         {
@@ -90,6 +97,7 @@ public sealed partial class TheaterWindow : Window
 
     internal async Task StopAsync()
     {
+        audition?.Cancel();
         preview?.Cancel();
         playback?.Cancel();
         if (previewDrain is { } drain)
@@ -129,6 +137,7 @@ public sealed partial class TheaterWindow : Window
                 calibrating = allowLocalToggle = false;
                 activeCaptureId = null;
                 SetLocalOutput(null);
+                calibrationDialog?.SetRunning(false);
                 if (!closing) UpdateControls();
             }
         }
@@ -168,19 +177,34 @@ public sealed partial class TheaterWindow : Window
             Endpoint.Focus(FocusState.Programmatic);
             throw new InvalidOperationException("请选择虚拟声卡的录音端。");
         }
+        if (preview is not null) await StopAsync();
+        lastReading = null;
         var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
         var local = LocalEnabled.IsOn ? PrepareLocal(null, endpoint.Id) : null;
         await StartAsync(WindowsTheaterCapture.ReadAsync(endpoint.Id, SurroundStrength, OnReading,
             (TheaterCaptureMode)CaptureFormat.SelectedIndex), assignments, rowIds, local, endpoint.Id, true, false);
     });
 
-    private async void OnBeat(object sender, RoutedEventArgs args) => await RunAsync(async () =>
+    private async void OnCalibration(object sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
-        if (calibrating) { await StopAsync(); return; }
+        if (calibrationDialog is not null || playback is not null || preview is not null || audition is not null) return;
+        var rows = networkRows.Concat(LocalEnabled.IsOn && localRow is { } local ? [local] : Array.Empty<OutputRow>());
+        var targets = rows.Where(row => row.Choice is { Key: not null }).Select(row =>
+            new TheaterDelayTarget(row.Choice!.Key!, row.Choice.Name, row.DelayMilliseconds, row.CanAudition,
+                value => row.Delay.Value = value)).ToArray();
+        calibrationDialog = new(Root.XamlRoot, targets, StartCalibrationBeatsAsync, StopAsync);
+        RefreshRoutingPresentation();
+        try { await calibrationDialog.ShowAsync(); }
+        finally { calibrationDialog = null; if (!closing) RefreshRoutingPresentation(); }
+    });
+
+    private async Task StartCalibrationBeatsAsync()
+    {
         var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
         var local = LocalEnabled.IsOn ? PrepareLocal(null, SelectedEndpoint?.Id) : null;
         await StartAsync(TheaterBeat.ReadAsync(), assignments, rowIds, local, SelectedEndpoint?.Id, true, true);
-    });
+        calibrationDialog?.SetRunning(calibrating);
+    }
 
     private async void OnStop(object sender, RoutedEventArgs args) => await RunAsync(StopAsync);
 
@@ -192,6 +216,7 @@ public sealed partial class TheaterWindow : Window
             var endpoint = SelectedEndpoint ?? throw new InvalidOperationException("请选择虚拟声卡的录音端。");
             using var cancellation = new CancellationTokenSource();
             preview = cancellation;
+            lastReading = null;
             UpdateControls();
             try
             {
@@ -243,12 +268,12 @@ public sealed partial class TheaterWindow : Window
                         new LatestValueSender(120, value => SendGroupValueAsync(ids, value, true, token), () => { }),
                         new LatestValueSender(120, value => SendGroupValueAsync(ids, value, false, token), () => { })));
                 UpdateControls();
-                SetStatus(beat ? "正在准备校准节拍" : "正在准备播放");
+                SetStatus(beat ? "正在准备校准节拍" : audition is not null ? "正在连接试听音响" : "正在准备播放");
                 var source = FeedLocalAsync(audio, token);
                 if (assignments.Count == 0)
                 {
                     localFeed = Task.Run(() => DrainLocalAsync(source, token));
-                    SetStatus(beat ? "正在播放校准节拍 · 电脑音响" : "正在播放 · 电脑音响");
+                    if (audition is null) SetStatus(beat ? "正在播放校准节拍 · 电脑音响" : "正在播放 · 电脑音响");
                 }
                 else
                 {
@@ -349,6 +374,7 @@ public sealed partial class TheaterWindow : Window
     {
         if (localRow is null) return;
         LocalRows.Visibility = LocalEnabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        RefreshRoutingPresentation();
         if (updatingLocalToggle || playback is null || !allowLocalToggle) return;
         await RunAsync(async () =>
         {
@@ -401,25 +427,58 @@ public sealed partial class TheaterWindow : Window
         }
     }
 
-    private async Task TestOutputAsync(OutputRow row, bool left)
+    private async Task TestOutputAsync(OutputRow row)
     {
-        var mix = row.GetMix();
-        var channels = left ? mix.Left : mix.Right;
-        if (channels.Count == 0) throw new InvalidOperationException("这一侧当前设为静音。");
-        var isolated = left ? new TheaterStereoMix(channels, []) : new TheaterStereoMix([], channels);
+        if (audition is not null || playback is not null || preview is not null || !row.CanAudition) return;
+        var testMix = new TheaterStereoMix(
+            row.CanAuditionSide(false) ? [TheaterChannel.FrontLeft] : [],
+            row.CanAuditionSide(true) ? [TheaterChannel.FrontRight] : []);
         Dictionary<OutputRow, string[]> rows = [];
-        var assignments = row.Local ? [] : BuildAssignments([row], row, isolated, out rows);
-        var local = row.Local ? PrepareLocal(isolated, SelectedEndpoint?.Id) : null;
-        await StartAsync(TheaterBeat.ReadAsync(), assignments, rows, local, SelectedEndpoint?.Id, false, false);
-        var run = playback;
-        if (run is null) return;
-        try { await Task.Delay(TimeSpan.FromSeconds(5), run.Token); }
-        finally { if (ReferenceEquals(run, playback)) await StopAsync(); }
+        var assignments = row.Local ? [] : BuildAssignments([row], row, testMix, out rows);
+        var local = row.Local ? PrepareLocal(testMix, SelectedEndpoint?.Id) : null;
+        var signal = new TheaterAuditionSignal();
+        using var sequence = new CancellationTokenSource();
+        audition = sequence;
+        var completed = false;
+        try
+        {
+            await StartAsync(signal.ReadAsync(), assignments, rows, local, SelectedEndpoint?.Id, false, false);
+            sequence.Token.ThrowIfCancellationRequested();
+            var name = row.Choice?.Name ?? "音响";
+            foreach (var right in new[] { false, true })
+            {
+                if (!IsAuditionSideReady(row, right)) continue;
+                var side = right ? "右侧" : "左侧";
+                row.State.Text = $"正在试听{side}";
+                row.State.Visibility = Visibility.Visible;
+                SetStatus($"正在试听「{name}」{side}");
+                signal.SelectSide(right);
+                await Task.Delay(TimeSpan.FromMilliseconds(row.DelayMilliseconds + 1250), sequence.Token);
+            }
+            completed = true;
+        }
+        finally
+        {
+            audition = null;
+            await StopAsync();
+            if (completed && !closing) SetStatus($"「{row.Choice?.Name ?? "音响"}」试听结束");
+        }
+    }
+
+    private bool IsAuditionSideReady(OutputRow row, bool right)
+    {
+        if (!row.CanAuditionSide(right)) return false;
+        if (row.Local) return true;
+        if (row.Choice is not { } device) return false;
+        return group.Members.Any(member => member.Status.State == DesktopCastState.Casting &&
+            (!device.StereoPair || device.Members.Any(side => side.Right == right && side.Id == member.Assignment.SpeakerId)));
     }
 
     private void OnReading(TheaterCaptureReading reading) => DispatcherQueue.TryEnqueue(() =>
     {
         if (closing || (preview is null && playback is null)) return;
+        lastReading = reading;
+        UpdateInputSummary();
         InputFormat.Text = $"{reading.Channels.Count} 声道 · {reading.SampleRate:N0} Hz · {reading.BitDepth} 位 · 0x{reading.ChannelMask:X}";
         ChannelLevels.Text = string.Join("    ", reading.Channels.Zip(reading.Peaks,
             (channel, peak) => $"{ChannelName(channel)} {(peak > .0001f ? $"{20 * Math.Log10(peak):F0} dBFS" : "—")}"));
@@ -440,28 +499,31 @@ public sealed partial class TheaterWindow : Window
         var members = group.Members;
         var playing = members.Count(member => member.Status.State == DesktopCastState.Casting);
         if (playing > 0) Volatile.Write(ref feedLocal, 1);
+        if (audition is not null) return;
         foreach (var (row, route) in activeRoutes)
         {
             var states = members.Where(member => route.SpeakerIds.Contains(member.Assignment.SpeakerId, StringComparer.OrdinalIgnoreCase)).ToArray();
-            row.State.Text = string.Join(" · ", states.Select(member => $"{member.Name} {member.Status.Message}"));
-            row.State.Visibility = states.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            var missing = row.GetMissingSides(route.SpeakerIds);
+            var labels = states.Select(member => $"{member.Name} {member.Status.Message}");
+            row.State.Text = string.Join(" · ", missing is null ? labels : labels.Append(missing));
+            row.State.Visibility = row.State.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             row.Retry.Visibility = states.Any(member => member.Status.State is DesktopCastState.Error or DesktopCastState.Idle)
                 ? Visibility.Visible : Visibility.Collapsed;
+            if (calibrating && row.Choice?.Key is { } key)
+                calibrationDialog?.UpdateTarget(key, states.Any(member => member.Status.State != DesktopCastState.Error), row.State.Text);
         }
         SetStatus($"{(calibrating ? "校准节拍 · " : "")}{playing} / {members.Count} 台网络音响正在播放");
     });
 
     private void UpdateControls()
     {
-        var idle = playback is null && preview is null;
-        Endpoint.IsEnabled = CaptureFormat.IsEnabled = Mode.IsEnabled = Refresh.IsEnabled = Start.IsEnabled = AddOutput.IsEnabled = idle;
+        var idle = playback is null && preview is null && audition is null;
+        Endpoint.IsEnabled = CaptureFormat.IsEnabled = Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
         Strength.IsEnabled = idle && Mode.SelectedIndex == 1;
         Meter.Content = preview is null ? "检测录音端" : "停止检测";
         Meter.IsEnabled = playback is null;
-        Stop.IsEnabled = playback is not null;
+        Stop.IsEnabled = playback is not null || audition is not null;
         LocalEnabled.IsEnabled = idle || allowLocalToggle;
-        Beat.IsEnabled = idle || calibrating;
-        Beat.Content = calibrating ? "停止校准节拍" : "播放校准节拍";
         foreach (var row in networkRows)
         {
             var active = activeRoutes.ContainsKey(row);
@@ -469,6 +531,7 @@ public sealed partial class TheaterWindow : Window
             if (allowLocalToggle && row.HasDevice && !active) row.ShowOffline();
         }
         localRow?.UpdateControls(idle, playback is not null && LocalEnabled.IsOn);
+        RefreshRoutingPresentation();
         if (idle) SetStatus("");
     }
 
