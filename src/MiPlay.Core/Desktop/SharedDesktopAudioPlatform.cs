@@ -91,7 +91,9 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
         {
             while (!token.IsCancellationRequested)
             {
-                var frame = await source.ReadFrameWithTimingOrSilenceAsync(token).ConfigureAwait(false);
+                // Only the encoder owns pacing and recovery silence. The shared
+                // tap transfers actual capture, including short arrival bursts.
+                var frame = await source.ReadCapturedFrameAsync(token).ConfigureAwait(false);
                 lock (sync)
                     foreach (var destination in subscribers.Values.Distinct())
                         destination.Write(frame.Bytes, frame.PresentationTimeMicroseconds,

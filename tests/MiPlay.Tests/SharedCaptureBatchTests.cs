@@ -48,10 +48,55 @@ public sealed class SharedCaptureBatchTests
         await subscription.StartAsync(destination, default);
 
         // The pump forwards the first captured frame synchronously before its
-        // next paced read; burst capacity is not a playback prefill target.
+        // next capture read; burst capacity is not a playback prefill target.
         Assert.True(destination.BufferedMilliseconds > 0);
         var frame = await destination.ReadFrameWithTimingOrSilenceAsync(default);
         Assert.All(frame.Bytes, value => Assert.Equal((byte)1, value));
+    }
+
+    [Fact]
+    public async Task EmptyCaptureWaitsForRealSamplesInsteadOfAddingItsOwnSilence()
+    {
+        using var physical = new BatchedPlatform(initialSamples: 0);
+        await using var shared = new SharedDesktopAudioPlatform(physical);
+        await using var subscription = shared.CreateCapture(new CaptureSelection.SystemMix("test", "test"));
+        await using var destination = new PcmFrameBuffer(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAac);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        await subscription.StartAsync(destination, timeout.Token);
+
+        Assert.Equal(0, destination.BufferedMilliseconds);
+        Assert.Equal(0, physical.Capture!.Destination!.Underruns);
+        var waiting = destination.ReadCapturedFrameAsync(timeout.Token).AsTask();
+        Assert.False(waiting.IsCompleted);
+        physical.Capture.EmitSamples(1_024);
+        var frame = await waiting;
+        Assert.All(frame.Bytes, value => Assert.Equal((byte)1, value));
+        Assert.Equal(0, physical.Capture.Destination.Underruns);
+    }
+
+    [Fact]
+    public async Task CapturedBurstDrainsImmediatelyWithItsOriginalTimestamps()
+    {
+        using var physical = new BatchedPlatform(initialSamples: 4_800);
+        await using var shared = new SharedDesktopAudioPlatform(physical);
+        await using var subscription = shared.CreateCapture(new CaptureSelection.SystemMix("test", "test"));
+        await using var destination = new PcmFrameBuffer(AudioChannelRoute.Stereo,
+            PcmFrameFormat.MiPlayAac, maximumMilliseconds: 1_000);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        await subscription.StartAsync(destination, timeout.Token);
+
+        Assert.Equal(0, physical.Capture!.Destination!.BufferedMilliseconds);
+        for (var index = 0; index < 4; index++)
+        {
+            var read = destination.ReadCapturedFrameAsync(timeout.Token);
+            Assert.True(read.IsCompletedSuccessfully);
+            var frame = await read;
+            Assert.All(frame.Bytes, value => Assert.Equal((byte)(index + 1), value));
+            Assert.Equal(1_000_000UL + (ulong)index * 1_024 * 1_000_000 / 48_000,
+                frame.PresentationTimeMicroseconds);
+        }
+        Assert.Equal(0, physical.Capture.Destination.Underruns);
+        Assert.Equal(0, destination.Underruns);
     }
 
     private static async Task ReadSignalFramesAsync(PcmFrameBuffer buffer, List<PcmFrameRead> frames,

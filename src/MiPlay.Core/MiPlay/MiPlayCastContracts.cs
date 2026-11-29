@@ -73,6 +73,8 @@ public sealed record MiPlaySystemAudioRequest(
     {
         MiPlayAudioQuality.Validate(AudioBitRate);
         ArgumentNullException.ThrowIfNull(Renderer);
+        if (Renderer.MiPlayControlPort is <= 0 or > ushort.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(Renderer), "Invalid MiPlay control port.");
         ArgumentNullException.ThrowIfNull(Selection);
         ArgumentException.ThrowIfNullOrWhiteSpace(FfmpegPath);
         if (!Enum.IsDefined(ChannelRoute) && !ChannelRoute.IsTheaterMix())
