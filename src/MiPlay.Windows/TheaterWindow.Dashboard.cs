@@ -6,6 +6,8 @@ using MiPlay.Platform.Windows;
 
 namespace MiPlay.Windows;
 
+public sealed record CinemaOutputRow(string Name, string Roles);
+
 public sealed partial class TheaterWindow
 {
     private TheaterProfile? appliedProfile;
@@ -13,7 +15,7 @@ public sealed partial class TheaterWindow
     private string? preferredEndpointId;
     private TheaterSpeakerLayoutView.Assignment[] room = [];
     internal event Action? DashboardChanged;
-    internal string RoomSummary { get; private set; } = "";
+    internal IReadOnlyList<CinemaOutputRow> RoomOutputs { get; private set; } = [];
     internal bool HasDraft { get; private set; }
     internal bool Casting => playback is not null && audition is null && !calibrating;
     private bool reserved;
@@ -55,16 +57,20 @@ public sealed partial class TheaterWindow
     private void UpdateRoomSummary(List<TheaterSpeakerLayoutView.Assignment> assignments)
     {
         room = assignments.ToArray();
-        RoomSummary = room.Length == 0 ? "尚未布置音响" : string.Join(" · ", room.Select(output =>
+        var rows = room.Select(output =>
         {
             var channels = output.Mix.Left.Concat(output.Mix.Right).ToHashSet();
             var roles = new List<string>();
             if (channels.Overlaps([TheaterChannel.FrontLeft, TheaterChannel.FrontRight])) roles.Add("前方");
             if (channels.Overlaps([TheaterChannel.SideLeft, TheaterChannel.SideRight, TheaterChannel.BackLeft, TheaterChannel.BackRight])) roles.Add("环绕");
             if (channels.Contains(TheaterChannel.FrontCenter)) roles.Add("中置");
-            if (roles.Count == 0) roles.Add(channels.Count == 0 ? "未分配" : "低频");
-            return $"{output.Name}（{string.Join("、", roles)}{(output.IsOnline ? "" : "，离线")}）";
-        }));
+            if (channels.Contains(TheaterChannel.LowFrequency)) roles.Add("低频");
+            if (roles.Count == 0) roles.Add("未分配声道");
+            var state = !output.IsOnline ? " · 离线" : output.LeftOnline == false ? " · 左侧离线" :
+                output.RightOnline == false ? " · 右侧离线" : "";
+            return new CinemaOutputRow(output.Name, string.Join("、", roles) + state);
+        }).ToArray();
+        if (!RoomOutputs.SequenceEqual(rows)) RoomOutputs = rows;
     }
 
     private void UpdateChannelSignals()

@@ -101,8 +101,8 @@ public partial class App : Application
             {
                 theaterWindow = new TheaterWindow(desktopController, store.DirectoryPath);
                 theaterWindow.OpenSynchronization = () => ShowSynchronization();
-                theaterWindow.DashboardChanged += () => window?.UpdateTheaterCard(theaterWindow);
-                window?.UpdateTheaterCard(theaterWindow);
+                theaterWindow.DashboardChanged += () => window?.UpdateTheaterMode(theaterWindow);
+                window?.UpdateTheaterMode(theaterWindow);
             }
             return theaterWindow;
         }
