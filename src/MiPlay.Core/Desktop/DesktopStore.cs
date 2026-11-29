@@ -11,6 +11,7 @@ public sealed record DesktopSettings(string? LastSpeakerId = null, bool MuteLoca
     Dictionary<string, SpeakerPreferences>? Speakers = null, bool SynchronizedPlayback = true, int AudioBitRate = 256_000)
 {
     public DesktopAudioRouteSettings AudioRoute { get; init; } = new();
+    public OutputSynchronization Synchronization { get; init; } = new();
 }
 
 public sealed class DesktopStore

@@ -12,6 +12,34 @@ namespace MiPlay.Tests;
 public sealed class MultiSpeakerTests
 {
     [Fact]
+    public async Task GlobalSynchronizationIsAppliedToOrdinaryCastingAndSurvivesRestart()
+    {
+        using var fixture = new Fixture();
+        await using (var controller = fixture.Create())
+        {
+            await controller.RefreshAsync();
+            controller.SaveSynchronization(new(1000, new() { ["speaker:a"] = -70, ["speaker:b"] = 40 }));
+            var draft = controller.Synchronization;
+            draft.Corrections!["speaker:a"] = 500;
+            Assert.Equal(930, controller.Snapshot.Speakers.Single(s => s.Id == "a").DelayMilliseconds);
+            await controller.SetSelectedAsync("a", true);
+            Assert.Equal(930000, Assert.Single(fixture.Sessions).Request!.PlaybackDelayMicroseconds);
+            Assert.Throws<InvalidOperationException>(() => controller.SaveSynchronization(new()));
+            await controller.SetDelayAsync("a", 950);
+            Assert.Equal(-50, controller.Synchronization.Corrections!["speaker:a"]);
+            Assert.Equal(40, controller.Synchronization.Corrections!["speaker:b"]);
+            await controller.StopAllAsync();
+        }
+        await using var reloaded = fixture.Create();
+        Assert.Equal(950, reloaded.Synchronization.Resolve("speaker:a", 0));
+        Assert.Equal(1040, reloaded.Synchronization.Resolve("speaker:b", 0));
+        using (reloaded.BeginTheaterPlayback())
+            Assert.Throws<InvalidOperationException>(() => reloaded.SaveSynchronization(new()));
+        reloaded.SaveSynchronization(new());
+        Assert.Empty(fixture.Store.Load().Synchronization.Corrections!);
+    }
+
+    [Fact]
     public async Task SlowDelayWriteDropsIntermediateSliderTargets()
     {
         using var fixture = new Fixture();

@@ -265,7 +265,7 @@ public sealed partial class TheaterWindow
                 if (!used.Add(id)) throw new InvalidOperationException($"「{device.Name}」和另一个输出使用了同一台音响。");
                 var channel = member.Right ? mix.Right : mix.Left;
                 var output = device.StereoPair ? new TheaterStereoMix(channel, channel) : mix;
-                assignments.Add(new(id, TheaterSpeakerRole.FrontLeft, row.DelayMilliseconds,
+                assignments.Add(new(id, TheaterSpeakerRole.FrontLeft, controller.Synchronization.Resolve(MiPlay.Desktop.OutputSynchronization.SpeakerKey(id), row.DelayMilliseconds),
                     row == audition ? null : row.VolumePercent, output));
             }
         }
@@ -276,6 +276,26 @@ public sealed partial class TheaterWindow
     {
         if (mix.Left.Count == 0 && mix.Right.Count == 0)
             throw new InvalidOperationException($"请为「{name}」选择至少一路声音。");
+    }
+
+    private void UpdateSynchronizationDelays()
+    {
+        var profile = controller.Synchronization;
+        foreach (var row in networkRows.Concat(localRow is { } local ? [local] : Array.Empty<OutputRow>()))
+        {
+            row.Delay.Visibility = Visibility.Visible;
+            row.SynchronizationHint.Visibility = Visibility.Collapsed;
+            row.Delay.IsEnabled = (playback is null && audition is null) || activeRoutes.ContainsKey(row) ||
+                (row.Local && playback is not null && LocalEnabled.IsOn);
+            if (row.Choice is not { Key: { } key } choice) continue;
+            var keys = row.Local ? new[] { MiPlay.Desktop.OutputSynchronization.LocalKey(key) }
+                : choice.Members.Select(member => MiPlay.Desktop.OutputSynchronization.SpeakerKey(member.Id)).ToArray();
+            var calibrated = keys.Any(id => profile.Corrections?.ContainsKey(id) == true);
+            row.Delay.Visibility = calibrated ? Visibility.Collapsed : Visibility.Visible;
+            row.SynchronizationHint.Visibility = calibrated ? Visibility.Visible : Visibility.Collapsed;
+            row.SynchronizationHint.Text = calibrated ? "音响同步 · " + string.Join(" / ", keys.Select(id => profile.Resolve(id, row.DelayMilliseconds))) + " ms（在音响同步窗口调整）" : "";
+            if (calibrated) row.Delay.IsEnabled = false;
+        }
     }
 
     private void SaveProfile()
@@ -332,6 +352,7 @@ public sealed partial class TheaterWindow
         internal Button Retry { get; } = new() { Content = "补连", Visibility = Visibility.Collapsed };
         internal Button Remove { get; } = new() { Content = "移除" };
         internal TextBlock State { get; } = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        internal TextBlock SynchronizationHint { get; } = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         internal string? SavedDeviceKey { get; set; }
         internal string SavedName { get; set; } = "";
         internal OutputChoice? Choice => Device.SelectedItem as OutputChoice;
@@ -379,7 +400,7 @@ public sealed partial class TheaterWindow
                 Children = { presetFront, presetRear } };
             if (!local) presets.Children.Add(Remove);
             var details = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed,
-                Children = { Device, presets, Pair(left.Control, right.Control), Pair(Volume, Delay) } };
+                Children = { Device, presets, Pair(left.Control, right.Control), Pair(Volume, Delay), SynchronizationHint } };
             settings.Checked += (_, _) => details.Visibility = Visibility.Visible;
             settings.Unchecked += (_, _) => details.Visibility = Visibility.Collapsed;
             Card = new()

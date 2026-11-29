@@ -54,6 +54,7 @@ public sealed partial class TheaterWindow
     private void RefreshRoutingPresentation()
     {
         if (!dashboardReady) return;
+        UpdateSynchronizationDelays();
         UpdateInputSummary();
         var rows = networkRows.Concat(LocalEnabled.IsOn && localRow is { } local ? [local] : Array.Empty<OutputRow>());
         var assignments = new List<TheaterSpeakerLayoutView.Assignment>();
@@ -73,7 +74,7 @@ public sealed partial class TheaterWindow
         var idle = playback is null && audition is null;
         Start.Content = available == 0 ? "开始投放" : $"投放到 {available} 组音响";
         Start.IsEnabled = idle && SelectedEndpoint is not null && available > 0;
-        Calibration.IsEnabled = idle && available > 0 && calibrationDialog is null;
+        Calibration.IsEnabled = true;
         EmptyOutputs.Visibility = networkRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         Readiness.Text = !idle || preview is not null ? "" : SelectedEndpoint is null ? "先选择音源" :
             available == 0 ? "请添加可用音响并分配声道" : "";
@@ -90,7 +91,7 @@ public sealed partial class TheaterWindow
             discoveryRevision = snapshot.Revision;
             var topology = snapshot.Speakers.Select(card => new SpeakerTopology(card.Id, card.Name, card.Online,
                 card.GroupId, card.GroupName, card.Channel)).OrderBy(card => card.Id, StringComparer.Ordinal).ToArray();
-            if (knownTopology.SequenceEqual(topology)) return;
+            if (knownTopology.SequenceEqual(topology)) { UpdateSynchronizationDelays(); return; }
             knownTopology = topology;
             RefreshNetworkChoices();
             UpdateControls();

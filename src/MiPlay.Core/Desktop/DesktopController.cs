@@ -32,6 +32,7 @@ public sealed class DesktopController : IAsyncDisposable
     public void UpdateMedia(MiPlayMediaSnapshot? media) => mediaState.Update(media);
     private readonly Func<ICastSession>? sessionFactory;
     private readonly Func<ICastSession> theaterSessionFactory;
+    private readonly DLNACast.Core.Abstractions.IAacEncoderFactory? theaterEncoderFactory;
     private readonly Func<string>? encoderPath;
     private readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Task> topologyStops = [];
@@ -51,7 +52,8 @@ public sealed class DesktopController : IAsyncDisposable
 
     public DesktopController(IDesktopAudioPlatform platform, ISpeakerDiscovery discovery, DesktopStore store,
         Func<ICastSession>? sessionFactory = null, Func<string>? encoderPath = null,
-        TimeSpan? scanInterval = null, TimeSpan? offlineAfter = null, Func<DateTimeOffset>? now = null)
+        TimeSpan? scanInterval = null, TimeSpan? offlineAfter = null, Func<DateTimeOffset>? now = null,
+        DLNACast.Core.Abstractions.IAacEncoderFactory? theaterEncoderFactory = null)
     {
         this.platform = new(platform); this.discovery = discovery; this.store = store;
         if (discovery is SpeakerDiscovery networkDiscovery)
@@ -60,10 +62,15 @@ public sealed class DesktopController : IAsyncDisposable
         this.sessionFactory = sessionFactory ?? CreateSession;
         theaterSessionFactory = sessionFactory ?? (() => new NativeCastSession(this.platform, mediaState));
         this.encoderPath = encoderPath;
+        this.theaterEncoderFactory = theaterEncoderFactory;
         this.scanInterval = scanInterval ?? TimeSpan.FromSeconds(2);
         this.offlineAfter = offlineAfter ?? TimeSpan.FromSeconds(18);
         this.now = now ?? (() => DateTimeOffset.UtcNow);
         settings = store.Load();
+        try { settings.Synchronization.Validate(); }
+        catch (Exception ex) when (ex is ArgumentException or NullReferenceException)
+        { settings = settings with { Synchronization = new() }; }
+        settings = settings with { Synchronization = settings.Synchronization.Copy() };
         if (!MiPlayAudioQuality.IsSupported(settings.AudioBitRate)) settings = settings with { AudioBitRate = 256_000 };
         settings = settings with { Speakers = settings.Speakers ?? new(), MuteLocalOutput = settings.MuteLocalOutput && platform.SupportsLocalMute };
         if (!platform.SupportsVirtualAudioRoute || settings.AudioRoute is null ||
@@ -88,7 +95,7 @@ public sealed class DesktopController : IAsyncDisposable
                 return new(entries.Values.Select(e => new SpeakerCard(e.Id, e.Preferences.Name, e.Preferences.Model,
                     e.Online, e.Wanted, e.Status.State.ToString(), e.Status.Message,
                     e.Status.State == DesktopCastState.Casting ? e.Service.ReceiverVolume ?? e.Preferences.Volume : e.Preferences.Volume,
-                    e.Preferences.DelayMilliseconds,
+                    settings.Synchronization.Resolve(OutputSynchronization.SpeakerKey(e.Id), e.Preferences.DelayMilliseconds),
                     e.Preferences.GroupId, e.Preferences.GroupName, e.Preferences.Channel, e.Status.Failure.ToString())).ToArray(),
                     scanning, discoveryMessage, settings.MuteLocalOutput, platform.SupportsLocalMute, ++revision,
                     settings.SynchronizedPlayback, settings.AudioBitRate)
@@ -108,6 +115,23 @@ public sealed class DesktopController : IAsyncDisposable
     }
 
     public IReadOnlyList<AudioSourceItem> GetAudioApplications() => platform.GetCandidateProcesses();
+
+    public OutputSynchronization Synchronization { get { lock (sync) return settings.Synchronization.Copy(); } }
+
+    public void SaveSynchronization(OutputSynchronization profile)
+    {
+        var next = profile.Copy();
+        next.Validate();
+        lock (sync)
+        {
+            if (!CanChangeAudioSourceLocked()) throw new InvalidOperationException("请停止投放或测试后保存音响同步设置。");
+            var updated = settings with { Synchronization = next,
+                SynchronizedPlayback = next.Corrections?.Count > 0 || settings.SynchronizedPlayback };
+            store.Save(updated);
+            settings = updated;
+        }
+        Publish();
+    }
     public IReadOnlyList<AudioSourceItem> GetAudioRouteEndpoints() =>
         platform.SupportsVirtualAudioRoute ? platform.GetOutputDevices() : [];
 
@@ -172,7 +196,7 @@ public sealed class DesktopController : IAsyncDisposable
     }
 
     public TheaterCastGroup CreateTheaterCastGroup() => new(platform, discovery, theaterSessionFactory, encoderPath,
-        diagnosticsStore: store);
+        encoderFactory: theaterEncoderFactory, diagnosticsStore: store);
 
     public IDisposable BeginTheaterPlayback()
     {
@@ -364,7 +388,14 @@ public sealed class DesktopController : IAsyncDisposable
         long revision;
         lock (sync)
         {
-            if (entry.Preferences.DelayMilliseconds == milliseconds) return;
+            var key = OutputSynchronization.SpeakerKey(id);
+            if (settings.Synchronization.Resolve(key, entry.Preferences.DelayMilliseconds) == milliseconds) return;
+            if (settings.Synchronization.Corrections?.ContainsKey(key) == true)
+            {
+                var next = settings.Synchronization.Copy();
+                next.Corrections![key] = milliseconds - next.BufferMilliseconds;
+                settings = settings with { Synchronization = next };
+            }
             entry.Preferences = entry.Preferences with { DelayMilliseconds = milliseconds };
             revision = ++entry.DelayRevision;
             Save(entry);
@@ -569,7 +600,7 @@ public sealed class DesktopController : IAsyncDisposable
             if (!entry.Wanted) return;
             token = entry.StartCancellation.Token;
             speaker = entry.Speaker ?? throw new InvalidOperationException("等待音箱重新上线。");
-            delay = entry.Preferences.DelayMilliseconds;
+            delay = settings.Synchronization.Resolve(OutputSynchronization.SpeakerKey(entry.Id), entry.Preferences.DelayMilliseconds);
             audioBitRate = settings.AudioBitRate;
             process = audioSource?.ProcessId is { } processId
                 ? new(processId, audioSource.DisplayName) { StartedAt = audioSource.ProcessStartedAt } : null;

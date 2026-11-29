@@ -74,7 +74,7 @@
       <StackPanel Orientation="Horizontal" Spacing="8">
         <Button x:Name="Start" Style="{StaticResource AccentButtonStyle}" Content="开始投放" Click="OnStart" />
         <Button x:Name="Stop" Content="停止" Click="OnStop" IsEnabled="False" />
-        <Button x:Name="Calibration" Content="校准延迟" Click="OnCalibration" />
+        <Button x:Name="Calibration" Content="音响同步" Click="OnCalibration" />
         <Button x:Name="Save" Content="保存配置" Click="OnSave" />
       </StackPanel>
       <TextBlock x:Name="Readiness" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"

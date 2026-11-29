@@ -25,7 +25,7 @@ public sealed partial class TheaterWindow : Window
     private TaskCompletionSource? previewStopped;
     private CancellationTokenSource? playback;
     private CancellationTokenSource? audition;
-    private TheaterDelayCalibrationDialog? calibrationDialog;
+    internal Action? OpenSynchronization { get; set; }
     private IDisposable? lease;
     private Task? localFeed;
     private WindowsTheaterLocalOutput? localOutput;
@@ -88,7 +88,6 @@ public sealed partial class TheaterWindow : Window
         closing = true;
         controller.Changed -= OnDiscoveryChanged;
         group.MembersChanged -= OnMembersChanged;
-        calibrationDialog?.Close();
         try { await StopAsync(); }
         finally
         {
@@ -133,7 +132,6 @@ public sealed partial class TheaterWindow : Window
                 calibrating = allowLocalToggle = false;
                 activeCaptureId = null;
                 SetLocalOutput(null);
-                calibrationDialog?.SetRunning(false);
                 if (!closing) UpdateControls();
             }
         }
@@ -190,28 +188,9 @@ public sealed partial class TheaterWindow : Window
 
     private async void OnCalibration(object sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
-        if (calibrationDialog is not null || playback is not null || audition is not null) return;
-        var rows = networkRows.Concat(LocalEnabled.IsOn && localRow is { } local ? [local] : Array.Empty<OutputRow>());
-        var targets = rows.Where(row => row.Choice is { Key: not null }).Select(row =>
-            new TheaterDelayTarget(row.Choice!.Key!, row.Choice.Name, row.DelayMilliseconds, row.CanAudition,
-                value => row.Delay.Value = value)).ToArray();
-        calibrationDialog = new(Root.XamlRoot, targets, StartCalibrationBeatsAsync, StopAsync);
-        RefreshRoutingPresentation();
-        try
-        {
-            await StopInputDetectionAsync();
-            await calibrationDialog.ShowAsync();
-        }
-        finally { calibrationDialog = null; if (!closing) RefreshRoutingPresentation(); }
+        await StopInputDetectionAsync();
+        OpenSynchronization?.Invoke();
     });
-
-    private async Task StartCalibrationBeatsAsync()
-    {
-        var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
-        var local = LocalEnabled.IsOn ? PrepareLocal(null, SelectedEndpoint?.Id) : null;
-        await StartAsync(TheaterBeat.ReadAsync(), assignments, rowIds, local, SelectedEndpoint?.Id, true, true);
-        calibrationDialog?.SetRunning(calibrating);
-    }
 
     private async void OnStop(object sender, RoutedEventArgs args) => await RunAsync(StopAsync);
 
@@ -379,7 +358,7 @@ public sealed partial class TheaterWindow : Window
             throw new InvalidOperationException("请选择可用的电脑播放设备。");
         mix ??= row.GetMix();
         ValidateMix(mix, device.Name);
-        return new(id, mix, row.DelayMilliseconds, row.VolumePercent, captureId);
+        return new(id, mix, controller.Synchronization.Resolve(MiPlay.Desktop.OutputSynchronization.LocalKey(id), row.DelayMilliseconds), row.VolumePercent, captureId);
     }
 
     private void SetLocalOutput(WindowsTheaterLocalOutput? next)
@@ -533,8 +512,6 @@ public sealed partial class TheaterWindow : Window
             row.State.Visibility = row.State.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             row.Retry.Visibility = states.Any(member => member.Status.State is DesktopCastState.Error or DesktopCastState.Idle)
                 ? Visibility.Visible : Visibility.Collapsed;
-            if (calibrating && row.Choice?.Key is { } key)
-                calibrationDialog?.UpdateTarget(key, states.Any(member => member.Status.State != DesktopCastState.Error), row.State.Text);
         }
         SetStatus($"{(calibrating ? "校准节拍 · " : "")}{playing} / {members.Count} 台网络音响正在播放");
     });
@@ -556,6 +533,7 @@ public sealed partial class TheaterWindow : Window
             if (allowLocalToggle && row.HasDevice && !active) row.ShowOffline();
         }
         localRow?.UpdateControls(idle, playback is not null && LocalEnabled.IsOn);
+        UpdateSynchronizationDelays();
         RefreshRoutingPresentation();
         if (idle) SetStatus("");
     }
@@ -577,39 +555,4 @@ public sealed partial class TheaterWindow : Window
     private void ShowError(string message) { Error.Message = message; Error.IsOpen = true; }
 
     private sealed record ActiveRoute(string[] SpeakerIds, LatestValueSender Delay, LatestValueSender Volume);
-}
-
-internal static class TheaterBeat
-{
-    internal static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
-        [EnumeratorCancellation] CancellationToken token = default)
-    {
-        var channels = TheaterAudioBlock.Surround71Layout;
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
-        long first = 0;
-        const int block = TheaterAudioBlock.SampleRate / 50;
-        const long period = TheaterAudioBlock.SampleRate * 3L;
-        const long accent = TheaterAudioBlock.SampleRate * 3 / 10;
-        const int pulseLength = TheaterAudioBlock.SampleRate / 24;
-        while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-        {
-            var data = new float[block * channels.Count];
-            for (var frame = 0; frame < block; frame++)
-            {
-                var cursor = (first + frame) % period;
-                var accentPulse = cursor >= accent && cursor < accent + pulseLength;
-                if (accentPulse) cursor -= accent;
-                if (cursor >= pulseLength) continue;
-                var enveloped = Math.Min(1, Math.Min(cursor, pulseLength - cursor) / 144f);
-                var gain = enveloped * (accentPulse ? .025f : .05f);
-                for (var channel = 0; channel < channels.Count; channel++)
-                {
-                    var hz = channels[channel] == TheaterChannel.LowFrequency ? 70 : 900;
-                    data[frame * channels.Count + channel] = gain * MathF.Sin((float)(hz * Math.Tau * cursor / TheaterAudioBlock.SampleRate));
-                }
-            }
-            yield return new(first, channels, data);
-            first += block;
-        }
-    }
 }

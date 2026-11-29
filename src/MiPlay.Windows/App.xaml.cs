@@ -17,6 +17,7 @@ public partial class App : Application
     private MainWindow? window;
     private SettingsWindow? settingsWindow;
     private TheaterWindow? theaterWindow;
+    private OutputSynchronizationWindow? synchronizationWindow;
     private TrayIconService? tray;
     private TrayMenuWindow? trayMenu;
     private Task? exitTask;
@@ -46,7 +47,11 @@ public partial class App : Application
             }
             desktopController = controller;
             viewModel = new WindowsViewModel(controller, DispatcherQueue.GetForCurrentThread());
-            viewModel.StopTheater = () => theaterWindow?.StopAsync() ?? Task.CompletedTask;
+            viewModel.StopTheater = async () =>
+            {
+                if (synchronizationWindow is not null) await synchronizationWindow.StopAsync();
+                if (theaterWindow is not null) await theaterWindow.StopAsync();
+            };
             window = new MainWindow(viewModel, this);
             // Use the same native tray and closing path in explicit UI validation.
             {
@@ -91,6 +96,7 @@ public partial class App : Application
         try
         {
             theaterWindow ??= new TheaterWindow(desktopController, store.DirectoryPath);
+            theaterWindow.OpenSynchronization = () => ShowSynchronization();
             theaterWindow.ShowAndActivate();
             return theaterWindow;
         }
@@ -109,11 +115,28 @@ public partial class App : Application
         return settingsWindow;
     }
 
+    internal OutputSynchronizationWindow? ShowSynchronization()
+    {
+        if (IsExiting || desktopController is null) return null;
+        if (synchronizationWindow is null)
+        {
+            synchronizationWindow = new(desktopController);
+            synchronizationWindow.Closed += (_, _) => synchronizationWindow = null;
+        }
+        synchronizationWindow.AppWindow.Show();
+        if (synchronizationWindow.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter presenter)
+            presenter.Restore();
+        synchronizationWindow.Activate();
+        return synchronizationWindow;
+    }
+
     private async Task ExitCoreAsync()
     {
         IsExiting = true;
         try
         {
+            try { if (synchronizationWindow is not null) await synchronizationWindow.CloseAsync(); }
+            catch (Exception e) { store?.Log("synchronization-shutdown", e.Message); }
             try { await DisposeBrowserBroadcastAsync(); }
             catch (Exception e) { store?.Log("browser-shutdown", e.Message); }
             try { if (theaterWindow is not null) await theaterWindow.CloseAsync(); }

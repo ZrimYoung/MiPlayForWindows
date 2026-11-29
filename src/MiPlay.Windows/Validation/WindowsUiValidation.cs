@@ -36,7 +36,8 @@ internal static class WindowsUiValidation
         platform = audio = new NoAudioPlatform();
         store = new DesktopStore(directory);
         return new DesktopController(platform, new PreviewDiscovery(), store,
-            () => { var session = new PreviewSession(); Sessions.Add(session); return session; }, () => "synthetic-test-encoder");
+            () => { var session = new PreviewSession(); Sessions.Add(session); return session; }, () => "synthetic-test-encoder",
+            theaterEncoderFactory: new PreviewEncoderFactory());
     }
 
     internal static async Task RunAsync(MainWindow window, WindowsViewModel vm, DesktopController controller,
@@ -214,10 +215,74 @@ internal static class WindowsUiValidation
             await Until(() => localOutputs.Visibility == Visibility.Visible);
             Check(localOutputs.Children.Count == 1 && calibration.IsEnabled, "电脑音响拥有独立输出行，选择音响后可打开校准");
             localSpeaker.IsOn = false;
-            var calibrationPreview = new TheaterDelayCalibrationDialog(theater.RootElement.XamlRoot,
-                [new("pair", "客厅立体声", 1000, true, _ => { })], () => Task.CompletedTask, () => Task.CompletedTask);
-            Check(calibrationPreview.DeviceRows.Children.Count == 1 && calibrationPreview.BeatButton.IsEnabled &&
-                (string)calibrationPreview.BeatButton.Content == "播放校准节拍", "校准弹窗合并节拍和每组音响的延迟");
+            var syncWindow = window.OpenSynchronization()!;
+            await Until(() => syncWindow.RootElement.IsLoaded);
+            Check(syncWindow.ReferenceSelector.Items.Count == 2 && syncWindow.TargetSelector.Items.Count == 2,
+                "通用音响同步独立枚举设备并将立体声组合保留为一个输出");
+            Check(Find<Button>(syncWindow.RootElement).Any(b => b.Content is "开始两组对比") &&
+                Find<Button>(syncWindow.RootElement).Count(b => b.Content is string label && (label.StartsWith("提前 ") || label.StartsWith("推迟 "))) == 6,
+                "同步工具提供两组选择、辨认和三级微调");
+            var syncBuffer = syncWindow.BufferEditor;
+            syncBuffer.Value = 1200;
+            Check(controller.Synchronization.BufferMilliseconds == 1000 && syncWindow.Draft.BufferMilliseconds == 1200,
+                "调整仅修改草稿，不立即覆盖全局设置");
+            await syncWindow.CloseAsync();
+            syncWindow = window.OpenSynchronization()!;
+            await Until(() => syncWindow.RootElement.IsLoaded);
+            Check(syncWindow.Draft.BufferMilliseconds == 1000, "取消并重开丢弃未保存调整");
+            syncBuffer = syncWindow.BufferEditor;
+            syncBuffer.Value = 1100;
+            var saveSync = Find<Button>(syncWindow.RootElement).Single(b => b.Content is "保存校准");
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(saveSync)).Invoke();
+            await Until(() => controller.Synchronization.BufferMilliseconds == 1100);
+            Check(new DesktopStore(profileDirectory).Load().Synchronization.BufferMilliseconds == 1100,
+                "保存校准通过实际按钮持久化至全局配置");
+            await SaveImageAsync(syncWindow.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "output-synchronization.png"));
+            await syncWindow.CloseAsync();
+            controller.SaveSynchronization(new());
+            syncWindow = window.OpenSynchronization()!;
+            await Until(() => syncWindow.RootElement.IsLoaded);
+            void InvokeSync(string label)
+            {
+                var control = Find<Button>(syncWindow.RootElement).Single(b => b.Content is string text && text == label);
+                ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(control)).Invoke();
+            }
+            var sessionCount = Sessions.Count;
+            await controller.StopAllAsync();
+            InvokeSync("开始两组对比");
+            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "同时对比").IsEnabled ||
+                Find<InfoBar>(syncWindow.RootElement).Any(bar => bar.IsOpen));
+            Check(!Find<InfoBar>(syncWindow.RootElement).Any(bar => bar.IsOpen), "校准启动成功：" +
+                string.Join("; ", Find<InfoBar>(syncWindow.RootElement).Where(bar => bar.IsOpen).Select(bar => bar.Message)));
+            var calibrationSessions = Sessions.Skip(sessionCount).ToArray();
+            Check(calibrationSessions.Length == 3 && calibrationSessions.All(s => s.Request?.SharedAudioSession is not null),
+                "校准使用三台模拟接收端的共享时间轴，立体声组合不拆开配置");
+            InvokeSync("推迟 10 ms");
+            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "同时对比").IsEnabled);
+            Check(calibrationSessions.Any(s => s.Delay == 1010) && calibrationSessions.All(s => !s.Disposed) && Sessions.Count == sessionCount + 3,
+                "调整延迟热更新原连接，不重建音响会话");
+            InvokeSync("只听参考");
+            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "同时对比").IsEnabled);
+            Check(Sessions.Count == sessionCount + 3 && calibrationSessions.All(s => !s.Disposed), "辨认参考保留两组连接");
+            InvokeSync("保存校准");
+            await Until(() => !controller.Snapshot.TheaterActive && controller.Synchronization.Corrections?.Count == 3);
+            Check(calibrationSessions.All(s => s.Disposed) && controller.Snapshot.SynchronizedPlayback,
+                "保存释放全部校准连接并为普通投放启用共享同步");
+            await syncWindow.CloseAsync();
+            controller.SaveSynchronization(new());
+            var pulse = new OutputSynchronizationSignal();
+            Check(pulse.Block(0).InterleavedSamples.All(v => v == 0), "校准信号在接收端就绪前保持静音");
+            pulse.Select(1);
+            var referencePulse = pulse.Block(0).InterleavedSamples;
+            pulse.Select(2);
+            var targetPulse = pulse.Block(0).InterleavedSamples;
+            Check(referencePulse.Where((v, i) => i % 2 == 0).SequenceEqual(targetPulse.Where((v, i) => i % 2 == 1)) &&
+                referencePulse.Where((v, i) => i % 2 == 1).All(v => v == 0) && referencePulse.Any(v => v != 0),
+                "参考与目标使用完全相同节拍，独听时另一组为零信号");
+            pulse.Select(3);
+            var bothPulse = pulse.Block(0).InterleavedSamples;
+            Check(bothPulse.Where((v, i) => i % 2 == 0).SequenceEqual(bothPulse.Where((v, i) => i % 2 == 1)),
+                "同时对比共享逐样本时间轴");
             await ValidateAuditionSignalAsync();
             var inputEndpoint = (ComboBox)theater.RootElement.FindName("Endpoint");
             var endpointChoices = inputEndpoint.ItemsSource;
@@ -241,16 +306,10 @@ internal static class WindowsUiValidation
                 var calibrationPeer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(calibration);
                 ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)calibrationPeer).Invoke();
                 await Until(() => detecting.IsCompleted && meter.Content is "检测录音端");
-                var complete = default(Button);
-                await Until(() =>
-                {
-                    complete = VisualTreeHelper.GetOpenPopupsForXamlRoot(theater.RootElement.XamlRoot)
-                        .SelectMany(popup => Find<Button>(popup.Child)).FirstOrDefault(button => button.Content is "完成");
-                    return complete is not null;
-                });
-                Check(inputEndpoint.IsEnabled && theaterFormat.IsEnabled, "打开校准会等待检测退出并释放采集设置");
-                var completePeer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(complete!);
-                ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)completePeer).Invoke();
+                syncWindow = window.OpenSynchronization()!;
+                await Until(() => syncWindow.RootElement.IsLoaded);
+                Check(inputEndpoint.IsEnabled && theaterFormat.IsEnabled, "从影院打开通用同步会先释放输入检测");
+                await syncWindow.CloseAsync();
                 await Until(() => calibration.IsEnabled);
             }
             finally
@@ -395,7 +454,7 @@ internal static class WindowsUiValidation
             var uri = new Uri("http://192.0.2.1:8899/");
             var endpoint = new UpnpServiceEndpoint("", uri, uri, uri);
             Speaker Make(string id, string name, SpeakerIdentity? identity = null) => new(id, name, "模拟设备",
-                new(id, name, "Xiaomi", "", IPAddress.Parse("192.0.2.1"), uri, endpoint, endpoint, endpoint, ""), identity);
+                new(id, name, "Xiaomi", "", IPAddress.Parse(id == "left" ? "192.0.2.1" : id == "right" ? "192.0.2.2" : "192.0.2.3"), uri, endpoint, endpoint, endpoint, ""), identity);
             return Task.FromResult<IReadOnlyList<Speaker>>([
                 Make("left", "客厅左", new("客厅左", "Art", "stereo", "客厅立体声", "left", true)),
                 Make("right", "客厅右", new("客厅右", "Art", "stereo", "客厅立体声", "right", false)),
@@ -416,6 +475,21 @@ internal static class WindowsUiValidation
         public IMediaPacingClock CreateMediaClock() => new MonotonicMediaPacingClock();
         public void Dispose() { }
     }
+    private sealed class PreviewEncoderFactory : IAacEncoderFactory
+    {
+        public IAacEncoder Start(string executablePath, int bitRate) => new PreviewEncoder();
+    }
+    private sealed class PreviewEncoder : IAacEncoder
+    {
+        private readonly System.Threading.Channels.Channel<byte[]> output = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
+        public ValueTask WritePcmAsync(ReadOnlyMemory<byte> pcm, CancellationToken cancellationToken)
+            => output.Writer.WriteAsync(pcm[..4].ToArray(), cancellationToken);
+        public async ValueTask<byte[]?> ReadAccessUnitAsync(CancellationToken cancellationToken)
+            => await output.Reader.ReadAsync(cancellationToken);
+        public ValueTask CompleteInputAsync(CancellationToken cancellationToken) => DisposeAsync();
+        public ValueTask DisposeAsync() { output.Writer.TryComplete(); return ValueTask.CompletedTask; }
+    }
+
     private sealed class PreviewSession : ICastSession
     {
         public bool Disposed;
