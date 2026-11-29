@@ -3,6 +3,12 @@ namespace MiPlay.Windows.Media;
 /// <summary>Conservative source matching: never attach another player's metadata to app capture.</summary>
 internal static class MediaSessionPolicy
 {
+    public static bool SameProcessBirth(DateTimeOffset actual, DateTimeOffset? expected) =>
+        expected is null || actual.UtcTicks == expected.Value.UtcTicks;
+
+    public static bool BindingMatches(MediaControlBinding expected, MediaControlBinding current, string commandToken) =>
+        expected == current && expected.Token == commandToken;
+
     public static bool Matches(string sessionId, IReadOnlyCollection<string>? allowedSources) =>
         allowedSources is null || allowedSources.Any(id => string.Equals(id, sessionId, StringComparison.OrdinalIgnoreCase));
 
@@ -35,4 +41,10 @@ internal static class MediaSessionPolicy
 internal sealed record MediaTrack(string SourceId, string Title, string Artist, string Album, double DurationSeconds)
 {
     public string Identity => string.Join('\u001f', SourceId, Title, Artist, Album);
+    public string RecordingIdentity => Identity + '\u001f' + DurationSeconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+}
+
+internal sealed record MediaControlBinding(long SourceRevision, long RecordingRevision, string SourceKey, string TrackKey)
+{
+    public string Token => $"{SourceRevision}:{RecordingRevision}";
 }

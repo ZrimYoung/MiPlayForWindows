@@ -25,15 +25,17 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
     private Session? session;
     private AudioSourceItem? captureSource;
     private MediaPresentation current = new();
+    private MediaControlBinding? currentBinding;
     private MediaTrack? track;
     private string sourceName = "";
     private byte[]? sourceArtwork;
     private PreparedArtwork? preparedArtwork;
     private ArtworkOptions? preparedOptions;
     private Task? worker;
-    private long contentRevision, uiRevision;
+    private long contentRevision, uiRevision, bindingRevision, recordingRevision;
     private int metadataDirty = 1;
     private volatile bool disposed, busy;
+    private bool mediaEnabled;
     private DateTimeOffset lastMetadataRead;
     private volatile string commandStatus = "";
     public NowPlayingViewModel ViewModel { get; } = new();
@@ -43,6 +45,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
     {
         this.controller = controller; this.dispatcher = dispatcher;
         Preferences = new(profileDirectory);
+        mediaEnabled = Preferences.Enabled;
         ViewModel.SetExecutor(ExecuteAsync);
     }
 
@@ -67,14 +70,24 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         {
             var next = EffectiveSource(value);
             if (disposed || Equals(captureSource, next)) return;
-            captureSource = next; contentRevision++; commandStatus = "";
-            controller.UpdateMedia(null);
+            captureSource = next; contentRevision++; bindingRevision++; commandStatus = "";
+            ClearCurrentLocked("正在读取所选音源的媒体信息…", next?.DisplayName ?? "");
         }
         Signal(true);
     }
     private void OnPreferencesChanged(object? sender, EventArgs args)
     {
-        lock (stateGate) { if (disposed) return; contentRevision++; controller.UpdateMedia(null); }
+        lock (stateGate)
+        {
+            if (disposed) return;
+            contentRevision++;
+            if (mediaEnabled != Preferences.Enabled)
+            {
+                mediaEnabled = Preferences.Enabled; bindingRevision++; commandStatus = "";
+                ClearCurrentLocked(mediaEnabled ? "正在读取系统媒体信息…" : "已关闭系统媒体信息");
+            }
+            else controller.UpdateMedia(null);
+        }
         Signal(true);
     }
     private void Signal(bool metadata = false)
@@ -139,7 +152,11 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         if (!Equals(selected, session))
         {
             DetachSession(); ResetContent();
-            lock (stateGate) session = selected;
+            lock (stateGate)
+            {
+                session = selected; bindingRevision++;
+                ClearCurrentLocked("正在读取播放器信息…", source?.DisplayName ?? "");
+            }
             if (selected is not null)
             {
                 sourceName = source?.DisplayName ?? SourceDisplayName(selected.SourceAppUserModelId);
@@ -174,6 +191,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             if (same) incoming = incoming with { Artist = incoming.Artist.Length == 0 ? track!.Artist : incoming.Artist,
                 Album = incoming.Album.Length == 0 ? track!.Album : incoming.Album,
                 DurationSeconds = incoming.DurationSeconds <= 0 ? track!.DurationSeconds : incoming.DurationSeconds };
+            if (track != incoming) { lock (stateGate) recordingRevision++; }
             if (!same)
             {
                 sourceArtwork = null; preparedArtwork = null; preparedOptions = null; commandStatus = "";
@@ -197,7 +215,9 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             preparedOptions = options;
         }
         if (track is null) return;
-        track = track with { DurationSeconds = duration > 0 ? duration : track.DurationSeconds };
+        var timedTrack = track with { DurationSeconds = duration > 0 ? duration : track.DurationSeconds };
+        if (track != timedTrack) { lock (stateGate) recordingRevision++; }
+        track = timedTrack;
         Publish(BuildPresentation(track, position, playing, playback, preparedArtwork), rate, revision);
     }
 
@@ -216,6 +236,8 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         lock (stateGate)
         {
             if (disposed || revision != contentRevision || !Preferences.Enabled) return;
+            currentBinding = new(bindingRevision, recordingRevision, SourceKeyLocked(), value.Track?.RecordingIdentity ?? "");
+            value = value with { CommandToken = currentBinding.Token };
             current = value;
             var media = value.Track is { } item ? new MiPlayMediaSnapshot(item.Title, item.Artist, item.Album, Text(value.SourceName),
                 (int)Math.Clamp(item.DurationSeconds * 1000, 0, int.MaxValue), (long)Math.Clamp(value.Position * 1000, 0, int.MaxValue),
@@ -229,10 +251,20 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         lock (stateGate)
         {
             if (disposed) return;
-            current = new(SourceName: source, Status: status);
-            controller.UpdateMedia(null); Post(current);
+            ClearCurrentLocked(status, source);
         }
     }
+    private void ClearCurrentLocked(string status, string source = "")
+    {
+        current = new(SourceName: source, Status: status); currentBinding = null;
+        controller.UpdateMedia(null); Post(current);
+    }
+    private string SourceKeyLocked() => captureSource is null ? "$system" : string.Join('\u001f', captureSource.Id,
+        captureSource.ProcessId?.ToString() ?? "", captureSource.ProcessStartedAt?.ToUniversalTime().Ticks.ToString() ?? "");
+    private bool IsBindingCurrentLocked(MediaControlBinding expected, Session target, string token) =>
+        !disposed && Preferences.Enabled && Equals(target, session) && currentBinding is not null && current.Track is not null &&
+        MediaSessionPolicy.BindingMatches(expected, currentBinding, token) &&
+        MediaSessionPolicy.BindingMatches(expected, new(bindingRevision, recordingRevision, SourceKeyLocked(), current.Track.RecordingIdentity), token);
     private void Post(MediaPresentation value)
     {
         var revision = Interlocked.Increment(ref uiRevision);
@@ -256,13 +288,15 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         lock (stateGate) { if (disposed) return; }
         try { if (!await commands.WaitAsync(0)) return; }
         catch (ObjectDisposedException) { return; }
+        Session? target = null;
+        MediaControlBinding? binding = null;
+        MediaTrack? observedTrack = null;
         try
         {
-            Session? target;
             lock (stateGate)
             {
-                if (disposed || !Preferences.Enabled || current.Track?.Identity != identity || current.Track is null) return;
-                target = session; busy = true;
+                if (session is null || currentBinding is null || !IsBindingCurrentLocked(currentBinding, session, identity)) return;
+                target = session; binding = currentBinding; observedTrack = current.Track; busy = true;
             }
             if (target is null) return;
             // Re-read the actual player before executing. A song can change before
@@ -274,30 +308,42 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
                 Text(actualProperties.AlbumTitle), Math.Max(0, (actualTimeline.EndTime - actualTimeline.StartTime).TotalSeconds));
             lock (stateGate)
             {
-                if (disposed || !Preferences.Enabled || current.Track?.Identity != identity || !Equals(target, session) ||
-                    !MediaSessionPolicy.CommandMatches(current.Track, actualTrack, identity))
+                if (!IsBindingCurrentLocked(binding!, target, identity)) return;
+                if (!MediaSessionPolicy.CommandMatches(observedTrack, actualTrack, observedTrack!.Identity))
                 { commandStatus = "曲目或播放器已变化，请重新操作。"; return; }
             }
             var playback = target.GetPlaybackInfo();
             var controls = playback.Controls;
             var playing = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-            global::Windows.Foundation.IAsyncOperation<bool>? operation = action switch
+            global::Windows.Foundation.IAsyncOperation<bool>? operation;
+            lock (stateGate)
             {
-                MediaAction.Previous when controls.IsPreviousEnabled => target.TrySkipPreviousAsync(),
-                MediaAction.Next when controls.IsNextEnabled => target.TrySkipNextAsync(),
-                MediaAction.PlayPause when playing && controls.IsPauseEnabled => target.TryPauseAsync(),
-                MediaAction.PlayPause when !playing && controls.IsPlayEnabled => target.TryPlayAsync(),
-                MediaAction.PlayPause when controls.IsPlayPauseToggleEnabled => target.TryTogglePlayPauseAsync(),
-                MediaAction.Seek when controls.IsPlaybackPositionEnabled && double.IsFinite(seconds) => Seek(target, seconds),
-                _ => null
-            };
+                // Source changes and command creation share the same lock. A delayed
+                // metadata read cannot issue a command against an obsolete capture binding.
+                if (!IsBindingCurrentLocked(binding!, target, identity)) return;
+                operation = action switch
+                {
+                    MediaAction.Previous when controls.IsPreviousEnabled => target.TrySkipPreviousAsync(),
+                    MediaAction.Next when controls.IsNextEnabled => target.TrySkipNextAsync(),
+                    MediaAction.PlayPause when playing && controls.IsPauseEnabled => target.TryPauseAsync(),
+                    MediaAction.PlayPause when !playing && controls.IsPlayEnabled => target.TryPlayAsync(),
+                    MediaAction.PlayPause when controls.IsPlayPauseToggleEnabled => target.TryTogglePlayPauseAsync(),
+                    MediaAction.Seek when controls.IsPlaybackPositionEnabled && double.IsFinite(seconds) => Seek(target, seconds),
+                    _ => null
+                };
+            }
             if (operation is null) return;
             Signal();
             var accepted = await operation.AsTask(token).WaitAsync(TimeSpan.FromSeconds(4), token);
-            commandStatus = accepted ? "" : "播放器没有接受操作，请重试。";
+            lock (stateGate)
+            { if (IsBindingCurrentLocked(binding!, target, identity)) commandStatus = accepted ? "" : "播放器没有接受操作，请重试。"; }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-        catch (Exception) { commandStatus = "播放器操作未完成，请检查播放器状态。"; }
+        catch (Exception)
+        {
+            lock (stateGate)
+            { if (binding is not null && target is not null && IsBindingCurrentLocked(binding, target, identity)) commandStatus = "播放器操作未完成，请检查播放器状态。"; }
+        }
         finally { busy = false; commands.Release(); Signal(true); }
     }
     private static global::Windows.Foundation.IAsyncOperation<bool>? Seek(Session target, double seconds)
@@ -310,8 +356,8 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         return target.TryChangePlaybackPositionAsync(Math.Clamp(requested.Ticks, minimum.Ticks, maximum.Ticks));
     }
 
-    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) { lock (stateGate) contentRevision++; Signal(true); }
-    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args) { lock (stateGate) contentRevision++; Signal(true); }
+    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; } Signal(true); }
+    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; } Signal(true); }
     private void OnMediaChanged(Session sender, MediaPropertiesChangedEventArgs args) { lock (stateGate) contentRevision++; Signal(true); }
     private void OnPlaybackChanged(Session sender, PlaybackInfoChangedEventArgs args) => Signal();
     private void OnTimelineChanged(Session sender, TimelinePropertiesChangedEventArgs args) => Signal();
@@ -354,7 +400,8 @@ internal static class ProcessMediaIdentity
         try
         {
             using var process = Process.GetProcessById(source.ProcessId!.Value);
-            if (process.HasExited || source.ProcessStartedAt is { } started && process.StartTime != started) return [];
+            var expectedBirth = source.ProcessStartedAt is { } started ? new DateTimeOffset(started) : (DateTimeOffset?)null;
+            if (process.HasExited || !MediaSessionPolicy.SameProcessBirth(new DateTimeOffset(process.StartTime), expectedBirth)) return [];
             var values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             uint length = 0;
             if (GetApplicationUserModelId(process.Handle, ref length, null) == 122 && length is > 0 and < 4096)

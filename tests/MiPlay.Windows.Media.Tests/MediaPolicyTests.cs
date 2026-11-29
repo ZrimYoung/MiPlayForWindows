@@ -51,6 +51,38 @@ public sealed class MediaPolicyTests
         Assert.False(MediaSessionPolicy.CommandMatches(null, old, old.Identity));
     }
     [Fact]
+    public void ProcessBirthMatchesTheSameInstantAcrossHongKongAndUtc()
+    {
+        var localBirth = new DateTimeOffset(2026, 11, 29, 22, 15, 0, TimeSpan.FromHours(8));
+        var catalogBirth = localBirth.UtcDateTime;
+        Assert.True(MediaSessionPolicy.SameProcessBirth(localBirth, new DateTimeOffset(catalogBirth)));
+        Assert.False(MediaSessionPolicy.SameProcessBirth(localBirth.AddSeconds(1), new DateTimeOffset(catalogBirth)));
+        Assert.True(MediaSessionPolicy.SameProcessBirth(localBirth, null));
+    }
+    [Fact]
+    public void ASourceChangeDuringMetadataReadRevokesTheOldCommandBinding()
+    {
+        var before = new MediaControlBinding(10, 20, "process:42", "Song:100");
+        Assert.True(MediaSessionPolicy.BindingMatches(before, before, before.Token));
+        // Represents the same command resuming after its asynchronous metadata read.
+        var switchedSource = before with { SourceRevision = 11, SourceKey = "process:84" };
+        Assert.False(MediaSessionPolicy.BindingMatches(before, switchedSource, before.Token));
+        // Disable/re-enable or replacement of the same source/session also revokes it.
+        Assert.False(MediaSessionPolicy.BindingMatches(before, before with { SourceRevision = 12 }, before.Token));
+    }
+    [Fact]
+    public void SameNamedRecordingWithDifferentDurationGetsANewScrubToken()
+    {
+        var oldTrack = new MediaTrack("player", "Song", "Artist", "Album", 100);
+        var newTrack = oldTrack with { DurationSeconds = 120 };
+        Assert.Equal(oldTrack.Identity, newTrack.Identity);
+        Assert.NotEqual(oldTrack.RecordingIdentity, newTrack.RecordingIdentity);
+        var oldBinding = new MediaControlBinding(10, 20, "source", oldTrack.RecordingIdentity);
+        var newBinding = oldBinding with { RecordingRevision = 21, TrackKey = newTrack.RecordingIdentity };
+        Assert.NotEqual(oldBinding.Token, newBinding.Token);
+        Assert.False(MediaSessionPolicy.BindingMatches(oldBinding, newBinding, oldBinding.Token));
+    }
+    [Fact]
     public void PreferencesPersistOnlySettingsAndNormalizeUnsupportedFormat()
     {
         var directory = Path.Combine(Path.GetTempPath(), "MiPlay-media-tests-" + Guid.NewGuid().ToString("N"));

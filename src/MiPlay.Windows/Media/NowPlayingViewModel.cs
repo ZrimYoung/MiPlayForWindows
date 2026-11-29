@@ -10,7 +10,8 @@ namespace MiPlay.Windows.Media;
 internal enum MediaAction { Previous, PlayPause, Next, Seek }
 internal sealed record MediaPresentation(MediaTrack? Track = null, string SourceName = "", double Position = 0,
     bool Playing = false, bool Previous = false, bool PlayPause = false, bool Next = false, bool Seek = false,
-    byte[]? Artwork = null, string ArtworkSummary = "当前没有封面", string Status = "正在读取系统媒体信息…", bool Busy = false);
+    byte[]? Artwork = null, string ArtworkSummary = "当前没有封面", string Status = "正在读取系统媒体信息…", bool Busy = false,
+    string CommandToken = "");
 
 /// <summary>UI state shared by the main window and tray; playback state always comes from Windows.</summary>
 public sealed class NowPlayingViewModel : ObservableModel
@@ -33,7 +34,7 @@ public sealed class NowPlayingViewModel : ObservableModel
     public string SourceName => state.SourceName;
     public string Subtitle => state.Track is null ? (state.SourceName.Length > 0 ? state.SourceName : "此电脑正在播放的声音")
         : string.Join(" · ", new[] { Artist, Album, SourceName }.Where(s => !string.IsNullOrWhiteSpace(s)));
-    public string TrackIdentity => state.Track?.Identity ?? "";
+    public string TrackIdentity => state.CommandToken.Length > 0 ? state.CommandToken : state.Track?.RecordingIdentity ?? "";
     public bool HasMedia => state.Track is not null;
     public bool IsPlaying => state.Playing;
     public string PlayPauseLabel => IsPlaying ? "暂停" : "播放";

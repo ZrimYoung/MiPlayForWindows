@@ -27,8 +27,12 @@ not prove which of several instances of the same application owns a session.
 No lyric lookup or player-specific online search is performed.
 
 Controls use the capabilities advertised by the player. Every explicit control
-request rechecks the actual media and timeline before sending; stale scrubs after
-a track/source change are rejected. Accepted requests do not synthesize playback
+request captures a source/session binding revision and recording token, rechecks
+the actual media and timeline after the async read, then rechecks its binding
+under the same lock used to create the command. Source changes and disable clear
+the current card immediately. Scrubs are revoked even when two recordings share
+the same title/artist/album but have different durations. Process birth identity
+uses UTC instants, matching the audio catalog's UTC timestamps. Accepted requests do not synthesize playback
 state: the displayed state continues to come from Windows. No control request is
 sent during startup, observation, tests or shutdown.
 
