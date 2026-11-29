@@ -7,6 +7,77 @@ public sealed class TheaterAudioMixTests
     private static readonly TheaterChannel[] Stereo = [TheaterChannel.FrontLeft, TheaterChannel.FrontRight];
 
     [Theory]
+    [InlineData(TheaterSurroundMode.Automatic, true, true, false)]
+    [InlineData(TheaterSurroundMode.Original, false, false, false)]
+    [InlineData(TheaterSurroundMode.StereoOnly, true, false, false)]
+    [InlineData(TheaterSurroundMode.All, true, true, true)]
+    public void SurroundModeUsesTheOriginalChannelLayout(TheaterSurroundMode mode, bool addsToStereo,
+        bool addsTo51, bool addsTo71)
+    {
+        var surround = new TheaterSurroundProcessor(1, mode);
+        // The reversed stereo order still represents an exact front-left and front-right source.
+        var stereo = surround.Process(new(0, [TheaterChannel.FrontRight, TheaterChannel.FrontLeft], [-.5f, .5f]));
+        Assert.Equal<float>([.5f, -.5f, 0f, 0f], stereo.InterleavedSamples[..4]);
+        Assert.Equal(addsToStereo, stereo.InterleavedSamples[4] > 0f);
+        Assert.Equal(addsToStereo, stereo.InterleavedSamples[5] > 0f);
+
+        TheaterChannel[] side51 = [TheaterChannel.FrontLeft, TheaterChannel.FrontRight, TheaterChannel.FrontCenter,
+            TheaterChannel.LowFrequency, TheaterChannel.SideLeft, TheaterChannel.SideRight];
+        var surround51 = surround.Process(new(1, side51, [.5f, -.5f, .125f, -.125f, .25f, -.25f]));
+        Assert.Equal<float>([.5f, -.5f, .125f, -.125f], surround51.InterleavedSamples[..4]);
+        Assert.Equal(addsTo51, surround51.InterleavedSamples[4] > 0f);
+        Assert.Equal(addsTo51, surround51.InterleavedSamples[5] > 0f);
+        Assert.Equal<float>([.25f, -.25f], surround51.InterleavedSamples[6..]);
+
+        // A padded eight-channel stream is still native 7.1 for the purposes of the policy.
+        var padded71 = new TheaterAudioBlock(2, TheaterAudioBlock.Surround71Layout, [.5f, -.5f, 0f, 0f, 0f, 0f, 0f, 0f]);
+        var surround71 = surround.Process(padded71);
+        Assert.Equal(addsTo71, surround71.InterleavedSamples[4] > 0f);
+        Assert.Equal(addsTo71, surround71.InterleavedSamples[5] > 0f);
+        if (!addsTo71) Assert.Same(padded71, surround71);
+    }
+
+    [Fact]
+    public void AutomaticKeepsComplete71InAnyOrder()
+    {
+        var order = TheaterAudioBlock.Surround71Layout.Reverse().ToArray();
+        float[] canonical = [.5f, -.5f, .125f, -.125f, .25f, -.25f, .375f, -.375f];
+        var surround = new TheaterSurroundProcessor(1, TheaterSurroundMode.Automatic);
+
+        var block = surround.Process(new(0, order, canonical.Reverse().ToArray()));
+
+        Assert.Same(TheaterAudioBlock.Surround71Layout, block.Channels);
+        Assert.Equal(canonical, block.InterleavedSamples);
+    }
+
+    [Fact]
+    public void AutomaticTreatsEightLanesWithoutTheComplete71LayoutAsEligible()
+    {
+        var layout = TheaterAudioBlock.Surround71Layout.ToArray();
+        layout[6] = TheaterChannel.BackCenter;
+        var surround = new TheaterSurroundProcessor(1, TheaterSurroundMode.Automatic);
+
+        var block = surround.Process(new(0, layout, [.5f, -.5f, 0f, 0f, 0f, 0f, 0f, 0f]));
+
+        Assert.True(block.InterleavedSamples[4] > 0f);
+        Assert.True(block.InterleavedSamples[5] > 0f);
+    }
+
+    [Theory]
+    [InlineData(TheaterSurroundMode.Automatic)]
+    [InlineData(TheaterSurroundMode.Original)]
+    [InlineData(TheaterSurroundMode.StereoOnly)]
+    [InlineData(TheaterSurroundMode.All)]
+    public void TwoChannelsWithoutBothStereoFrontsDoNotAddAmbience(TheaterSurroundMode mode)
+    {
+        var surround = new TheaterSurroundProcessor(1, mode);
+
+        var block = surround.Process(new(0, [TheaterChannel.FrontLeft, TheaterChannel.FrontCenter], [.5f, -.5f]));
+
+        Assert.Equal<float>([.5f, 0f, -.5f, 0f, 0f, 0f, 0f, 0f], block.InterleavedSamples);
+    }
+
+    [Theory]
     [InlineData(TheaterChannel.BackLeft, TheaterChannel.BackRight, 0f)]
     [InlineData(TheaterChannel.SideLeft, TheaterChannel.SideRight, 0f)]
     [InlineData(TheaterChannel.BackLeft, TheaterChannel.BackRight, 1f)]

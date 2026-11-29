@@ -33,8 +33,10 @@
             </Grid>
             <ComboBox x:Name="Mode" Header="声道处理" HorizontalAlignment="Stretch" SelectedIndex="0"
                       SelectionChanged="OnModeChanged">
-              <ComboBoxItem Content="原始声道" />
-              <ComboBoxItem Content="补充后方环境声" />
+              <ComboBoxItem Content="自动（对 7.1 不处理）" />
+              <ComboBoxItem Content="原始声源（不处理）" />
+              <ComboBoxItem Content="仅处理立体声" />
+              <ComboBoxItem Content="均处理" />
             </ComboBox>
             <Border Padding="14" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
               <StackPanel Spacing="6">

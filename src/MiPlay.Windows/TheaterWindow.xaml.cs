@@ -57,9 +57,11 @@ public sealed partial class TheaterWindow : Window
             sender.Hide();
         };
         group.MembersChanged += OnMembersChanged;
-        var saved = Load();
+        var saved = Load() ?? new(SurroundMode: TheaterSurroundMode.Automatic);
         CaptureFormat.SelectedIndex = Enum.IsDefined(saved.CaptureMode) ? (int)saved.CaptureMode : 0;
-        Mode.SelectedIndex = saved.SurroundStrength > 0 ? 1 : 0;
+        var legacyMode = saved.SurroundStrength > 0 ? TheaterSurroundMode.All : TheaterSurroundMode.Original;
+        var savedMode = saved.SurroundMode is { } mode && Enum.IsDefined(mode) ? mode : legacyMode;
+        Mode.SelectedIndex = (int)savedMode;
         Strength.Value = saved.SurroundStrength > 0 ? Math.Clamp(saved.SurroundStrength * 100, 1, 100) : 50;
         LoadRoutes(saved);
         RefreshChoices(saved.EndpointId);
@@ -138,11 +140,13 @@ public sealed partial class TheaterWindow : Window
     }
 
     private TheaterCaptureEndpoint? SelectedEndpoint => Endpoint.SelectedItem as TheaterCaptureEndpoint;
-    private float SurroundStrength => Mode.SelectedIndex == 1 ? (float)(Strength.Value / 100) : 0;
+    private TheaterSurroundMode SurroundMode => (TheaterSurroundMode)Math.Max(0, Mode.SelectedIndex);
+    private float SurroundStrength => (float)(Strength.Value / 100);
 
     private void OnModeChanged(object sender, SelectionChangedEventArgs args)
     {
-        if (Strength is not null) Strength.IsEnabled = playback is null && audition is null && Mode.SelectedIndex == 1;
+        if (Strength is not null && sender is ComboBox control)
+            Strength.IsEnabled = playback is null && audition is null && control.SelectedIndex != (int)TheaterSurroundMode.Original;
     }
 
     private async void OnRefresh(object sender, RoutedEventArgs args) => await RunAsync(async () =>
@@ -180,7 +184,8 @@ public sealed partial class TheaterWindow : Window
         var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
         var local = LocalEnabled.IsOn ? PrepareLocal(null, endpoint.Id) : null;
         await StartAsync(WindowsTheaterCapture.ReadAsync(endpoint.Id, SurroundStrength, OnReading,
-            (TheaterCaptureMode)CaptureFormat.SelectedIndex), assignments, rowIds, local, endpoint.Id, true, false);
+            (TheaterCaptureMode)CaptureFormat.SelectedIndex, surroundMode: SurroundMode),
+            assignments, rowIds, local, endpoint.Id, true, false);
     });
 
     private async void OnCalibration(object sender, RoutedEventArgs args) => await RunAsync(async () =>
@@ -539,7 +544,7 @@ public sealed partial class TheaterWindow : Window
         var idle = playback is null && audition is null;
         Endpoint.IsEnabled = CaptureFormat.IsEnabled = idle && preview is null;
         Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
-        Strength.IsEnabled = idle && Mode.SelectedIndex == 1;
+        Strength.IsEnabled = idle && SurroundMode != TheaterSurroundMode.Original;
         Meter.Content = preview is null ? "检测录音端" : "停止检测";
         Meter.IsEnabled = idle;
         Stop.IsEnabled = playback is not null || audition is not null || preview is not null;

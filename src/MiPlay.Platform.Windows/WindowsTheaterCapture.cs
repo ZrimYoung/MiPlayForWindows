@@ -34,7 +34,8 @@ public static class WindowsTheaterCapture
     public static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
         string endpointId, float surroundStrength, Action<TheaterCaptureReading>? onReading = null,
         TheaterCaptureMode mode = TheaterCaptureMode.EndpointFormat,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        [EnumeratorCancellation] CancellationToken cancellationToken = default,
+        TheaterSurroundMode surroundMode = TheaterSurroundMode.All)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -47,7 +48,7 @@ public static class WindowsTheaterCapture
         {
             try
             {
-                CaptureWithRecovery(endpointId, surroundStrength, mode, queue.Writer, onReading, stop.Token);
+                CaptureWithRecovery(endpointId, surroundStrength, mode, surroundMode, queue.Writer, onReading, stop.Token);
                 queue.Writer.TryComplete();
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -71,7 +72,7 @@ public static class WindowsTheaterCapture
         }
     }
 
-    private static void CaptureWithRecovery(string endpointId, float strength, TheaterCaptureMode mode,
+    private static void CaptureWithRecovery(string endpointId, float strength, TheaterCaptureMode mode, TheaterSurroundMode surroundMode,
         ChannelWriter<TheaterAudioBlock> output, Action<TheaterCaptureReading>? reading, CancellationToken token)
     {
         var progress = new CaptureProgress();
@@ -80,7 +81,7 @@ public static class WindowsTheaterCapture
             var before = progress.NextSample;
             try
             {
-                Capture(endpointId, strength, mode, output, reading, progress, token);
+                Capture(endpointId, strength, mode, surroundMode, output, reading, progress, token);
                 return;
             }
             catch (COMException ex) when ((uint)ex.HResult is 0x88890004 or 0x88890010 or 0x88890026)
@@ -100,8 +101,8 @@ public static class WindowsTheaterCapture
         }
     }
 
-    private static void Capture(string endpointId, float strength, TheaterCaptureMode mode, ChannelWriter<TheaterAudioBlock> output,
-        Action<TheaterCaptureReading>? onReading, CaptureProgress progress, CancellationToken token)
+    private static void Capture(string endpointId, float strength, TheaterCaptureMode mode, TheaterSurroundMode surroundMode,
+        ChannelWriter<TheaterAudioBlock> output, Action<TheaterCaptureReading>? onReading, CaptureProgress progress, CancellationToken token)
     {
         using var enumerator = new MMDeviceEnumerator();
         using var device = enumerator.GetDevice(endpointId);
@@ -120,7 +121,7 @@ public static class WindowsTheaterCapture
         client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
         var capture = client.AudioCaptureClient;
         var wake = new[] { ready, token.WaitHandle };
-        var surround = new TheaterSurroundProcessor(strength);
+        var surround = new TheaterSurroundProcessor(strength, surroundMode);
         var peaks = new float[decoder.Channels.Count];
         var meter = Stopwatch.StartNew();
         long clippedSamples = 0;

@@ -13,6 +13,14 @@ public enum TheaterChannel
     BackCenter
 }
 
+public enum TheaterSurroundMode
+{
+    Automatic,
+    Original,
+    StereoOnly,
+    All,
+}
+
 public sealed record TheaterAudioBlock(
     long FirstSample, IReadOnlyList<TheaterChannel> Channels, float[] InterleavedSamples, bool Discontinuity = false)
 {
@@ -38,18 +46,21 @@ public sealed class TheaterSurroundProcessor
     private const float RearAllPassFeedback = 0.5f;
     private static readonly IReadOnlyList<TheaterChannel> Layout = TheaterAudioBlock.Surround71Layout;
     private readonly float gain;
+    private readonly TheaterSurroundMode mode;
     private readonly float[] rearDelay;
     private TheaterChannel[] inputLayout = [];
     private int[] sourceIndices = [];
     private int backCenter = -1;
-    private bool isNative71;
+    private bool isCanonical71;
+    private bool addAmbience;
     private int delayPosition;
     private float lowFrequency;
     private float highFrequency;
 
-    public TheaterSurroundProcessor(float strength)
+    public TheaterSurroundProcessor(float strength, TheaterSurroundMode mode = TheaterSurroundMode.All)
     {
-        gain = float.IsFinite(strength) ? .5f * Math.Clamp(strength, 0, 1) : 0f;
+        this.mode = mode;
+        gain = mode != TheaterSurroundMode.Original && float.IsFinite(strength) ? .5f * Math.Clamp(strength, 0, 1) : 0f;
         rearDelay = gain > 0 ? new float[TheaterAudioBlock.SampleRate / 200] : [];
     }
 
@@ -61,8 +72,7 @@ public sealed class TheaterSurroundProcessor
 
         var layoutChanged = !inputLayout.SequenceEqual(input.Channels);
         if (layoutChanged) UpdateLayout(input.Channels);
-        var addAmbience = gain > 0 && sourceIndices[FrontLeft] >= 0 && sourceIndices[FrontRight] >= 0;
-        if (!addAmbience && isNative71) return input;
+        if (!addAmbience && isCanonical71) return input;
 
         if (addAmbience && (layoutChanged || input.Discontinuity))
         {
@@ -124,7 +134,18 @@ public sealed class TheaterSurroundProcessor
         inputLayout = channels.ToArray();
         sourceIndices = Layout.Select(channel => resolved.GetValueOrDefault(channel, -1)).ToArray();
         backCenter = resolved.GetValueOrDefault(TheaterChannel.BackCenter, -1);
-        isNative71 = inputLayout.SequenceEqual(Layout);
+        isCanonical71 = inputLayout.SequenceEqual(Layout);
+
+        // Native 7.1 is a complete set of physical positions in any order, regardless of signal level.
+        var hasNative71Layout = channels.Count == Layout.Count && sourceIndices.All(index => index >= 0);
+        var hasStereoFronts = sourceIndices[FrontLeft] >= 0 && sourceIndices[FrontRight] >= 0;
+        addAmbience = gain > 0 && hasStereoFronts && (mode switch
+        {
+            TheaterSurroundMode.Automatic => !hasNative71Layout,
+            TheaterSurroundMode.StereoOnly => channels.Count == 2,
+            TheaterSurroundMode.All => true,
+            _ => false,
+        });
     }
 
     private static float AddWithHeadroom(float native, float extra)

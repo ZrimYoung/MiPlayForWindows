@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Windowing;
 using WinRT.Interop;
+using MiPlay.Core.Audio;
 using MiPlay.Desktop;
 using MiPlay.Desktop.Services;
 using MiPlay.Windows.ViewModels;
@@ -26,10 +27,12 @@ internal static class WindowsUiValidation
     private static readonly List<PreviewSession> Sessions = [];
     private static readonly List<string> Checks = [];
     private static NoAudioPlatform? audio;
+    private static string? profileDirectory;
 
     internal static DesktopController CreateController(out IDesktopAudioPlatform platform, out DesktopStore store)
     {
         var directory = Path.Combine(Path.GetDirectoryName(Program.ValidationReport!)!, "profiles", Guid.NewGuid().ToString("N"));
+        profileDirectory = directory;
         platform = audio = new NoAudioPlatform();
         store = new DesktopStore(directory);
         return new DesktopController(platform, new PreviewDiscovery(), store,
@@ -168,6 +171,7 @@ internal static class WindowsUiValidation
             theater.RootElement.UpdateLayout();
             Check(theater.AppWindow.Id != window.AppWindow.Id && theaterFormat.Items.Count == 4 && theaterOutputs.Children.Count == 0 &&
                 input.Text == "请选择音源" && !startTheater.IsEnabled, "首页显示尚未选择的音源和真实空状态");
+            await ValidateSurroundSettingsAsync(theater, controller);
             var markerNames = new[] { "FrontLeft", "FrontCenter", "FrontRight", "LowFrequency", "SideLeft", "SideRight", "BackLeft", "BackRight" };
             string MarkerTooltip(string name) => ((TextBlock)ToolTipService.GetToolTip((Button)layout.FindName(name))).Text;
             Check(markerNames.All(name => layout.FindName(name) is Button { IsTabStop: true }) &&
@@ -286,6 +290,46 @@ internal static class WindowsUiValidation
             }, new JsonSerializerOptions { WriteIndented = true }));
             await exit();
         }
+    }
+
+    private static async Task ValidateSurroundSettingsAsync(TheaterWindow theater, DesktopController controller)
+    {
+        var mode = (ComboBox)theater.RootElement.FindName("Mode");
+        var strength = (Slider)theater.RootElement.FindName("Strength");
+        string[] modeNames = ["自动（对 7.1 不处理）", "原始声源（不处理）", "仅处理立体声", "均处理"];
+        Check(mode.Items.OfType<ComboBoxItem>().Select(item => item.Content as string).SequenceEqual(modeNames) &&
+            mode.SelectedIndex == (int)TheaterSurroundMode.Automatic && strength.IsEnabled,
+            "声道处理显示四档，新配置默认自动");
+        mode.SelectedIndex = (int)TheaterSurroundMode.Original;
+        Check(!strength.IsEnabled, "原始声源禁用环绕强度");
+        strength.Value = 65;
+        var save = (Button)theater.RootElement.FindName("Save");
+        ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(save)).Invoke();
+        var path = Path.Combine(profileDirectory!, "theater.json");
+        await Until(() => File.Exists(path));
+        var reopened = new TheaterWindow(controller, profileDirectory!);
+        try
+        {
+            Check(((ComboBox)reopened.RootElement.FindName("Mode")).SelectedIndex == (int)TheaterSurroundMode.Original &&
+                Math.Abs(((Slider)reopened.RootElement.FindName("Strength")).Value - 65) < 0.01,
+                "保存后重新打开仍保留处理模式和环绕强度");
+        }
+        finally { await reopened.CloseAsync(); }
+
+        await File.WriteAllTextAsync(path, "{\"SurroundStrength\":0.55}");
+        var legacy = new TheaterWindow(controller, profileDirectory!);
+        try
+        {
+            Check(((ComboBox)legacy.RootElement.FindName("Mode")).SelectedIndex == (int)TheaterSurroundMode.All &&
+                Math.Abs(((Slider)legacy.RootElement.FindName("Strength")).Value - 55) < 0.01,
+                "旧版补充后方环境声迁移为均处理");
+        }
+        finally { await legacy.CloseAsync(); }
+        mode.SelectedIndex = (int)TheaterSurroundMode.StereoOnly;
+        Check(strength.IsEnabled, "仅处理立体声时可调环绕强度");
+        mode.SelectedIndex = (int)TheaterSurroundMode.Automatic;
+        strength.Value = 50;
+        theater.ShowAndActivate();
     }
 
     private static async Task ValidateAuditionSignalAsync()

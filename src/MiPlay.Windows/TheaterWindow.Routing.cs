@@ -283,15 +283,15 @@ public sealed partial class TheaterWindow
         var temporary = profilePath + ".tmp";
         var settings = new TheaterProfile(SelectedEndpoint?.Id, SurroundStrength,
             (TheaterCaptureMode)CaptureFormat.SelectedIndex, networkRows.Select(row => row.ToSettings()).ToArray(),
-            LocalEnabled.IsOn, localRow?.ToSettings());
+            LocalEnabled.IsOn, localRow?.ToSettings(), SurroundMode: SurroundMode);
         File.WriteAllText(temporary, JsonSerializer.Serialize(settings));
         File.Move(temporary, profilePath, true);
     }
 
-    private TheaterProfile Load()
+    private TheaterProfile? Load()
     {
-        try { return JsonSerializer.Deserialize<TheaterProfile>(File.ReadAllText(profilePath)) ?? new(); }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return new(); }
+        try { return JsonSerializer.Deserialize<TheaterProfile>(File.ReadAllText(profilePath)); }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return null; }
     }
 
     public sealed record OutputMember(string Id, bool Right, bool Online, string? Name = null);
@@ -306,7 +306,8 @@ public sealed partial class TheaterWindow
     private sealed record SavedSpeaker(TheaterSpeakerAssignment Assignment, string Name);
     private sealed record TheaterProfile(string? EndpointId = null, float SurroundStrength = 0,
         TheaterCaptureMode CaptureMode = TheaterCaptureMode.EndpointFormat, OutputSettings[]? Outputs = null,
-        bool LocalEnabled = false, OutputSettings? Local = null, SavedSpeaker[]? Speakers = null);
+        bool LocalEnabled = false, OutputSettings? Local = null, SavedSpeaker[]? Speakers = null,
+        TheaterSurroundMode? SurroundMode = null);
 
     private sealed class OutputRow
     {
