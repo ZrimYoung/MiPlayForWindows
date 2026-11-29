@@ -1,0 +1,70 @@
+using MiPlay.Windows.Media;
+
+namespace MiPlay.Windows.Media.Tests;
+
+public sealed class MediaPolicyTests
+{
+    [Fact]
+    public void AppCaptureNeverFallsBackToUnrelatedCurrentPlayer()
+    {
+        Assert.Equal("qqmusic.exe", MediaSessionPolicy.Select("other.exe", ["other.exe", "qqmusic.exe"], ["QQMusic.exe"]));
+        Assert.Null(MediaSessionPolicy.Select("other.exe", ["other.exe"], ["QQMusic.exe"]));
+        Assert.Null(MediaSessionPolicy.Select("other.exe", ["other.exe"], []));
+        Assert.Null(MediaSessionPolicy.Select("qqmusic-helper.exe", ["qqmusic-helper.exe"], ["qqmusic.exe"]));
+    }
+    [Fact]
+    public void SystemCaptureFollowsCurrentAvailableSessionAndClearsAfterRemoval()
+    {
+        Assert.Equal("current", MediaSessionPolicy.Select("current", ["first", "current"], null));
+        Assert.Equal("first", MediaSessionPolicy.Select("removed", ["first"], null));
+        Assert.Null(MediaSessionPolicy.Select("removed", [], null));
+    }
+    [Fact]
+    public void ProgressAdvancesOnlyWhenPlayingAndClampsToKnownDuration()
+    {
+        var anchor = DateTimeOffset.UtcNow;
+        Assert.Equal(14, MediaSessionPolicy.Position(10, 100, anchor, anchor.AddSeconds(2), true, 2));
+        Assert.Equal(10, MediaSessionPolicy.Position(10, 100, anchor, anchor.AddSeconds(2), false, 2));
+        Assert.Equal(100, MediaSessionPolicy.Position(99, 100, anchor, anchor.AddSeconds(2), true, 1));
+        Assert.Equal(10, MediaSessionPolicy.Position(10, 100, anchor.AddSeconds(2), anchor, true, 1));
+        Assert.Equal(0, MediaSessionPolicy.Position(double.NaN, 100, anchor, anchor, true, 1));
+        Assert.Equal(10, MediaSessionPolicy.Position(10, 100, DateTimeOffset.MinValue, anchor, true, 1));
+    }
+    [Fact]
+    public void ArtworkContinuityRequiresSameSourceAndRecording()
+    {
+        var track = new MediaTrack("player", "Song", "Artist", "Album", 100);
+        Assert.True(MediaSessionPolicy.SameRecording(track, track with { Artist = "", DurationSeconds = 0 }));
+        Assert.False(MediaSessionPolicy.SameRecording(track, track with { SourceId = "other" }));
+        Assert.False(MediaSessionPolicy.SameRecording(track, track with { DurationSeconds = 110 }));
+        Assert.False(MediaSessionPolicy.SameRecording(track, track with { Title = "Next" }));
+        Assert.False(MediaSessionPolicy.SameRecording(track, track with { Album = "Live" }));
+    }
+    [Fact]
+    public void ADelayedSeekCannotApplyToAnotherTrackOrRecording()
+    {
+        var old = new MediaTrack("qqmusic.exe", "Song", "Artist", "Album", 100);
+        Assert.True(MediaSessionPolicy.CommandMatches(old, old, old.Identity));
+        Assert.False(MediaSessionPolicy.CommandMatches(old, old with { Title = "Next song" }, old.Identity));
+        Assert.False(MediaSessionPolicy.CommandMatches(old, old with { DurationSeconds = 120 }, old.Identity));
+        Assert.False(MediaSessionPolicy.CommandMatches(old, old with { SourceId = "other.exe" }, old.Identity));
+        Assert.False(MediaSessionPolicy.CommandMatches(null, old, old.Identity));
+    }
+    [Fact]
+    public void PreferencesPersistOnlySettingsAndNormalizeUnsupportedFormat()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "MiPlay-media-tests-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var preferences = new MediaPreferences(directory) { Enabled = false, ArtworkFormat = "WebP", MaxDimension = 99999, MaxBytes = 99999999, Quality = 999 };
+            var reloaded = new MediaPreferences(directory);
+            Assert.False(reloaded.Enabled); Assert.Equal("JPEG", reloaded.ArtworkFormat);
+            Assert.Equal(2048, reloaded.MaxDimension); Assert.Equal(1024 * 1024, reloaded.MaxBytes); Assert.Equal(100, reloaded.Quality);
+            Assert.Equal(new[] { "JPEG", "PNG" }, reloaded.AvailableFormats);
+            var text = File.ReadAllText(Path.Combine(directory, "windows-media-preferences.json"));
+            Assert.DoesNotContain("Title", text); Assert.DoesNotContain("ArtworkBase64", text);
+            reloaded.ResetArtwork(); Assert.Equal(1024, reloaded.MaxDimension); Assert.False(reloaded.Enabled);
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+}

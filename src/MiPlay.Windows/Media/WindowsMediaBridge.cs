@@ -1,0 +1,373 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using DLNACast.Core.MiPlay;
+using DLNACast.Core.Models;
+using Microsoft.UI.Dispatching;
+using MiPlay.Desktop.Services;
+using global::Windows.Media.Control;
+using Session = global::Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
+
+namespace MiPlay.Windows.Media;
+
+/// <summary>
+/// Observes Windows' public GSMTC sessions. This service never opens an audio device,
+/// launches a player, or sends a playback command without an explicit UI action.
+/// </summary>
+public sealed class WindowsMediaBridge : IAsyncDisposable
+{
+    private readonly DesktopController controller;
+    private readonly DispatcherQueue dispatcher;
+    private readonly object stateGate = new();
+    private readonly SemaphoreSlim refresh = new(0, 1), commands = new(1, 1);
+    private readonly CancellationTokenSource lifetime = new();
+    private GlobalSystemMediaTransportControlsSessionManager? manager;
+    private Session? session;
+    private AudioSourceItem? captureSource;
+    private MediaPresentation current = new();
+    private MediaTrack? track;
+    private string sourceName = "";
+    private byte[]? sourceArtwork;
+    private PreparedArtwork? preparedArtwork;
+    private ArtworkOptions? preparedOptions;
+    private Task? worker;
+    private long contentRevision, uiRevision;
+    private int metadataDirty = 1;
+    private volatile bool disposed, busy;
+    private DateTimeOffset lastMetadataRead;
+    private volatile string commandStatus = "";
+    public NowPlayingViewModel ViewModel { get; } = new();
+    public MediaPreferences Preferences { get; }
+
+    public WindowsMediaBridge(DesktopController controller, DispatcherQueue dispatcher, string profileDirectory)
+    {
+        this.controller = controller; this.dispatcher = dispatcher;
+        Preferences = new(profileDirectory);
+        ViewModel.SetExecutor(ExecuteAsync);
+    }
+
+    public Task StartAsync()
+    {
+        lock (stateGate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (worker is not null) return Task.CompletedTask;
+            captureSource = EffectiveSource(controller.Snapshot);
+            controller.Changed += OnCaptureChanged; Preferences.Changed += OnPreferencesChanged;
+            worker = Task.Run(ObserveAsync);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static AudioSourceItem? EffectiveSource(DesktopSnapshot value) =>
+        value.AudioRoute.Mode == DesktopAudioRouteMode.Direct ? value.AudioSource : null;
+    private void OnCaptureChanged(object? sender, DesktopSnapshot value)
+    {
+        lock (stateGate)
+        {
+            var next = EffectiveSource(value);
+            if (disposed || Equals(captureSource, next)) return;
+            captureSource = next; contentRevision++; commandStatus = "";
+            controller.UpdateMedia(null);
+        }
+        Signal(true);
+    }
+    private void OnPreferencesChanged(object? sender, EventArgs args)
+    {
+        lock (stateGate) { if (disposed) return; contentRevision++; controller.UpdateMedia(null); }
+        Signal(true);
+    }
+    private void Signal(bool metadata = false)
+    {
+        if (metadata) Interlocked.Exchange(ref metadataDirty, 1);
+        try { if (refresh.CurrentCount == 0) refresh.Release(); }
+        catch (Exception e) when (e is ObjectDisposedException or SemaphoreFullException) { }
+    }
+
+    private async Task ObserveAsync()
+    {
+        var token = lifetime.Token;
+        var retryAfter = DateTimeOffset.MinValue;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    if (!Preferences.Enabled)
+                    {
+                        DetachSession(); DetachManager(); ResetContent(); PublishEmpty("已关闭系统媒体信息");
+                    }
+                    else if (manager is null && DateTimeOffset.UtcNow >= retryAfter)
+                    {
+                        manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(token).WaitAsync(TimeSpan.FromSeconds(5), token);
+                        manager.SessionsChanged += OnSessionsChanged;
+                        manager.CurrentSessionChanged += OnCurrentSessionChanged;
+                        Signal(true);
+                    }
+                    if (Preferences.Enabled && manager is not null) await ReadSessionAsync(token);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (Exception)
+                {
+                    DetachSession(); DetachManager(); ResetContent();
+                    retryAfter = DateTimeOffset.UtcNow.AddSeconds(15);
+                    PublishEmpty("暂时无法读取系统媒体；将自动重试。播放器需要向 Windows 提供媒体信息。");
+                }
+                await refresh.WaitAsync(TimeSpan.FromSeconds(1), token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally { DetachSession(); DetachManager(); ResetContent(); }
+    }
+
+    private async Task ReadSessionAsync(CancellationToken token)
+    {
+        AudioSourceItem? source;
+        long revision;
+        lock (stateGate) { source = captureSource; revision = contentRevision; }
+        var allowed = source?.ProcessId is not null ? ProcessMediaIdentity.Read(source) : null;
+        var sessions = manager!.GetSessions();
+        var systemCurrent = manager.GetCurrentSession();
+        var currentId = systemCurrent?.SourceAppUserModelId;
+        var id = MediaSessionPolicy.Select(currentId, sessions.Select(s => s.SourceAppUserModelId).ToArray(), allowed);
+        // Several browser tabs can share an AUMID. Keep the exact Windows-selected
+        // session object rather than selecting another tab with the same app ID.
+        var selected = systemCurrent is not null && sessions.Any(s => Equals(s, systemCurrent)) &&
+            MediaSessionPolicy.Matches(systemCurrent.SourceAppUserModelId, allowed) ? systemCurrent
+            : sessions.FirstOrDefault(s => s.SourceAppUserModelId == id);
+        if (!Equals(selected, session))
+        {
+            DetachSession(); ResetContent();
+            lock (stateGate) session = selected;
+            if (selected is not null)
+            {
+                sourceName = source?.DisplayName ?? SourceDisplayName(selected.SourceAppUserModelId);
+                selected.MediaPropertiesChanged += OnMediaChanged;
+                selected.PlaybackInfoChanged += OnPlaybackChanged;
+                selected.TimelinePropertiesChanged += OnTimelineChanged;
+            }
+            Interlocked.Exchange(ref metadataDirty, 1);
+        }
+        if (selected is null)
+        {
+            PublishEmpty(source?.ProcessId is not null ? "所选应用没有可用的 Windows 媒体信息" : "没有可用的系统媒体信息", source?.DisplayName ?? "");
+            return;
+        }
+        var playback = selected.GetPlaybackInfo();
+        if (playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed)
+        { ResetContent(); PublishEmpty("播放器已关闭"); return; }
+        var timeline = selected.GetTimelineProperties();
+        var duration = Math.Max(0, (timeline.EndTime - timeline.StartTime).TotalSeconds);
+        var playing = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+        var reportedRate = playback.PlaybackRate ?? 1;
+        var rate = double.IsFinite(reportedRate) ? Math.Clamp(reportedRate, 0, 4) : 1;
+        var position = MediaSessionPolicy.Position((timeline.Position - timeline.StartTime).TotalSeconds, duration,
+            timeline.LastUpdatedTime, DateTimeOffset.UtcNow, playing, rate);
+        if (Interlocked.Exchange(ref metadataDirty, 0) != 0 || track is null || DateTimeOffset.UtcNow - lastMetadataRead > TimeSpan.FromSeconds(5))
+        {
+            var properties = await selected.TryGetMediaPropertiesAsync().AsTask(token).WaitAsync(TimeSpan.FromSeconds(4), token);
+            lastMetadataRead = DateTimeOffset.UtcNow;
+            var incoming = new MediaTrack(selected.SourceAppUserModelId, Text(properties.Title), Text(properties.Artist), Text(properties.AlbumTitle), duration);
+            if (string.IsNullOrWhiteSpace(incoming.Title)) { ResetContent(); PublishEmpty("播放器没有提供曲目信息"); return; }
+            var same = track is not null && MediaSessionPolicy.SameRecording(track, incoming);
+            if (same) incoming = incoming with { Artist = incoming.Artist.Length == 0 ? track!.Artist : incoming.Artist,
+                Album = incoming.Album.Length == 0 ? track!.Album : incoming.Album,
+                DurationSeconds = incoming.DurationSeconds <= 0 ? track!.DurationSeconds : incoming.DurationSeconds };
+            if (!same)
+            {
+                sourceArtwork = null; preparedArtwork = null; preparedOptions = null; commandStatus = "";
+                Publish(BuildPresentation(incoming, position, playing, playback, null), rate, revision);
+            }
+            byte[]? bytes = null;
+            try { bytes = await WindowsArtworkEncoder.ReadAsync(properties.Thumbnail, token).WaitAsync(TimeSpan.FromSeconds(4), token); }
+            catch (Exception e) when (e is not OperationCanceledException) { }
+            if (bytes is not null)
+            {
+                if (sourceArtwork is null || !bytes.AsSpan().SequenceEqual(sourceArtwork)) { sourceArtwork = bytes; preparedOptions = null; }
+            }
+            else if (!same) sourceArtwork = null;
+            track = incoming;
+        }
+        var options = Preferences.Artwork;
+        if (sourceArtwork is not null && preparedOptions != options)
+        {
+            try { preparedArtwork = await WindowsArtworkEncoder.EncodeAsync(sourceArtwork, options, token).WaitAsync(TimeSpan.FromSeconds(5), token); }
+            catch (Exception e) when (e is not OperationCanceledException) { preparedArtwork = null; }
+            preparedOptions = options;
+        }
+        if (track is null) return;
+        track = track with { DurationSeconds = duration > 0 ? duration : track.DurationSeconds };
+        Publish(BuildPresentation(track, position, playing, playback, preparedArtwork), rate, revision);
+    }
+
+    private MediaPresentation BuildPresentation(MediaTrack item, double position, bool playing,
+        GlobalSystemMediaTransportControlsSessionPlaybackInfo playback, PreparedArtwork? artwork)
+    {
+        var controls = playback.Controls;
+        return new(item, sourceName, position, playing, controls.IsPreviousEnabled,
+            controls.IsPlayPauseToggleEnabled || (playing ? controls.IsPauseEnabled : controls.IsPlayEnabled),
+            controls.IsNextEnabled, controls.IsPlaybackPositionEnabled, artwork?.Bytes,
+            artwork?.Summary ?? "当前没有可用封面", commandStatus, busy);
+    }
+
+    private void Publish(MediaPresentation value, double rate, long revision)
+    {
+        lock (stateGate)
+        {
+            if (disposed || revision != contentRevision || !Preferences.Enabled) return;
+            current = value;
+            var media = value.Track is { } item ? new MiPlayMediaSnapshot(item.Title, item.Artist, item.Album, Text(value.SourceName),
+                (int)Math.Clamp(item.DurationSeconds * 1000, 0, int.MaxValue), (long)Math.Clamp(value.Position * 1000, 0, int.MaxValue),
+                value.Playing, value.Artwork is null ? "" : Convert.ToBase64String(value.Artwork), rate) : null;
+            controller.UpdateMedia(media);
+            Post(value);
+        }
+    }
+    private void PublishEmpty(string status, string source = "")
+    {
+        lock (stateGate)
+        {
+            if (disposed) return;
+            current = new(SourceName: source, Status: status);
+            controller.UpdateMedia(null); Post(current);
+        }
+    }
+    private void Post(MediaPresentation value)
+    {
+        var revision = Interlocked.Increment(ref uiRevision);
+        dispatcher.TryEnqueue(() => { if (!disposed && revision == Volatile.Read(ref uiRevision)) ViewModel.Apply(value); });
+    }
+    private void ResetContent() { track = null; sourceArtwork = null; preparedArtwork = null; preparedOptions = null; }
+    private static string Text(string? text) => string.IsNullOrEmpty(text) ? "" : text[..Math.Min(512, text.Length)].Replace('\0', ' ');
+    private static string SourceDisplayName(string id)
+    {
+        try
+        {
+            var app = global::Windows.ApplicationModel.AppInfo.GetFromAppUserModelId(id);
+            if (app?.DisplayInfo.DisplayName is { Length: > 0 } name) return name;
+        }
+        catch (Exception) { }
+        return id.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? Path.GetFileNameWithoutExtension(id) : id;
+    }
+
+    private async Task ExecuteAsync(MediaAction action, double seconds, string identity)
+    {
+        lock (stateGate) { if (disposed) return; }
+        try { if (!await commands.WaitAsync(0)) return; }
+        catch (ObjectDisposedException) { return; }
+        try
+        {
+            Session? target;
+            lock (stateGate)
+            {
+                if (disposed || !Preferences.Enabled || current.Track?.Identity != identity || current.Track is null) return;
+                target = session; busy = true;
+            }
+            if (target is null) return;
+            // Re-read the actual player before executing. A song can change before
+            // its notification reaches our observer, especially during scrubbing.
+            var token = lifetime.Token;
+            var actualProperties = await target.TryGetMediaPropertiesAsync().AsTask(token).WaitAsync(TimeSpan.FromSeconds(4), token);
+            var actualTimeline = target.GetTimelineProperties();
+            var actualTrack = new MediaTrack(target.SourceAppUserModelId, Text(actualProperties.Title), Text(actualProperties.Artist),
+                Text(actualProperties.AlbumTitle), Math.Max(0, (actualTimeline.EndTime - actualTimeline.StartTime).TotalSeconds));
+            lock (stateGate)
+            {
+                if (disposed || !Preferences.Enabled || current.Track?.Identity != identity || !Equals(target, session) ||
+                    !MediaSessionPolicy.CommandMatches(current.Track, actualTrack, identity))
+                { commandStatus = "曲目或播放器已变化，请重新操作。"; return; }
+            }
+            var playback = target.GetPlaybackInfo();
+            var controls = playback.Controls;
+            var playing = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            global::Windows.Foundation.IAsyncOperation<bool>? operation = action switch
+            {
+                MediaAction.Previous when controls.IsPreviousEnabled => target.TrySkipPreviousAsync(),
+                MediaAction.Next when controls.IsNextEnabled => target.TrySkipNextAsync(),
+                MediaAction.PlayPause when playing && controls.IsPauseEnabled => target.TryPauseAsync(),
+                MediaAction.PlayPause when !playing && controls.IsPlayEnabled => target.TryPlayAsync(),
+                MediaAction.PlayPause when controls.IsPlayPauseToggleEnabled => target.TryTogglePlayPauseAsync(),
+                MediaAction.Seek when controls.IsPlaybackPositionEnabled && double.IsFinite(seconds) => Seek(target, seconds),
+                _ => null
+            };
+            if (operation is null) return;
+            Signal();
+            var accepted = await operation.AsTask(token).WaitAsync(TimeSpan.FromSeconds(4), token);
+            commandStatus = accepted ? "" : "播放器没有接受操作，请重试。";
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception) { commandStatus = "播放器操作未完成，请检查播放器状态。"; }
+        finally { busy = false; commands.Release(); Signal(true); }
+    }
+    private static global::Windows.Foundation.IAsyncOperation<bool>? Seek(Session target, double seconds)
+    {
+        var timeline = target.GetTimelineProperties();
+        if (timeline.EndTime <= timeline.StartTime) return null;
+        var requested = timeline.StartTime + TimeSpan.FromSeconds(Math.Clamp(seconds, 0, (timeline.EndTime - timeline.StartTime).TotalSeconds));
+        var minimum = timeline.MinSeekTime > timeline.StartTime ? timeline.MinSeekTime : timeline.StartTime;
+        var maximum = timeline.MaxSeekTime > minimum ? timeline.MaxSeekTime : timeline.EndTime;
+        return target.TryChangePlaybackPositionAsync(Math.Clamp(requested.Ticks, minimum.Ticks, maximum.Ticks));
+    }
+
+    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) { lock (stateGate) contentRevision++; Signal(true); }
+    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args) { lock (stateGate) contentRevision++; Signal(true); }
+    private void OnMediaChanged(Session sender, MediaPropertiesChangedEventArgs args) { lock (stateGate) contentRevision++; Signal(true); }
+    private void OnPlaybackChanged(Session sender, PlaybackInfoChangedEventArgs args) => Signal();
+    private void OnTimelineChanged(Session sender, TimelinePropertiesChangedEventArgs args) => Signal();
+    private void DetachSession()
+    {
+        if (session is not { } old) return;
+        try { old.MediaPropertiesChanged -= OnMediaChanged; old.PlaybackInfoChanged -= OnPlaybackChanged; old.TimelinePropertiesChanged -= OnTimelineChanged; }
+        catch (Exception) { }
+        lock (stateGate) session = null;
+    }
+    private void DetachManager()
+    {
+        if (manager is not { } old) return;
+        try { old.SessionsChanged -= OnSessionsChanged; old.CurrentSessionChanged -= OnCurrentSessionChanged; }
+        catch (Exception) { }
+        manager = null;
+    }
+    public async ValueTask DisposeAsync()
+    {
+        lock (stateGate)
+        {
+            if (disposed) return;
+            disposed = true; contentRevision++; uiRevision++;
+            ViewModel.SetExecutor((_, _, _) => Task.CompletedTask);
+            controller.Changed -= OnCaptureChanged; Preferences.Changed -= OnPreferencesChanged;
+            controller.UpdateMedia(null); lifetime.Cancel();
+        }
+        if (worker is not null) await worker.ConfigureAwait(false);
+        await commands.WaitAsync().ConfigureAwait(false); commands.Release();
+        lifetime.Dispose(); refresh.Dispose(); commands.Dispose();
+    }
+}
+
+internal static class ProcessMediaIdentity
+{
+    // Match exact OS identity or the exact executable identifier used by unpackaged SMTC.
+    // Display names, substrings, and unrelated current sessions are deliberately not accepted.
+    public static IReadOnlyCollection<string> Read(AudioSourceItem source)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(source.ProcessId!.Value);
+            if (process.HasExited || source.ProcessStartedAt is { } started && process.StartTime != started) return [];
+            var values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            uint length = 0;
+            if (GetApplicationUserModelId(process.Handle, ref length, null) == 122 && length is > 0 and < 4096)
+            {
+                var id = new StringBuilder((int)length);
+                if (GetApplicationUserModelId(process.Handle, ref length, id) == 0 && id.Length > 0) values.Add(id.ToString());
+            }
+            if (process.MainModule?.FileName is { Length: > 0 } executable)
+            { values.Add(executable); values.Add(Path.GetFileName(executable)); }
+            return values;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return []; }
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder? appId);
+}

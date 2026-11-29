@@ -1,0 +1,51 @@
+# Windows system media
+
+`WindowsMediaBridge` observes the public Windows GSMTC API. Constructing it does not
+request media access or start observation. `StartAsync()` starts observation only;
+it never opens an audio capture device, selects a speaker, launches a player, or
+sends a playback command. Dispose it before disposing `DesktopController`.
+
+The main window and tray can each host a `NowPlayingCard` with the same
+`bridge.ViewModel`. `ArtworkBytes` contains the bounded, prepared current cover for
+the appearance background. `NowPlayingViewModel.CreatePreview()` provides static
+test data without requesting real media access.
+
+Preferences live separately in `windows-media-preferences.json` under the existing
+profile directory. This file contains the enable switch and artwork settings only;
+titles, artwork, progress and other media content are never saved or logged.
+Windows' built-in JPEG and PNG encoders are used. WebP is not offered because having
+a decoder is not evidence of an available encoder. Source images are limited to
+8 MiB and 64 million pixels; transmission is bounded by the selected 48 KiB–1 MiB
+limit and maximum edge. A malformed or unavailable image does not disable song
+metadata. JPEG quality 100 is not lossless; PNG ignores the quality setting.
+
+Only sessions registered by the player with Windows are available. The capture
+application is matched using its OS AppUserModelId or exact executable identifier;
+an unavailable or unrecognized identity produces empty metadata rather than using
+an unrelated player. GSMTC identifies the source application, not a PID, so it does
+not prove which of several instances of the same application owns a session.
+No lyric lookup or player-specific online search is performed.
+
+Controls use the capabilities advertised by the player. Every explicit control
+request rechecks the actual media and timeline before sending; stale scrubs after
+a track/source change are rejected. Accepted requests do not synthesize playback
+state: the displayed state continues to come from Windows. No control request is
+sent during startup, observation, tests or shutdown.
+
+Observation uses a single cancellable worker, event wakeups and a one-second poll.
+Metadata/image refresh is cached separately from progress. Changing source or
+preferences invalidates pending results; player removal and disable clear the
+forwarded media. Shutdown unsubscribes manager/session events, cancels pending
+WinRT work and waits for commands and the observation worker.
+
+Validation: `tests/MiPlay.Windows.Media.Tests` uses source-isolation and stale-command
+state cases plus synthetic artwork encoded and decoded by the real Windows codecs.
+It does not read actual media, control a player or capture audio. Real-player
+compatibility remains a separate acceptance step.
+
+Official API references:
+
+- [GSMTC manager](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager)
+- [Session and control methods](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession)
+- [Playback capabilities](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionplaybackcontrols)
+- [Windows image encoders](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.imaging.bitmapencoder)
