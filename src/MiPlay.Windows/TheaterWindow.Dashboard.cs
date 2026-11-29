@@ -71,7 +71,7 @@ public sealed partial class TheaterWindow
     {
         var observing = preview is not null || Casting;
         var peaks = observing ? lastReading?.BusPeaks : null;
-        speakerLayout.SetSignals(peaks, playback is null && audition is null);
+        speakerLayout.SetSignals(peaks, audition is null && !OtherSession);
         IReadOnlyList<TheaterChannel>? layout = (TheaterCaptureMode)CaptureFormat.SelectedIndex switch
         {
             TheaterCaptureMode.Exclusive71 => TheaterAudioBlock.Surround71Layout,

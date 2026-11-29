@@ -186,7 +186,7 @@ internal static class WindowsUiValidation
             Check(MarkerTooltip("FrontLeft").Contains("客厅立体声") && MarkerTooltip("FrontLeft").Contains("左侧音响") &&
                 MarkerTooltip("FrontRight").Contains("右侧音响"), "摆位图显示立体声组和实际输出侧");
             theater.RootElement.UpdateLayout();
-            var rowSettings = Find<ToggleButton>(theaterOutputs).Single(button => button.Content is "设置");
+            var rowSettings = Find<ToggleButton>(theaterOutputs).Single(button => button.Content is "自定义");
             rowSettings.IsChecked = true;
             theater.RootElement.UpdateLayout();
             var channelPickers = Find<DropDownButton>(theaterOutputs).ToArray();
@@ -458,7 +458,8 @@ internal static class WindowsUiValidation
         await Until(() => InPopups<Button>().Any(b => b.Name == "CloseButton" && b.Content is "取消"));
         Click(InPopups<Button>().Single(b => b.Name == "CloseButton" && b.Content is "取消"));
         await Until(() => card.IsEnabled);
-        Check(theater.Casting, "取消切换为单独投放保留影院会话");
+        Check(theater.Casting && ((FrameworkElement)window.RootElement.FindName("OrdinarySourcePane")).Visibility == Visibility.Collapsed,
+            "取消单独投放保留影院会话，主界面只展示当前影院音源");
         window.RootElement.UpdateLayout();
         await SaveImageAsync(window.RootElement, Path.Combine(Path.GetDirectoryName(Program.ValidationReport!)!, "cinema-card.png"));
         Click(card);

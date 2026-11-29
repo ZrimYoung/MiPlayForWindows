@@ -11,6 +11,7 @@ public sealed partial class MainWindow
     internal void UpdateTheaterCard(TheaterWindow editor)
     {
         cardEditor = editor;
+        OrdinarySourcePane.Visibility = editor.Casting ? Visibility.Collapsed : Visibility.Visible;
         TheaterSummary.Text = editor.RoomSummary;
         TheaterSource.Text = "影院音源 · " + editor.SourceSummary;
         TheaterNotice.Text = editor.DashboardNotice;

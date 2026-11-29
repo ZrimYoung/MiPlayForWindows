@@ -386,6 +386,7 @@ public sealed class SpeakerItemViewModel : ObservableModel, IAsyncDisposable
             }
             if (IsError) return cards.First(c => c.State == "Error").Message;
             if (!AllAvailable) return IsGroup ? "等待左右音箱上线 · 保留上次设置" : "离线 · 保留上次设置";
+            if (owner.CinemaPlaying) return "未参与家庭影院";
             return "点选开始投放";
         }
     }

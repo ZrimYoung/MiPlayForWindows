@@ -98,7 +98,8 @@ public sealed partial class TheaterWindow
             {
                 reserved = snapshot.TheaterActive;
                 HasOrdinaryCast = ordinary;
-                DashboardChanged?.Invoke();
+                UpdateInputSummary();
+                UpdateChannelSignals();
             }
             if (snapshot.Scanning) return;
             if (closing || !dashboardReady || snapshot.Revision <= discoveryRevision || playback is not null || audition is not null) return;

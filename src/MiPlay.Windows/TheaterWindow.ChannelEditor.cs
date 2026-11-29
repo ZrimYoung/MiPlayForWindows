@@ -25,7 +25,8 @@ public sealed partial class TheaterWindow
 
     private async void EditChannel(TheaterChannel channel) => await RunAsync(async () =>
     {
-        if (playback is not null || audition is not null) return;
+        if (OtherSession) return;
+        var originalSession = playback;
         var choices = GetNetworkChoices().Where(c => CanAddChoice(c) || networkRows.Any(r => r.SavedDeviceKey == c.Key))
             .Select(c => new Destination(c, false)).ToList();
         foreach (var row in networkRows)
@@ -42,7 +43,8 @@ public sealed partial class TheaterWindow
         var localNote = new TextBlock { TextWrapping = TextWrapping.Wrap };
         var form = new StackPanel { Spacing = 8, Children = { target, Pair(left, right), mirror, localNote } };
         var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = "分配" + ChannelName(channel),
-            Content = form, PrimaryButtonText = "确定", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary };
+            Content = form, PrimaryButtonText = originalSession is null ? "确定" : "停止影院并分配",
+            CloseButtonText = "取消", DefaultButton = originalSession is null ? ContentDialogButton.Primary : ContentDialogButton.Close };
         void SelectTarget()
         {
             if (target.SelectedItem is not ComboBoxItem { Tag: Destination dest }) return;
@@ -62,7 +64,8 @@ public sealed partial class TheaterWindow
             FindRow(d)?.GetMix() is { } m && (m.Left.Contains(channel) || m.Right.Contains(channel))));
         if (await dialog.ShowAsync() != ContentDialogResult.Primary ||
             target.SelectedItem is not ComboBoxItem { Tag: Destination chosen }) return;
-        if (playback is not null || audition is not null) return;
+        if (OtherSession || playback != originalSession) return;
+        if (originalSession is not null) await StopAsync();
         AssignChannel(chosen.Device.Key!, chosen.Local, channel, left.IsChecked == true, right.IsChecked == true, mirror.IsChecked == true);
     });
 

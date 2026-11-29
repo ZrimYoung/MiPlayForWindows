@@ -341,7 +341,7 @@ public sealed partial class TheaterWindow
         private readonly TextBlock summary = new() { TextWrapping = TextWrapping.Wrap };
         private readonly Button presetFront = new() { Content = "前置预设" };
         private readonly Button presetRear = new() { Content = "后置预设" };
-        private readonly ToggleButton settings = new() { Content = "设置" };
+        private readonly ToggleButton settings = new() { Content = "自定义" };
         private bool editable = true;
 
         internal event Action? Changed;

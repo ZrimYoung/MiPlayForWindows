@@ -32,7 +32,7 @@
           <Button x:Name="StopAllButton" Command="{Binding StopCommand}" Content="全部停止" AutomationProperties.Name="停止全部音箱投放" />
         </StackPanel>
       </Grid>
-      <StackPanel Grid.Row="1" Spacing="5">
+      <StackPanel x:Name="OrdinarySourcePane" Grid.Row="1" Spacing="5">
         <ComboBox x:Name="AudioSourceCombo" Header="普通投放音源" HorizontalAlignment="Stretch"
                   ItemsSource="{Binding AudioSources}" DisplayMemberPath="DisplayName"
                   SelectedItem="{Binding SelectedAudioSource, Mode=TwoWay}"
@@ -55,14 +55,15 @@
           <Border Padding="16" CornerRadius="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                   BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
             <Grid ColumnSpacing="12">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-              <StackPanel Spacing="4" VerticalAlignment="Center">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+              <SymbolIcon Symbol="SlideShow" VerticalAlignment="Top" Margin="0,4,0,0" />
+              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
                 <TextBlock Text="家庭影院" Style="{StaticResource BodyStrongTextBlockStyle}" />
                 <TextBlock x:Name="TheaterSummary" Text="设置音响布局" TextWrapping="Wrap" />
                 <TextBlock x:Name="TheaterSource" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
                 <TextBlock x:Name="TheaterNotice" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
               </StackPanel>
-              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+              <StackPanel Grid.Column="2" Spacing="4" VerticalAlignment="Center">
                 <Button x:Name="TheaterToggle" Content="布置影院" Click="OnTheaterToggle" HorizontalAlignment="Stretch" />
                 <HyperlinkButton x:Name="TheaterEdit" Content="编辑布局" Click="OnTheaterClicked" />
               </StackPanel>
