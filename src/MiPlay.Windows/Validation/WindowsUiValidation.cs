@@ -221,8 +221,8 @@ internal static class WindowsUiValidation
             await Until(() => syncWindow.RootElement.IsLoaded);
             Check(syncWindow.ReferenceSelector.Items.Count == 2 && syncWindow.TargetSelector.Items.Count == 2,
                 "通用音响同步独立枚举设备并将立体声组合保留为一个输出");
-            Check(Find<Button>(syncWindow.RootElement).Any(b => b.Content is "开始两组对比") &&
-                Find<Button>(syncWindow.RootElement).Count(b => b.Content is string label && (label.StartsWith("提前 ") || label.StartsWith("推迟 "))) == 6,
+            Check(Find<Button>(syncWindow.RootElement).Any(b => b.Content is "播放测试音") &&
+                Find<Button>(syncWindow.RootElement).Count(b => b.Content is string label && (label.StartsWith("提前 ") || label.StartsWith("延后 "))) == 6,
                 "同步工具提供两组选择、辨认和三级微调");
             var syncBuffer = syncWindow.BufferEditor;
             syncBuffer.Value = 1200;
@@ -234,7 +234,7 @@ internal static class WindowsUiValidation
             Check(syncWindow.Draft.BufferMilliseconds == 1000, "取消并重开丢弃未保存调整");
             syncBuffer = syncWindow.BufferEditor;
             syncBuffer.Value = 1100;
-            var saveSync = Find<Button>(syncWindow.RootElement).Single(b => b.Content is "保存校准");
+            var saveSync = Find<Button>(syncWindow.RootElement).Single(b => b.Content is "保存");
             ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(saveSync)).Invoke();
             await Until(() => controller.Synchronization.BufferMilliseconds == 1100);
             Check(new DesktopStore(profileDirectory).Load().Synchronization.BufferMilliseconds == 1100,
@@ -251,22 +251,22 @@ internal static class WindowsUiValidation
             }
             var sessionCount = Sessions.Count;
             await controller.StopAllAsync();
-            InvokeSync("开始两组对比");
-            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "同时对比").IsEnabled ||
+            InvokeSync("播放测试音");
+            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "两台一起").IsEnabled ||
                 Find<InfoBar>(syncWindow.RootElement).Any(bar => bar.IsOpen));
             Check(!Find<InfoBar>(syncWindow.RootElement).Any(bar => bar.IsOpen), "校准启动成功：" +
                 string.Join("; ", Find<InfoBar>(syncWindow.RootElement).Where(bar => bar.IsOpen).Select(bar => bar.Message)));
             var calibrationSessions = Sessions.Skip(sessionCount).ToArray();
             Check(calibrationSessions.Length == 3 && calibrationSessions.All(s => s.Request?.SharedAudioSession is not null),
                 "校准使用三台模拟接收端的共享时间轴，立体声组合不拆开配置");
-            InvokeSync("推迟 10 ms");
-            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "同时对比").IsEnabled);
+            InvokeSync("延后 10 ms");
+            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "两台一起").IsEnabled);
             Check(calibrationSessions.Any(s => s.Delay == 1010) && calibrationSessions.All(s => !s.Disposed) && Sessions.Count == sessionCount + 3,
                 "调整延迟热更新原连接，不重建音响会话");
-            InvokeSync("只听参考");
-            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "同时对比").IsEnabled);
+            InvokeSync("仅基准");
+            await Until(() => Find<Button>(syncWindow.RootElement).Single(b => b.Content is "两台一起").IsEnabled);
             Check(Sessions.Count == sessionCount + 3 && calibrationSessions.All(s => !s.Disposed), "辨认参考保留两组连接");
-            InvokeSync("保存校准");
+            InvokeSync("保存");
             await Until(() => !controller.Snapshot.TheaterActive && controller.Synchronization.Corrections?.Count == 3);
             Check(calibrationSessions.All(s => s.Disposed) && controller.Snapshot.SynchronizedPlayback,
                 "保存释放全部校准连接并为普通投放启用共享同步");

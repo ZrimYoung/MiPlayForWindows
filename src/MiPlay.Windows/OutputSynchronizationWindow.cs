@@ -12,17 +12,18 @@ internal sealed class OutputSynchronizationWindow : Window
     private readonly DesktopController controller;
     private readonly OutputSynchronizationSession session;
     private OutputSynchronization draft;
-    private readonly ComboBox reference = new() { Header = "参考音响 · 保持不变", DisplayMemberPath = "Name", HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly ComboBox target = new() { Header = "待校准音响", DisplayMemberPath = "Name", HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly NumberBox buffer = new() { Header = "整组播放缓冲（毫秒）", Minimum = 0, Maximum = 2000, SmallChange = 50, Value = 1000 };
-    private readonly TextBlock adjustment = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly ComboBox reference = new() { Header = "基准音响", DisplayMemberPath = "Name", HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly ComboBox target = new() { Header = "调整哪台音响", DisplayMemberPath = "Name", HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly NumberBox buffer = new() { Header = "播放缓冲（毫秒）", Minimum = 0, Maximum = 2000, SmallChange = 50, Value = 1000 };
+    private readonly TextBlock adjustment = new() { TextWrapping = TextWrapping.Wrap, FontSize = 24 };
+    private readonly TextBlock effectiveDelay = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
     private readonly InfoBar error = new() { Severity = InfoBarSeverity.Error, IsClosable = true };
-    private readonly Button start = new() { Content = "开始两组对比" };
-    private readonly Button stop = new() { Content = "停止／更换音响" };
+    private readonly Button start = new() { Content = "播放测试音" };
+    private readonly Button stop = new() { Content = "停止" };
     private readonly Button refresh = new() { Content = "刷新设备" };
-    private readonly Button save = new() { Content = "保存校准" };
-    private readonly Button reset = new() { Content = "恢复默认（草稿）" };
+    private readonly Button save = new() { Content = "保存" };
+    private readonly Button reset = new() { Content = "重置" };
     private readonly List<Button> liveButtons = [];
     private readonly DispatcherTimer healthTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private Task? operation;
@@ -57,14 +58,14 @@ internal sealed class OutputSynchronizationWindow : Window
         choices.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         choices.Children.Add(reference); choices.Children.Add(target); Grid.SetColumn(target, 1);
         var listening = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var (label, mask) in new[] { ("只听参考", 1), ("只听目标", 2), ("同时对比", 3) })
+        foreach (var (label, mask) in new[] { ("仅基准", 1), ("仅调整音响", 2), ("两台一起", 3) })
         {
             var button = new Button { Content = label };
             button.Click += (_, _) => Begin(async () =>
             {
                 selectedMask = mask;
                 session.Select(mask);
-                await SettleAsync("切换听音对象");
+                await SettleAsync("正在切换");
             });
             liveButtons.Add(button); listening.Children.Add(button);
         }
@@ -75,34 +76,46 @@ internal sealed class OutputSynchronizationWindow : Window
         var nudgeIndex = 0;
         foreach (var delta in new[] { -50, -10, -1, 1, 10, 50 })
         {
-            var button = new Button { Content = $"{(delta < 0 ? "提前" : "推迟")} {Math.Abs(delta)} ms", HorizontalAlignment = HorizontalAlignment.Stretch };
+            var button = new Button { Content = $"{(delta < 0 ? "提前" : "延后")} {Math.Abs(delta)} ms", HorizontalAlignment = HorizontalAlignment.Stretch };
             button.Click += (_, _) => Begin(() => AdjustAsync(delta));
             Grid.SetRow(button, nudgeIndex / 3); Grid.SetColumn(button, nudgeIndex++ % 3);
             liveButtons.Add(button); nudges.Children.Add(button);
         }
-        var cancel = new Button { Content = "取消修改" };
+        var cancel = new Button { Content = "取消" };
         cancel.Click += async (_, _) => await CloseAsync();
         var advanced = new Expander
         {
-            Header = "播放缓冲与适用范围", HorizontalAlignment = HorizontalAlignment.Stretch,
+            Header = "高级设置", HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Content = new StackPanel { Spacing = 8, Children =
             {
                 buffer,
-                new TextBlock { Text = "缓冲用于抵抗网络波动；同步修正用于对齐音响。提前达到下限时，可先增加整组缓冲。保存音响校准会启用普通投放的多音响同步，并与家庭影院共用设置。电脑端设置用于 App 管理的本地播放，不会延迟其他软件直接发出的声音。更换设备、播放路径或接收端音效后请复核。", TextWrapping = TextWrapping.Wrap }
+                effectiveDelay,
+                new TextBlock { Text = "增加缓冲可减少网络卡顿。最终延迟 = 播放缓冲 + 延迟调整。", TextWrapping = TextWrapping.Wrap },
+                new Expander
+                {
+                    Header = "使用说明", HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Content = new TextBlock
+                    {
+                        Text = "保存会停止测试并启用普通投放的多音响同步。取消或关闭窗口会放弃未保存的修改。\n电脑音响的延迟仅作用于 App 内的播放。更换设备或音效后，请重新检查同步。\n手动听音用于对齐节拍，不代表已测得毫秒级精度。",
+                        TextWrapping = TextWrapping.Wrap
+                    }
+                }
             }}
         };
         var content = new StackPanel { Spacing = 18, Margin = new Thickness(24), Children =
         {
             new TextBlock { Text = "音响同步", FontSize = 28, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
-            new TextBlock { Text = "在听音位置，每次只对齐两组音响。先辨认参考和目标，再同时播放，让两个节拍听起来重合。", TextWrapping = TextWrapping.Wrap },
+            new TextBlock { Text = "调整延迟，让两台音响同时发声。", TextWrapping = TextWrapping.Wrap },
             choices,
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { start, stop, refresh } },
-            new TextBlock { Text = "1 · 辨认声音，再同时对比", FontSize = 18 }, listening,
-            new TextBlock { Text = "2 · 调整目标，参考保持不变", FontSize = 18 }, adjustment, nudges,
+            new TextBlock { Text = "测试声音", FontSize = 18 }, listening,
+            new TextBlock { Text = "延迟调整", FontSize = 18 }, adjustment,
+            new TextBlock { Text = "这台响得晚就提前，响得早就延后。", TextWrapping = TextWrapping.Wrap }, nudges,
             status, error, advanced,
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { save, cancel, reset } },
-            new TextBlock { Text = "所有调整先保留在草稿中。保存会停止测试；关闭窗口会停止测试并放弃未保存修改。手动听音不能自动证明已达到毫秒级同步。", TextWrapping = TextWrapping.Wrap, Opacity = .7 }
+            new TextBlock { Text = "保存后用于普通投放和家庭影院。", TextWrapping = TextWrapping.Wrap, Opacity = .7 }
         }};
         RootElement = new Grid
         {
@@ -127,13 +140,13 @@ internal sealed class OutputSynchronizationWindow : Window
             await session.StopAsync();
             controller.SaveSynchronization(draft);
             dirty = false;
-            status.Text = "已保存。普通投放与家庭影院会在下次播放时使用校准结果。";
+            status.Text = "已保存";
         });
         reset.Click += (_, _) =>
         {
             draft = new(); dirty = true;
             updating = true; buffer.Value = 1000; updating = false;
-            status.Text = "草稿已恢复默认；保存后清除已存的同步修正。";
+            status.Text = "已重置，保存后生效";
             UpdateControls();
         };
         buffer.ValueChanged += (_, args) =>
@@ -187,16 +200,16 @@ internal sealed class OutputSynchronizationWindow : Window
     private async Task StartAsync()
     {
         if (reference.SelectedItem is not SynchronizationOutput a || target.SelectedItem is not SynchronizationOutput b)
-            throw new InvalidOperationException("请选择参考音响和待校准音响。");
+            throw new InvalidOperationException("请选择基准音响和要调整的音响。");
         var next = draft.Copy();
         foreach (var key in a.Keys.Concat(b.Keys)) next.Corrections!.TryAdd(key, 0);
-        status.Text = "正在连接两组音响，连接就绪前保持静音…";
+        status.Text = "正在连接音响…";
         var starting = session.StartAsync(a, b, next);
         UpdateControls();
         await starting;
         draft = next; dirty = true;
         selectedMask = 3;
-        await SettleAsync("等待播放缓冲稳定");
+        await SettleAsync("正在准备测试音");
     }
 
     internal async Task AdjustAsync(int delta)
@@ -207,7 +220,7 @@ internal sealed class OutputSynchronizationWindow : Window
         try { await session.ApplyAsync(next); }
         catch { await session.StopAsync(); throw; }
         draft = next; dirty = true;
-        await SettleAsync("已发送调整，等待旧缓冲播放结束");
+        await SettleAsync("正在应用延迟");
     }
 
     private async Task SettleAsync(string message)
@@ -220,8 +233,8 @@ internal sealed class OutputSynchronizationWindow : Window
         if (closing || !session.Running) return;
         session.EnsureHealthy();
         session.Select(selectedMask);
-        status.Text = (selectedMask == 1 ? "正在只听参考" : selectedMask == 2 ? "正在只听目标" : "正在同时对比") +
-            " · 每三秒一个节拍。数值已发送，请以实际听感确认。";
+        status.Text = selectedMask == 1 ? "正在播放测试音 · 仅基准" :
+            selectedMask == 2 ? "正在播放测试音 · 仅调整音响" : "正在播放测试音 · 两台一起";
     }
 
     private void Begin(Func<Task> action)
@@ -253,8 +266,13 @@ internal sealed class OutputSynchronizationWindow : Window
         stop.IsEnabled = session.Running;
         save.IsEnabled = !busy && dirty;
         foreach (var button in liveButtons) button.IsEnabled = !busy && session.Running;
-        adjustment.Text = b is null ? "请选择待校准音响" : $"目标修正：{string.Join(" / ", b.Keys.Select(key => $"{draft.Corrections?.GetValueOrDefault(key) ?? 0:+0;-0;0} ms"))}；" +
-            $"实际设置：{string.Join(" / ", b.Keys.Select(key => draft.Resolve(key, draft.BufferMilliseconds)))} ms";
+        var corrections = b?.Keys.Select(key => draft.Corrections?.GetValueOrDefault(key) ?? 0).Distinct().ToArray() ?? [];
+        adjustment.Text = b is null ? "请选择要调整的音响" : corrections.Length > 1
+            ? "组合成员不同" : $"{corrections.FirstOrDefault():+0;-0;0} ms";
+        effectiveDelay.Text = b is null ? "请选择要调整的音响" :
+            $"最终延迟：{string.Join(" / ", b.Keys.Select(key => draft.Resolve(key, draft.BufferMilliseconds)).Distinct())} ms";
+        if (corrections.Length > 1)
+            effectiveDelay.Text += $"\n各成员调整：{string.Join(" / ", corrections.Select(value => $"{value:+0;-0;0}"))} ms";
     }
 
     internal Task StopAsync() => stopping is { IsCompleted: false } ? stopping : stopping = StopCoreAsync();
@@ -264,7 +282,7 @@ internal sealed class OutputSynchronizationWindow : Window
         session.Cancel();
         if (operation is not null) await operation;
         await session.StopAsync();
-        if (!closing) { status.Text = "测试已停止，草稿保留。"; UpdateControls(); }
+        if (!closing) { status.Text = "已停止"; UpdateControls(); }
     }
     internal async Task CloseAsync()
     {
