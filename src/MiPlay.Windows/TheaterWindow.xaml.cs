@@ -22,7 +22,7 @@ public sealed partial class TheaterWindow : Window
     private readonly object localGate = new();
     private readonly Dictionary<OutputRow, ActiveRoute> activeRoutes = [];
     private CancellationTokenSource? preview;
-    private Task? previewDrain;
+    private TaskCompletionSource? previewStopped;
     private CancellationTokenSource? playback;
     private CancellationTokenSource? audition;
     private TheaterDelayCalibrationDialog? calibrationDialog;
@@ -98,14 +98,8 @@ public sealed partial class TheaterWindow : Window
     internal async Task StopAsync()
     {
         audition?.Cancel();
-        preview?.Cancel();
         playback?.Cancel();
-        if (previewDrain is { } drain)
-        {
-            try { await drain; }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { if (!closing) ShowError(ex.Message); }
-        }
+        await StopInputDetectionAsync();
         await playbackGate.WaitAsync();
         try { await StopPlaybackCoreAsync(); }
         finally { playbackGate.Release(); }
@@ -148,7 +142,7 @@ public sealed partial class TheaterWindow : Window
 
     private void OnModeChanged(object sender, SelectionChangedEventArgs args)
     {
-        if (Strength is not null) Strength.IsEnabled = playback is null && preview is null && Mode.SelectedIndex == 1;
+        if (Strength is not null) Strength.IsEnabled = playback is null && audition is null && Mode.SelectedIndex == 1;
     }
 
     private async void OnRefresh(object sender, RoutedEventArgs args) => await RunAsync(async () =>
@@ -158,9 +152,13 @@ public sealed partial class TheaterWindow : Window
         {
             await controller.RefreshAsync();
             while (!closing && controller.Snapshot.Scanning) await Task.Delay(50);
-            if (!closing && playback is null && preview is null) RefreshChoices(SelectedEndpoint?.Id);
+            if (!closing && playback is null && audition is null)
+            {
+                if (preview is null) RefreshChoices(SelectedEndpoint?.Id);
+                else RefreshNetworkChoices();
+            }
         }
-        finally { if (!closing) Refresh.IsEnabled = playback is null && preview is null; }
+        finally { if (!closing) Refresh.IsEnabled = playback is null && audition is null; }
     });
 
     private void OnSave(object sender, RoutedEventArgs args)
@@ -177,7 +175,7 @@ public sealed partial class TheaterWindow : Window
             Endpoint.Focus(FocusState.Programmatic);
             throw new InvalidOperationException("请选择虚拟声卡的录音端。");
         }
-        if (preview is not null) await StopAsync();
+        await StopInputDetectionAsync();
         lastReading = null;
         var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
         var local = LocalEnabled.IsOn ? PrepareLocal(null, endpoint.Id) : null;
@@ -187,14 +185,18 @@ public sealed partial class TheaterWindow : Window
 
     private async void OnCalibration(object sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
-        if (calibrationDialog is not null || playback is not null || preview is not null || audition is not null) return;
+        if (calibrationDialog is not null || playback is not null || audition is not null) return;
         var rows = networkRows.Concat(LocalEnabled.IsOn && localRow is { } local ? [local] : Array.Empty<OutputRow>());
         var targets = rows.Where(row => row.Choice is { Key: not null }).Select(row =>
             new TheaterDelayTarget(row.Choice!.Key!, row.Choice.Name, row.DelayMilliseconds, row.CanAudition,
                 value => row.Delay.Value = value)).ToArray();
         calibrationDialog = new(Root.XamlRoot, targets, StartCalibrationBeatsAsync, StopAsync);
         RefreshRoutingPresentation();
-        try { await calibrationDialog.ShowAsync(); }
+        try
+        {
+            await StopInputDetectionAsync();
+            await calibrationDialog.ShowAsync();
+        }
         finally { calibrationDialog = null; if (!closing) RefreshRoutingPresentation(); }
     });
 
@@ -210,27 +212,43 @@ public sealed partial class TheaterWindow : Window
 
     private async void OnMeter(object sender, RoutedEventArgs args)
     {
-        if (preview is not null) { preview.Cancel(); return; }
+        if (preview is not null) { await StopInputDetectionAsync(); return; }
         await RunAsync(async () =>
         {
             var endpoint = SelectedEndpoint ?? throw new InvalidOperationException("请选择虚拟声卡的录音端。");
-            using var cancellation = new CancellationTokenSource();
-            preview = cancellation;
-            lastReading = null;
-            UpdateControls();
-            try
-            {
-                previewDrain = DrainPreviewAsync(endpoint.Id, (TheaterCaptureMode)CaptureFormat.SelectedIndex, cancellation.Token);
-                await previewDrain;
-            }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-            finally
-            {
-                preview = null;
-                previewDrain = null;
-                if (!closing) UpdateControls();
-            }
+            var mode = (TheaterCaptureMode)CaptureFormat.SelectedIndex;
+            await DetectInputAsync(token => DrainPreviewAsync(endpoint.Id, mode, token));
         });
+    }
+
+    internal async Task DetectInputAsync(Func<CancellationToken, Task> readInput)
+    {
+        if (closing || preview is not null || playback is not null || audition is not null) return;
+        using var cancellation = new CancellationTokenSource();
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        preview = cancellation;
+        previewStopped = stopped;
+        lastReading = null;
+        try
+        {
+            UpdateControls();
+            await readInput(cancellation.Token);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        finally
+        {
+            preview = null;
+            previewStopped = null;
+            try { if (!closing) UpdateControls(); }
+            finally { stopped.TrySetResult(); }
+        }
+    }
+
+    internal async Task StopInputDetectionAsync()
+    {
+        var stopped = previewStopped?.Task;
+        preview?.Cancel();
+        if (stopped is not null) await stopped;
     }
 
     private async Task DrainPreviewAsync(string endpointId, TheaterCaptureMode mode, CancellationToken token)
@@ -429,7 +447,8 @@ public sealed partial class TheaterWindow : Window
 
     private async Task TestOutputAsync(OutputRow row)
     {
-        if (audition is not null || playback is not null || preview is not null || !row.CanAudition) return;
+        if (audition is not null || playback is not null || !row.CanAudition) return;
+        await StopInputDetectionAsync();
         var testMix = new TheaterStereoMix(
             row.CanAuditionSide(false) ? [TheaterChannel.FrontLeft] : [],
             row.CanAuditionSide(true) ? [TheaterChannel.FrontRight] : []);
@@ -517,12 +536,13 @@ public sealed partial class TheaterWindow : Window
 
     private void UpdateControls()
     {
-        var idle = playback is null && preview is null && audition is null;
-        Endpoint.IsEnabled = CaptureFormat.IsEnabled = Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
+        var idle = playback is null && audition is null;
+        Endpoint.IsEnabled = CaptureFormat.IsEnabled = idle && preview is null;
+        Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
         Strength.IsEnabled = idle && Mode.SelectedIndex == 1;
         Meter.Content = preview is null ? "检测录音端" : "停止检测";
-        Meter.IsEnabled = playback is null;
-        Stop.IsEnabled = playback is not null || audition is not null;
+        Meter.IsEnabled = idle;
+        Stop.IsEnabled = playback is not null || audition is not null || preview is not null;
         LocalEnabled.IsEnabled = idle || allowLocalToggle;
         foreach (var row in networkRows)
         {

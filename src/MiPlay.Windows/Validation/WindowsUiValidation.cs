@@ -215,6 +215,46 @@ internal static class WindowsUiValidation
             Check(calibrationPreview.DeviceRows.Children.Count == 1 && calibrationPreview.BeatButton.IsEnabled &&
                 (string)calibrationPreview.BeatButton.Content == "播放校准节拍", "校准弹窗合并节拍和每组音响的延迟");
             await ValidateAuditionSignalAsync();
+            var inputEndpoint = (ComboBox)theater.RootElement.FindName("Endpoint");
+            var endpointChoices = inputEndpoint.ItemsSource;
+            inputEndpoint.ItemsSource = new[] { new MiPlay.Platform.Windows.TheaterCaptureEndpoint("preview-test", "模拟录音端") };
+            inputEndpoint.SelectedIndex = 0;
+            var detecting = theater.DetectInputAsync(token => Task.Delay(Timeout.InfiniteTimeSpan, token));
+            try
+            {
+                var addOutput = (Button)theater.RootElement.FindName("AddOutput");
+                var refreshOutputs = (Button)theater.RootElement.FindName("Refresh");
+                var meter = (Button)theater.RootElement.FindName("Meter");
+                var stopTheater = (Button)theater.RootElement.FindName("Stop");
+                var auditionButton = Find<Button>(theaterOutputs).Single(button => button.Content is "试听");
+                Check(!detecting.IsCompleted && !inputEndpoint.IsEnabled && !theaterFormat.IsEnabled &&
+                    addOutput.IsEnabled && refreshOutputs.IsEnabled && localSpeaker.IsEnabled && calibration.IsEnabled &&
+                    startTheater.IsEnabled && stopTheater.IsEnabled && auditionButton.IsEnabled,
+                    "输入检测仅锁定采集端和格式，音响配置、试听、校准及开始投放继续可用");
+                leftBoxes.Single(box => (string)box.Content == "侧左").IsChecked = true;
+                Check(channelPickers.All(picker => picker.IsEnabled) && MarkerTooltip("SideLeft").Contains("客厅左"),
+                    "检测时编辑声道即时更新摆位图");
+                var calibrationPeer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(calibration);
+                ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)calibrationPeer).Invoke();
+                await Until(() => detecting.IsCompleted && meter.Content is "检测录音端");
+                var complete = default(Button);
+                await Until(() =>
+                {
+                    complete = VisualTreeHelper.GetOpenPopupsForXamlRoot(theater.RootElement.XamlRoot)
+                        .SelectMany(popup => Find<Button>(popup.Child)).FirstOrDefault(button => button.Content is "完成");
+                    return complete is not null;
+                });
+                Check(inputEndpoint.IsEnabled && theaterFormat.IsEnabled, "打开校准会等待检测退出并释放采集设置");
+                var completePeer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(complete!);
+                ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)completePeer).Invoke();
+                await Until(() => calibration.IsEnabled);
+            }
+            finally
+            {
+                await theater.StopInputDetectionAsync();
+                await detecting;
+                inputEndpoint.ItemsSource = endpointChoices;
+            }
             using (controller.BeginTheaterPlayback())
                 Check(vm.StopCommand.CanExecute(null) && !source.IsEnabled, "家庭影院运行时可全部停止并锁定普通采集");
             await Until(() => source.IsEnabled);

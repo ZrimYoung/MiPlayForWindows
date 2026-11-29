@@ -73,7 +73,7 @@ public sealed partial class TheaterWindow
         var idle = playback is null && audition is null;
         Start.Content = available == 0 ? "开始投放" : $"投放到 {available} 组音响";
         Start.IsEnabled = idle && SelectedEndpoint is not null && available > 0;
-        Calibration.IsEnabled = idle && preview is null && available > 0 && calibrationDialog is null;
+        Calibration.IsEnabled = idle && available > 0 && calibrationDialog is null;
         EmptyOutputs.Visibility = networkRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         Readiness.Text = !idle || preview is not null ? "" : SelectedEndpoint is null ? "先选择音源" :
             available == 0 ? "请添加可用音响并分配声道" : "";
