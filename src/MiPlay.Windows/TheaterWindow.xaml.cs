@@ -32,6 +32,8 @@ public sealed partial class TheaterWindow : Window
     private string? activeCaptureId;
     private int feedLocal;
     private bool allowLocalToggle, calibrating, closing, updatingLocalToggle;
+    private readonly DispatcherTimer signalTimeout = new() { Interval = TimeSpan.FromSeconds(1.5) };
+    private long captureGeneration;
     internal FrameworkElement RootElement => Root;
 
     internal TheaterWindow(DesktopController controller, string profileDirectory)
@@ -41,6 +43,17 @@ public sealed partial class TheaterWindow : Window
         profilePath = Path.Combine(profileDirectory, "theater.json");
         InitializeComponent();
         LayoutHost.Content = speakerLayout;
+        signalTimeout.Tick += (_, _) =>
+        {
+            signalTimeout.Stop();
+            lastReading = null;
+            InputFormat.Text = "等待录音端信号";
+            ChannelLevels.Text = CaptureDetails.Text = "";
+            UpdateInputSummary();
+            UpdateChannelSignals();
+        };
+        speakerLayout.EditChannel = EditChannel;
+        Strength.ValueChanged += (_, _) => { preview?.Cancel(); RefreshDraft(); };
         Title = "MiPlay — 家庭影院";
         SystemBackdrop = new MicaBackdrop();
         var handle = WindowNative.GetWindowHandle(this);
@@ -58,6 +71,19 @@ public sealed partial class TheaterWindow : Window
         };
         group.MembersChanged += OnMembersChanged;
         var saved = Load() ?? new(SurroundMode: TheaterSurroundMode.Automatic);
+        RestoreProfile(saved);
+        RememberApplied(CurrentProfile());
+        dashboardReady = true;
+        controller.Changed += OnDiscoveryChanged;
+        UpdateControls();
+    }
+
+    private void RestoreProfile(TheaterProfile saved)
+    {
+        preferredEndpointId = saved.EndpointId;
+        networkRows.Clear();
+        SpeakerRows.Children.Clear();
+        LocalRows.Children.Clear();
         CaptureFormat.SelectedIndex = Enum.IsDefined(saved.CaptureMode) ? (int)saved.CaptureMode : 0;
         var legacyMode = saved.SurroundStrength > 0 ? TheaterSurroundMode.All : TheaterSurroundMode.Original;
         var savedMode = saved.SurroundMode is { } mode && Enum.IsDefined(mode) ? mode : legacyMode;
@@ -65,16 +91,13 @@ public sealed partial class TheaterWindow : Window
         Strength.Value = saved.SurroundStrength > 0 ? Math.Clamp(saved.SurroundStrength * 100, 1, 100) : 50;
         LoadRoutes(saved);
         RefreshChoices(saved.EndpointId);
-        dashboardReady = true;
-        controller.Changed += OnDiscoveryChanged;
-        UpdateControls();
     }
 
     internal void ShowAndActivate()
     {
         if (playback is null && preview is null)
         {
-            try { RefreshChoices(SelectedEndpoint?.Id); }
+            try { RefreshChoices(SelectedEndpoint?.Id ?? preferredEndpointId); }
             catch (Exception ex) { ShowError(ex.Message); }
         }
         AppWindow.Show();
@@ -86,6 +109,7 @@ public sealed partial class TheaterWindow : Window
     internal async Task CloseAsync()
     {
         closing = true;
+        signalTimeout.Stop();
         controller.Changed -= OnDiscoveryChanged;
         group.MembersChanged -= OnMembersChanged;
         try { await StopAsync(); }
@@ -143,8 +167,8 @@ public sealed partial class TheaterWindow : Window
 
     private void OnModeChanged(object sender, SelectionChangedEventArgs args)
     {
-        if (Strength is not null && sender is ComboBox control)
-            Strength.IsEnabled = playback is null && audition is null && control.SelectedIndex != (int)TheaterSurroundMode.Original;
+        preview?.Cancel();
+        if (dashboardReady) RefreshRoutingPresentation();
     }
 
     private async void OnRefresh(object sender, RoutedEventArgs args) => await RunAsync(async () =>
@@ -165,12 +189,15 @@ public sealed partial class TheaterWindow : Window
 
     private void OnSave(object sender, RoutedEventArgs args)
     {
-        try { SaveProfile(); SetStatus("已保存配置"); }
+        try { SaveProfile(); SetStatus("已应用布局"); }
         catch (Exception ex) { ShowError(ex.Message); }
     }
 
-    private async void OnStart(object sender, RoutedEventArgs args) => await RunAsync(async () =>
+    private async void OnStart(object sender, RoutedEventArgs args) => await RunAsync(StartConfiguredAsync);
+
+    internal async Task StartConfiguredAsync()
     {
+        Error.IsOpen = false;
         if (SelectedEndpoint is not { } endpoint)
         {
             CaptureOptions.IsExpanded = true;
@@ -178,13 +205,15 @@ public sealed partial class TheaterWindow : Window
             throw new InvalidOperationException("请选择虚拟声卡的录音端。");
         }
         await StopInputDetectionAsync();
+        if (HasDraft) SaveProfile();
         lastReading = null;
         var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
         var local = LocalEnabled.IsOn ? PrepareLocal(null, endpoint.Id) : null;
-        await StartAsync(WindowsTheaterCapture.ReadAsync(endpoint.Id, SurroundStrength, OnReading,
-            (TheaterCaptureMode)CaptureFormat.SelectedIndex, surroundMode: SurroundMode),
+        var generation = ++captureGeneration;
+        await StartAsync(ReadSource(endpoint.Id, SurroundStrength, reading => OnReading(reading, generation),
+            (TheaterCaptureMode)CaptureFormat.SelectedIndex, default, SurroundMode),
             assignments, rowIds, local, endpoint.Id, true, false);
-    });
+    }
 
     private async void OnCalibration(object sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
@@ -201,7 +230,7 @@ public sealed partial class TheaterWindow : Window
         {
             var endpoint = SelectedEndpoint ?? throw new InvalidOperationException("请选择虚拟声卡的录音端。");
             var mode = (TheaterCaptureMode)CaptureFormat.SelectedIndex;
-            await DetectInputAsync(token => DrainPreviewAsync(endpoint.Id, mode, token));
+            await DetectInputAsync(token => DrainPreviewAsync(endpoint.Id, mode, SurroundStrength, SurroundMode, token));
         });
     }
 
@@ -235,9 +264,13 @@ public sealed partial class TheaterWindow : Window
         if (stopped is not null) await stopped;
     }
 
-    private async Task DrainPreviewAsync(string endpointId, TheaterCaptureMode mode, CancellationToken token)
+    internal Func<string, float, Action<TheaterCaptureReading>, TheaterCaptureMode, CancellationToken, TheaterSurroundMode,
+        IAsyncEnumerable<TheaterAudioBlock>> ReadSource { get; set; } = WindowsTheaterCapture.ReadAsync;
+
+    private async Task DrainPreviewAsync(string endpointId, TheaterCaptureMode mode, float strength, TheaterSurroundMode surroundMode, CancellationToken token)
     {
-        await foreach (var _ in WindowsTheaterCapture.ReadAsync(endpointId, 0, OnReading, mode, token)
+        var generation = ++captureGeneration;
+        await foreach (var _ in ReadSource(endpointId, strength, reading => OnReading(reading, generation), mode, token, surroundMode)
             .ConfigureAwait(false)) { }
     }
 
@@ -455,6 +488,7 @@ public sealed partial class TheaterWindow : Window
                 row.State.Text = $"正在试听{side}";
                 row.State.Visibility = Visibility.Visible;
                 SetStatus($"正在试听「{name}」{side}");
+                speakerLayout.SetAudition(right ? row.GetMix().Right : row.GetMix().Left);
                 signal.SelectSide(right);
                 await Task.Delay(TimeSpan.FromMilliseconds(row.DelayMilliseconds + 1250), sequence.Token);
             }
@@ -463,6 +497,7 @@ public sealed partial class TheaterWindow : Window
         finally
         {
             audition = null;
+            speakerLayout.SetAudition([]);
             await StopAsync();
             if (completed && !closing) SetStatus($"「{row.Choice?.Name ?? "音响"}」试听结束");
         }
@@ -477,11 +512,14 @@ public sealed partial class TheaterWindow : Window
             (!device.StereoPair || device.Members.Any(side => side.Right == right && side.Id == member.Assignment.SpeakerId)));
     }
 
-    private void OnReading(TheaterCaptureReading reading) => DispatcherQueue.TryEnqueue(() =>
+    private void OnReading(TheaterCaptureReading reading, long generation) => DispatcherQueue.TryEnqueue(() =>
     {
-        if (closing || (preview is null && playback is null)) return;
+        if (closing || generation != captureGeneration || (preview is null && !Casting)) return;
+        signalTimeout.Stop();
+        signalTimeout.Start();
         lastReading = reading;
         UpdateInputSummary();
+        UpdateChannelSignals();
         InputFormat.Text = $"{reading.Channels.Count} 声道 · {reading.SampleRate:N0} Hz · {reading.BitDepth} 位 · 0x{reading.ChannelMask:X}";
         ChannelLevels.Text = string.Join("    ", reading.Channels.Zip(reading.Peaks,
             (channel, peak) => $"{ChannelName(channel)} {(peak > .0001f ? $"{20 * Math.Log10(peak):F0} dBFS" : "—")}"));
@@ -519,12 +557,15 @@ public sealed partial class TheaterWindow : Window
     private void UpdateControls()
     {
         var idle = playback is null && audition is null;
+        if (idle && preview is null) signalTimeout.Stop();
         Endpoint.IsEnabled = CaptureFormat.IsEnabled = idle && preview is null;
         Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
         Strength.IsEnabled = idle && SurroundMode != TheaterSurroundMode.Original;
         Meter.Content = preview is null ? "检测录音端" : "停止检测";
         Meter.IsEnabled = idle;
         Stop.IsEnabled = playback is not null || audition is not null || preview is not null;
+        Stop.Visibility = Stop.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+        Start.Visibility = idle ? Visibility.Visible : Visibility.Collapsed;
         LocalEnabled.IsEnabled = idle || allowLocalToggle;
         foreach (var row in networkRows)
         {
@@ -542,6 +583,7 @@ public sealed partial class TheaterWindow : Window
     {
         Status.Text = text;
         Status.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        DashboardChanged?.Invoke();
     }
 
     private async Task RunAsync(Func<Task> operation)
@@ -552,7 +594,7 @@ public sealed partial class TheaterWindow : Window
         catch (Exception ex) { if (!closing) ShowError(ex.Message); }
     }
 
-    private void ShowError(string message) { Error.Message = message; Error.IsOpen = true; }
+    private void ShowError(string message) { Error.Message = message; Error.IsOpen = true; DashboardChanged?.Invoke(); }
 
     private sealed record ActiveRoute(string[] SpeakerIds, LatestValueSender Delay, LatestValueSender Volume);
 }

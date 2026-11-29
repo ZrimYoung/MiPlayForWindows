@@ -15,7 +15,11 @@ public sealed record TheaterCaptureEndpoint(string Id, string Name);
 public enum TheaterCaptureMode { EndpointFormat, Exclusive51, Exclusive51Side, Exclusive71 }
 public sealed record TheaterCaptureReading(
     int SampleRate, int BitDepth, uint ChannelMask, IReadOnlyList<TheaterChannel> Channels,
-    IReadOnlyList<float> Peaks, long Discontinuities, long ClippedSamples, double MaximumProcessingMilliseconds);
+    IReadOnlyList<float> Peaks, long Discontinuities, long ClippedSamples, double MaximumProcessingMilliseconds)
+{
+    // Peaks on the canonical 7.1 bus, after the selected surround processing and before speaker routing.
+    public IReadOnlyList<float> BusPeaks { get; init; } = [];
+}
 
 /// <summary>Reads a selected WASAPI recording endpoint without changing Windows audio routing.</summary>
 public static class WindowsTheaterCapture
@@ -123,6 +127,7 @@ public static class WindowsTheaterCapture
         var wake = new[] { ready, token.WaitHandle };
         var surround = new TheaterSurroundProcessor(strength, surroundMode);
         var peaks = new float[decoder.Channels.Count];
+        var busPeaks = new float[TheaterAudioBlock.Surround71Layout.Count];
         var meter = Stopwatch.StartNew();
         long clippedSamples = 0;
         double maximumProcessing = 0;
@@ -169,6 +174,12 @@ public static class WindowsTheaterCapture
                     {
                         var block = surround.Process(new(progress.NextSample, decoder.Channels, normalized, progress.PendingDiscontinuity));
                         progress.OutputChannels = block.Channels;
+                        if (onReading is not null)
+                        {
+                            for (var ch = 0; ch < busPeaks.Length; ch++)
+                                for (var i = ch; i < block.InterleavedSamples.Length; i += busPeaks.Length)
+                                    busPeaks[ch] = Math.Max(busPeaks[ch], Math.Abs(block.InterleavedSamples[i]));
+                        }
                         progress.PendingDiscontinuity = !output.TryWrite(block);
                         if (progress.PendingDiscontinuity) progress.Discontinuities++;
                         else progress.NextSample += block.FrameCount;
@@ -177,8 +188,10 @@ public static class WindowsTheaterCapture
                     if (onReading is not null && meter.ElapsedMilliseconds >= 200)
                     {
                         onReading(new(format.SampleRate, format.BitsPerSample, decoder.Mask, decoder.Channels,
-                            peaks.ToArray(), progress.Discontinuities, clippedSamples, maximumProcessing));
+                            peaks.ToArray(), progress.Discontinuities, clippedSamples, maximumProcessing)
+                            { BusPeaks = busPeaks.ToArray() });
                         Array.Clear(peaks);
+                        Array.Clear(busPeaks);
                         meter.Restart();
                     }
                 }

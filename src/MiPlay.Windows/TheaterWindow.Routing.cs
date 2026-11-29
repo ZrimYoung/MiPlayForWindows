@@ -90,8 +90,8 @@ public sealed partial class TheaterWindow
                     member.Status.State is DesktopCastState.Error or DesktopCastState.Idle))
                     await group.RetryMemberAsync(id);
         });
-        row.Delay.ValueChanged += (_, _) => ApplyDelay(row);
-        row.Volume.ValueChanged += (_, _) => ApplyVolume(row);
+        row.Delay.ValueChanged += (_, _) => { ApplyDelay(row); RefreshDraft(); };
+        row.Volume.ValueChanged += (_, _) => { ApplyVolume(row); RefreshDraft(); };
         return row;
     }
 
@@ -298,14 +298,18 @@ public sealed partial class TheaterWindow
         }
     }
 
+    private TheaterProfile CurrentProfile() => new(SelectedEndpoint?.Id ?? preferredEndpointId, SurroundStrength,
+        (TheaterCaptureMode)CaptureFormat.SelectedIndex, networkRows.Select(row => row.ToSettings()).ToArray(),
+        LocalEnabled.IsOn, localRow?.ToSettings(), SurroundMode: SurroundMode);
+
     private void SaveProfile()
     {
         var temporary = profilePath + ".tmp";
-        var settings = new TheaterProfile(SelectedEndpoint?.Id, SurroundStrength,
-            (TheaterCaptureMode)CaptureFormat.SelectedIndex, networkRows.Select(row => row.ToSettings()).ToArray(),
-            LocalEnabled.IsOn, localRow?.ToSettings(), SurroundMode: SurroundMode);
+        var settings = CurrentProfile();
         File.WriteAllText(temporary, JsonSerializer.Serialize(settings));
         File.Move(temporary, profilePath, true);
+        RememberApplied(settings);
+        RefreshRoutingPresentation();
     }
 
     private TheaterProfile? Load()

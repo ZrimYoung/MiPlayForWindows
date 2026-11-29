@@ -26,6 +26,7 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         this.viewModel = viewModel; this.application = application;
+        viewModel.LeaveCinema = LeaveCinemaAsync;
         Root.DataContext = viewModel;
         viewModel.PropertyChanged += OnViewModelPropertyChanged;
         Closed += (_, _) => viewModel.PropertyChanged -= OnViewModelPropertyChanged;

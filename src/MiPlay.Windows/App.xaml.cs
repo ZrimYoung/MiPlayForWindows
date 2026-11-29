@@ -69,6 +69,7 @@ public partial class App : Application
                 }
             }
             window.Activate();
+            PrepareTheater();
             store.Log("startup", "WinUI 3 window activated");
             if (Program.ValidationReport is { } report)
                 _ = Validation.WindowsUiValidation.RunAsync(window, viewModel, controller, report, ExitAsync);
@@ -90,18 +91,29 @@ public partial class App : Application
 
     internal Task ExitAsync() => exitTask ??= ExitCoreAsync();
 
-    internal TheaterWindow? ShowTheater()
+    internal TheaterWindow? PrepareTheater()
     {
         if (IsExiting || platform is null || desktopController is null || store is null) return null;
         try
         {
-            theaterWindow ??= new TheaterWindow(desktopController, store.DirectoryPath);
-            theaterWindow.OpenSynchronization = () => ShowSynchronization();
-            theaterWindow.ShowAndActivate();
+            if (theaterWindow is null)
+            {
+                theaterWindow = new TheaterWindow(desktopController, store.DirectoryPath);
+                theaterWindow.OpenSynchronization = () => ShowSynchronization();
+                theaterWindow.DashboardChanged += () => window?.UpdateTheaterCard(theaterWindow);
+                window?.UpdateTheaterCard(theaterWindow);
+            }
             return theaterWindow;
         }
         catch (Exception e) { window?.ShowNotice($"无法打开家庭影院。{e.Message}"); }
         return null;
+    }
+
+    internal TheaterWindow? ShowTheater()
+    {
+        var editor = PrepareTheater();
+        editor?.ShowAndActivate();
+        return editor;
     }
 
     internal SettingsWindow ShowSettings()

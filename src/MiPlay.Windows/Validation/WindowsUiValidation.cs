@@ -50,6 +50,8 @@ internal static class WindowsUiValidation
             await Until(() => vm.Items.Count == 2);
             await Until(() => window.RootElement.IsLoaded && window.RootElement.ActualWidth > 0);
             window.RootElement.UpdateLayout();
+            var cinemaAction = (Button)window.RootElement.FindName("TheaterToggle");
+            Check(cinemaAction.Content is "布置影院" && !controller.Snapshot.TheaterActive, "首页影院卡片提供首次布置且不启动采集");
             Check(vm.Items.Count(i => i.IsGroup) == 1, "原生组合合并为一行，单台音箱单独显示");
             Check(!controller.Snapshot.Speakers.Any(c => c.Selected), "启动不自动投放");
             await Until(() => Find<Button>(window.RootElement).Any(b => b.Name == "SpeakerToggle" && b.DataContext is SpeakerItemViewModel { IsGroup: true }));
@@ -311,6 +313,7 @@ internal static class WindowsUiValidation
                 Check(inputEndpoint.IsEnabled && theaterFormat.IsEnabled, "从影院打开通用同步会先释放输入检测");
                 await syncWindow.CloseAsync();
                 await Until(() => calibration.IsEnabled);
+                await ValidateCinemaCardAsync(window, theater, vm, pairChoice.Key!, cinemaAction);
             }
             finally
             {
@@ -390,6 +393,81 @@ internal static class WindowsUiValidation
         strength.Value = 50;
         theater.ShowAndActivate();
     }
+
+    private static async Task ValidateCinemaCardAsync(MainWindow window, TheaterWindow theater, WindowsViewModel vm,
+        string pairKey, Button card)
+    {
+        static void Click(Button b) => ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)
+            new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(b)).Invoke();
+        var save = (Button)theater.RootElement.FindName("Save");
+        var revert = (Button)theater.RootElement.FindName("Revert");
+        var endpoint = (ComboBox)theater.RootElement.FindName("Endpoint");
+        var format = (ComboBox)theater.RootElement.FindName("CaptureFormat");
+        format.SelectedIndex = 3;
+        Check(((Slider)theater.RootElement.FindName("Strength")).Visibility == Visibility.Collapsed,
+            "独占 7.1 配合自动时隐藏无效强度");
+        var layout = (TheaterSpeakerLayoutView)((ContentControl)theater.RootElement.FindName("LayoutHost")).Content;
+        var marker = (Button)layout.FindName("BackLeft");
+        var flyout = (Flyout)marker.Flyout;
+        flyout.ShowAt(marker);
+        await Until(() => flyout.Content is FrameworkElement { IsLoaded: true });
+        Click(Find<Button>((FrameworkElement)flyout.Content).Single(b => b.Content is "分配音响"));
+        var dialogRoot = theater.RootElement.XamlRoot;
+        IEnumerable<T> InPopups<T>() where T : DependencyObject => VisualTreeHelper.GetOpenPopupsForXamlRoot(dialogRoot)
+            .Where(p => p.Child is not null).SelectMany(p => Find<T>(p.Child));
+        await Until(() => InPopups<ComboBox>().Any(c => c.Header is "输出到"));
+        var picker = InPopups<ComboBox>().Single(c => c.Header is "输出到");
+        Check(picker.SelectedItem is ComboBoxItem { Content: string label } && label.Contains("客厅立体声"),
+            "在摆位图点分配音响打开编辑器，默认选择已分配的物理组合");
+        InPopups<CheckBox>().Single(box => box.Content is string name && name.Contains("同时添加")).IsChecked = true;
+        Click(InPopups<Button>().Single(b => b.Name == "PrimaryButton"));
+        string Details(string name) => ((TextBlock)ToolTipService.GetToolTip((Button)layout.FindName(name))).Text;
+        await Until(() => Details("BackRight").Contains("客厅右"));
+        Check(Details("BackRight").Contains("客厅右") && Details("FrontLeft").Contains("客厅左"),
+            "从摆位分配可成对添加，同时保留已有前置声道");
+        Click(save);
+        await Until(() => !theater.HasDraft);
+        theater.AssignChannel(pairKey, false, TheaterChannel.BackLeft, false, false, false);
+        Check(theater.HasDraft && Details("BackLeft").Contains("未分配"), "取消单侧分配只改草稿");
+        Click(revert);
+        await Until(() => !theater.HasDraft);
+        Check(Details("BackLeft").Contains("客厅左"), "撤销恢复已应用的左右路由");
+        // The synthetic recording endpoint is intentionally absent from Windows after refreshing the editor.
+        endpoint.ItemsSource = new[] { new MiPlay.Platform.Windows.TheaterCaptureEndpoint("preview-test", "模拟录音端") };
+        endpoint.SelectedIndex = 0;
+        Action<MiPlay.Platform.Windows.TheaterCaptureReading>? publishReading = null;
+        theater.ReadSource = (_, _, notify, _, token, _) =>
+        {
+            publishReading = notify;
+            return new TheaterAuditionSignal().ReadAsync(token);
+        };
+        theater.AppWindow.Hide();
+        window.ShowAndActivate();
+        Click(card);
+        var notice = (TextBlock)window.RootElement.FindName("TheaterNotice");
+        await Until(() => theater.Casting && publishReading is not null && card.IsEnabled);
+        var channels = TheaterAudioBlock.Surround71Layout;
+        var peaks = new float[channels.Count];
+        peaks[(int)TheaterChannel.LowFrequency] = .25f;
+        publishReading!(new(48000, 16, 0x63f, channels, peaks, 0, 0, 0) { BusPeaks = peaks });
+        await Until(() => notice.Text.Contains("有信号但未分配"));
+        Check(!theater.AppWindow.IsVisible && card.Content is "停止影院" && Details("LowFrequency").Contains("有信号") &&
+            vm.Items.First(i => i.IsGroup).StateText == "家庭影院使用中", "主界面一键启动影院并显示活动设备与未分配的实测声道");
+        dialogRoot = window.RootElement.XamlRoot;
+        vm.Items.First(i => i.IsGroup).ToggleCommand.Execute(null);
+        await Until(() => InPopups<Button>().Any(b => b.Name == "CloseButton" && b.Content is "取消"));
+        Click(InPopups<Button>().Single(b => b.Name == "CloseButton" && b.Content is "取消"));
+        await Until(() => card.IsEnabled);
+        Check(theater.Casting, "取消切换为单独投放保留影院会话");
+        window.RootElement.UpdateLayout();
+        await SaveImageAsync(window.RootElement, Path.Combine(Path.GetDirectoryName(Program.ValidationReport!)!, "cinema-card.png"));
+        Click(card);
+        await Until(() => !theater.Casting && card.IsEnabled && !notice.Text.Contains("有信号但未分配"));
+        Check(card.Content is "开始投放" && !Details("LowFrequency").Contains("分配前有信号"),
+            "主界面停止影院并清除实时信号提示");
+        theater.ShowAndActivate();
+    }
+
 
     private static async Task ValidateAuditionSignalAsync()
     {

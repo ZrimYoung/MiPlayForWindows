@@ -10,6 +10,7 @@ public sealed partial class TheaterWindow
     private readonly TheaterSpeakerLayoutView speakerLayout = new();
     private TheaterCaptureReading? lastReading;
     private long discoveryRevision;
+    private long reservationRevision = -1;
     private SpeakerTopology[] knownTopology = [];
     private bool dashboardReady;
 
@@ -25,6 +26,7 @@ public sealed partial class TheaterWindow
     private void OnEndpointChanged(object sender, SelectionChangedEventArgs args)
     {
         lastReading = null;
+        if (dashboardReady && ReferenceEquals(sender, Endpoint) && SelectedEndpoint is { } selected) preferredEndpointId = selected.Id;
         RefreshRoutingPresentation();
     }
 
@@ -70,6 +72,7 @@ public sealed partial class TheaterWindow
                 left?.Name, right?.Name));
         }
         speakerLayout.SetAssignments(assignments);
+        UpdateRoomSummary(assignments);
 
         var idle = playback is null && audition is null;
         Start.Content = available == 0 ? "开始投放" : $"投放到 {available} 组音响";
@@ -79,14 +82,25 @@ public sealed partial class TheaterWindow
         Readiness.Text = !idle || preview is not null ? "" : SelectedEndpoint is null ? "先选择音源" :
             available == 0 ? "请添加可用音响并分配声道" : "";
         Readiness.Visibility = Readiness.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        UpdateChannelSignals();
+        RefreshDraft();
     }
 
     private void OnDiscoveryChanged(object? sender, DesktopSnapshot snapshot)
     {
         // The controller also publishes playback progress. Only rebind the list when a scan changes the topology.
-        if (snapshot.Scanning) return;
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (closing || snapshot.Revision < reservationRevision) return;
+            reservationRevision = snapshot.Revision;
+            var ordinary = snapshot.Speakers.Any(s => s.Selected);
+            if (reserved != snapshot.TheaterActive || HasOrdinaryCast != ordinary)
+            {
+                reserved = snapshot.TheaterActive;
+                HasOrdinaryCast = ordinary;
+                DashboardChanged?.Invoke();
+            }
+            if (snapshot.Scanning) return;
             if (closing || !dashboardReady || snapshot.Revision <= discoveryRevision || playback is not null || audition is not null) return;
             discoveryRevision = snapshot.Revision;
             var topology = snapshot.Speakers.Select(card => new SpeakerTopology(card.Id, card.Name, card.Online,

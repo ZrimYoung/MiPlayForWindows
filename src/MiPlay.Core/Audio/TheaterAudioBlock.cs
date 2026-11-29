@@ -136,12 +136,15 @@ public sealed class TheaterSurroundProcessor
         backCenter = resolved.GetValueOrDefault(TheaterChannel.BackCenter, -1);
         isCanonical71 = inputLayout.SequenceEqual(Layout);
 
+        addAmbience = gain > 0 && ShouldAddAmbience(channels, mode);
+    }
+
+    public static bool ShouldAddAmbience(IReadOnlyList<TheaterChannel> channels, TheaterSurroundMode mode)
+    {
         // Native 7.1 is a complete set of physical positions in any order, regardless of signal level.
-        var hasNative71Layout = channels.Count == Layout.Count && sourceIndices.All(index => index >= 0);
-        var hasStereoFronts = sourceIndices[FrontLeft] >= 0 && sourceIndices[FrontRight] >= 0;
-        addAmbience = gain > 0 && hasStereoFronts && (mode switch
+        return channels.Contains(TheaterChannel.FrontLeft) && channels.Contains(TheaterChannel.FrontRight) && (mode switch
         {
-            TheaterSurroundMode.Automatic => !hasNative71Layout,
+            TheaterSurroundMode.Automatic => channels.Count != Layout.Count || !Layout.All(channels.Contains),
             TheaterSurroundMode.StereoOnly => channels.Count == 2,
             TheaterSurroundMode.All => true,
             _ => false,

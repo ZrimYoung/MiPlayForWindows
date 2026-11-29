@@ -26,7 +26,6 @@
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <Button Content="音响同步" Click="OnSynchronizationClicked" />
-          <Button Content="家庭影院" Click="OnTheaterClicked" />
           <Button x:Name="SettingsButton" Click="OnSettingsClicked" AutomationProperties.Name="打开设置" ToolTipService.ToolTip="设置">
             <FontIcon Glyph="&#xE713;" FontSize="18" />
           </Button>
@@ -34,7 +33,7 @@
         </StackPanel>
       </Grid>
       <StackPanel Grid.Row="1" Spacing="5">
-        <ComboBox x:Name="AudioSourceCombo" Header="音频来源" HorizontalAlignment="Stretch"
+        <ComboBox x:Name="AudioSourceCombo" Header="普通投放音源" HorizontalAlignment="Stretch"
                   ItemsSource="{Binding AudioSources}" DisplayMemberPath="DisplayName"
                   SelectedItem="{Binding SelectedAudioSource, Mode=TwoWay}"
                   IsEnabled="{Binding CanChangeAudioSource}" DropDownOpened="OnAudioSourcesOpened"
@@ -53,6 +52,22 @@
       </Grid>
       <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Spacing="12">
+          <Border Padding="16" CornerRadius="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                  BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+            <Grid ColumnSpacing="12">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+              <StackPanel Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="家庭影院" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                <TextBlock x:Name="TheaterSummary" Text="设置音响布局" TextWrapping="Wrap" />
+                <TextBlock x:Name="TheaterSource" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                <TextBlock x:Name="TheaterNotice" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+              </StackPanel>
+              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                <Button x:Name="TheaterToggle" Content="布置影院" Click="OnTheaterToggle" HorizontalAlignment="Stretch" />
+                <HyperlinkButton x:Name="TheaterEdit" Content="编辑布局" Click="OnTheaterClicked" />
+              </StackPanel>
+            </Grid>
+          </Border>
           <Border Padding="24" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="12" Visibility="{Binding IsEmpty, Converter={StaticResource BooleanVisibility}}">
             <StackPanel Spacing="8">
               <TextBlock Text="等待音箱出现" Style="{StaticResource BodyStrongTextBlockStyle}" />

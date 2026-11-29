@@ -5,7 +5,7 @@
     <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
       <StackPanel Margin="24,20" Spacing="16" MaxWidth="1140">
-        <TextBlock Text="家庭影院" Style="{StaticResource TitleTextBlockStyle}" />
+        <TextBlock Text="影院布局" Style="{StaticResource TitleTextBlockStyle}" />
         <Expander x:Name="CaptureOptions" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
           <Expander.Header>
             <StackPanel Spacing="3">
@@ -19,18 +19,13 @@
                       SelectionChanged="OnEndpointChanged" />
             <TextBlock Text="把播放器输出到与此录音端配对的虚拟播放端。" TextWrapping="Wrap"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-            <Grid ColumnSpacing="16">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-              <ComboBox x:Name="CaptureFormat" Header="采集格式" HorizontalAlignment="Stretch" SelectedIndex="0"
-                        SelectionChanged="OnEndpointChanged">
-                <ComboBoxItem Content="跟随录音端格式" />
-                <ComboBoxItem Content="独占 5.1（后环绕）" />
-                <ComboBoxItem Content="独占 5.1（侧环绕）" />
-                <ComboBoxItem Content="独占 7.1" />
-              </ComboBox>
-              <Slider Grid.Column="1" x:Name="Strength" Header="环绕强度" Minimum="1" Maximum="100"
-                      Value="50" StepFrequency="1" IsEnabled="False" />
-            </Grid>
+            <ComboBox x:Name="CaptureFormat" Header="采集格式" HorizontalAlignment="Stretch" SelectedIndex="0"
+                      SelectionChanged="OnEndpointChanged">
+              <ComboBoxItem Content="跟随录音端格式" />
+              <ComboBoxItem Content="独占 5.1（后环绕）" />
+              <ComboBoxItem Content="独占 5.1（侧环绕）" />
+              <ComboBoxItem Content="独占 7.1" />
+            </ComboBox>
             <ComboBox x:Name="Mode" Header="声道处理" HorizontalAlignment="Stretch" SelectedIndex="0"
                       SelectionChanged="OnModeChanged">
               <ComboBoxItem Content="自动（对 7.1 不处理）" />
@@ -38,6 +33,7 @@
               <ComboBoxItem Content="仅处理立体声" />
               <ComboBoxItem Content="均处理" />
             </ComboBox>
+            <Slider x:Name="Strength" Header="环绕强度" Minimum="1" Maximum="100" Value="50" StepFrequency="1" />
             <Border Padding="14" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
               <StackPanel Spacing="6">
                 <TextBlock x:Name="InputFormat" Text="等待录音端信号" Style="{StaticResource BodyStrongTextBlockStyle}" />
@@ -75,10 +71,12 @@
         <Button x:Name="Start" Style="{StaticResource AccentButtonStyle}" Content="开始投放" Click="OnStart" />
         <Button x:Name="Stop" Content="停止" Click="OnStop" IsEnabled="False" />
         <Button x:Name="Calibration" Content="音响同步" Click="OnCalibration" />
-        <Button x:Name="Save" Content="保存配置" Click="OnSave" />
+        <Button x:Name="Save" Content="应用布局" Click="OnSave" Visibility="Collapsed" />
+        <Button x:Name="Revert" Content="撤销更改" Click="OnRevert" Visibility="Collapsed" />
       </StackPanel>
       <TextBlock x:Name="Readiness" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"
                  Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+      <TextBlock x:Name="Coverage" TextWrapping="Wrap" Visibility="Collapsed" />
       <TextBlock x:Name="Status" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
       <InfoBar x:Name="Error" IsOpen="False" IsClosable="True" Severity="Error" />
     </StackPanel>

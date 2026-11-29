@@ -16,6 +16,8 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
 
     private readonly Marker[] markers;
     private readonly Style mappedStyle;
+    internal Action<TheaterChannel>? EditChannel { get; set; }
+    private bool canEdit = true;
 
     public TheaterSpeakerLayoutView()
     {
@@ -58,11 +60,11 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
             if (marker.Matches.SequenceEqual(matching) && marker.HasStatus) continue;
             marker.Matches = matching.ToArray();
             marker.HasStatus = true;
-            UpdateMarker(marker);
+            UpdateMarker(marker, assignmentsChanged: true);
         }
     }
 
-    private static Marker CreateMarker(Button button, TheaterChannel channel, string caption, string name, string code)
+    private Marker CreateMarker(Button button, TheaterChannel channel, string caption, string name, string code)
     {
         var detail = new TextBlock { Text = code, FontSize = 10, Opacity = .82,
             HorizontalAlignment = HorizontalAlignment.Center };
@@ -79,26 +81,59 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
         button.Flyout = flyout;
         var header = $"{name} · {code}";
         var marker = new Marker(button, detail, flyout, channel, header, code);
+        marker.Edit.Click += (_, _) =>
+        {
+            flyout.Hide();
+            if (canEdit) EditChannel?.Invoke(channel);
+        };
         AutomationProperties.SetName(button, header);
         return marker;
     }
 
-    private void UpdateMarker(Marker marker)
+    private void UpdateMarker(Marker marker, bool assignmentsChanged = false)
     {
         var anyAvailable = marker.Matches.Any(match => match.LeftOnline == true || match.RightOnline == true);
         marker.Button.Style = anyAvailable ? mappedStyle : null;
-        marker.Detail.Text = !anyAvailable && marker.Matches.Length > 0 ? "离线" : marker.Code;
+        marker.Detail.Text = marker.Audition ? "试听中" : marker.Signal == true ? "有信号" :
+            !anyAvailable && marker.Matches.Length > 0 ? "离线" : marker.Code;
+        marker.SignalText.Text = marker.Audition ? "正在试听这一侧音响" : marker.Signal switch
+        {
+            true => "分配前有信号", false => "分配前暂无信号", _ => "尚无实时信号数据"
+        };
 
         const int tooltipLimit = 3;
         var summary = marker.Matches.Length == 0 ? Unassigned : string.Join("\n", marker.Matches.Take(tooltipLimit)
             .Select(match => $"{match.Name} · {DescribeSides(match)}"));
         if (marker.Matches.Length > tooltipLimit) summary += $"\n另有 {marker.Matches.Length - tooltipLimit} 个输出";
-        summary += "\n点按查看详情";
+        summary += "\n" + marker.SignalText.Text;
         ToolTipService.SetToolTip(marker.Button, new TextBlock { Text = $"{marker.Header}\n{summary}",
             MaxWidth = 280, TextWrapping = TextWrapping.Wrap });
         AutomationProperties.SetHelpText(marker.Button, summary);
         // Populate the flyout before WinUI opens it, including the unassigned state.
-        FillFlyout(marker);
+        if (assignmentsChanged) FillFlyout(marker);
+    }
+
+    internal void SetSignals(IReadOnlyList<float>? peaks, bool editable)
+    {
+        canEdit = editable;
+        foreach (var marker in markers)
+        {
+            marker.Edit.IsEnabled = editable;
+            var index = (int)marker.Channel;
+            bool? signal = peaks is not null && index < peaks.Count ? peaks[index] > .0001f : null;
+            if (marker.Signal == signal) continue;
+            marker.Signal = signal;
+            UpdateMarker(marker);
+        }
+    }
+
+    internal void SetAudition(IReadOnlyList<TheaterChannel> channels)
+    {
+        foreach (var marker in markers)
+        {
+            marker.Audition = channels.Contains(marker.Channel);
+            UpdateMarker(marker);
+        }
     }
 
     private static void FillFlyout(Marker marker)
@@ -117,7 +152,9 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
         var header = new TextBlock { Text = marker.Header, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
         var scroll = new ScrollViewer { Content = body, MaxHeight = 236, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-        marker.Flyout.Content = new StackPanel { Spacing = 10, MinWidth = 160, MaxWidth = 280, Children = { header, scroll } };
+        if (marker.Flyout.Content is StackPanel previous) previous.Children.Clear();
+        marker.Flyout.Content = new StackPanel { Spacing = 10, MinWidth = 160, MaxWidth = 280,
+            Children = { header, marker.SignalText, scroll, marker.Edit } };
     }
 
     private static string DescribeSides(Match match)
@@ -151,5 +188,9 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
     {
         internal Match[] Matches { get; set; } = [];
         internal bool HasStatus { get; set; }
+        internal bool? Signal { get; set; }
+        internal bool Audition { get; set; }
+        internal TextBlock SignalText { get; } = new();
+        internal Button Edit { get; } = new() { Content = "分配音响" };
     }
 }

@@ -116,7 +116,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
         get
         {
             var count = Items.Sum(i => i.SelectedMemberCount);
-            return count > 0 ? $"正在投放到 {count} 台音箱" : "选择音箱，开始投放";
+            return CinemaPlaying ? "正在使用家庭影院" : count > 0 ? $"正在投放到 {count} 台音箱" : "选择音箱，开始投放";
         }
     }
 
@@ -168,6 +168,19 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
     }
 
     internal Func<Task>? StopTheater { get; set; }
+    internal Func<Task<bool>>? LeaveCinema { get; set; }
+    internal bool CinemaPlaying { get; private set; }
+    internal bool ReservedForSynchronization => theaterActive && !CinemaPlaying;
+    internal HashSet<string> CinemaDevices { get; private set; } = [];
+    internal void UpdateCinemaState(bool playing, IEnumerable<string> devices)
+    {
+        if (playing == CinemaPlaying && CinemaDevices.SetEquals(devices)) return;
+        CinemaPlaying = playing;
+        CinemaDevices = devices.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Notify(nameof(StatusText));
+        foreach (var item in Items) item.RefreshPlaybackAction();
+    }
+    internal Task StopOrdinaryAsync() => controller.StopAllAsync();
     public Task StopAsync() => RunAsync(async () =>
     {
         try { if (StopTheater is { } stop) await stop(); }
@@ -225,6 +238,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
 
         var wasEmpty = IsEmpty;
         var previousStatus = StatusText;
+        var reservationChanged = theaterActive != snapshot.TheaterActive;
         theaterActive = snapshot.TheaterActive;
         var grouped = new List<(string Key, SpeakerCard[] Cards)>();
         var seenGroups = new HashSet<string>(StringComparer.Ordinal);
@@ -245,6 +259,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
             var item = Items.FirstOrDefault(i => i.Key == key);
             if (item is null) { item = new(this, controller, key); Items.Add(item); }
             item.Update(cards);
+            if (reservationChanged) item.RefreshPlaybackAction();
         }
         if (wasEmpty != IsEmpty) Notify(nameof(IsEmpty));
         if (previousStatus != StatusText) Notify(nameof(StatusText));
@@ -347,18 +362,20 @@ public sealed class SpeakerItemViewModel : ObservableModel, IAsyncDisposable
     private bool CompleteGroup => cards.Length == 2 && cards.Any(c => c.Channel == "left") && cards.Any(c => c.Channel == "right");
     private bool AllAvailable => IsGroup ? CompleteGroup && cards.All(c => c.Online) : Online;
     public bool HasMissingMembers => IsGroup && (!AllAvailable || (Selected && cards.Any(c => !c.Selected)));
-    public bool CanToggle => !disposed && (Selected || AllAvailable);
+    public bool CanToggle => !disposed && !owner.ReservedForSynchronization && (Selected || AllAvailable);
     public bool CanRecover => !disposed && IsGroup && Selected && AllAvailable && cards.Any(c => !c.Selected);
     public bool HasControls => Selected;
     public bool CanAdjustVolume => !disposed && cards.Any(c => c.Selected && c.State == "Casting");
     public bool CanAdjustDelay => !disposed && cards.Length > 0;
     public bool IsError => cards.Any(c => c.State == "Error");
-    public string SelectionLabel => Selected ? "停止投放" : AllAvailable ? "开始投放" : "等待音箱上线";
+    public string SelectionLabel => Selected ? "停止投放" : !AllAvailable ? "等待音箱上线" :
+        owner.CinemaPlaying ? "切换为单独投放" : "开始投放";
     public string StateText
     {
         get
         {
             if (cards.Length == 0) return "等待发现音箱";
+            if (owner.CinemaPlaying && owner.CinemaDevices.Contains(Key)) return "家庭影院使用中";
             if (Selected)
             {
                 if (IsGroup && HasMissingMembers) return "部分成员正在投放 · 等待补连";
@@ -406,9 +423,18 @@ public sealed class SpeakerItemViewModel : ObservableModel, IAsyncDisposable
     public ICommand BalancedCommand { get; }
     public ICommand StableCommand { get; }
 
-    private Task SelectAsync(bool selected) => IsGroup
-        ? controller.SetGroupSelectedAsync(GroupId, selected)
-        : controller.SetSelectedAsync(cards[0].Id, selected);
+    internal void RefreshPlaybackAction()
+    {
+        Notify(nameof(CanToggle)); Notify(nameof(SelectionLabel)); Notify(nameof(StateText));
+        toggleCommand.Refresh();
+    }
+
+    private async Task SelectAsync(bool selected)
+    {
+        if (selected && owner.CinemaPlaying && (owner.LeaveCinema is null || !await owner.LeaveCinema())) return;
+        if (IsGroup) await controller.SetGroupSelectedAsync(GroupId, selected);
+        else await controller.SetSelectedAsync(cards[0].Id, selected);
+    }
 
     internal void Update(SpeakerCard[] next)
     {

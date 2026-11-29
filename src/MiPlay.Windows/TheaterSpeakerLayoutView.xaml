@@ -82,7 +82,7 @@
 
       <TextBlock Grid.Row="2" FontSize="11" TextWrapping="Wrap"
                  Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                 Text="悬停或点按声道查看输出。低频位置仅作示意。" />
+                 Text="点选位置分配音响。悬停可查看信号与输出。低频位置仅作示意。" />
     </Grid>
   </Border>
 </UserControl>
