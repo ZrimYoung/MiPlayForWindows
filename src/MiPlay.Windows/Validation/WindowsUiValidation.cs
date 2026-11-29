@@ -51,7 +51,17 @@ internal static class WindowsUiValidation
             await Until(() => window.RootElement.IsLoaded && window.RootElement.ActualWidth > 0);
             window.RootElement.UpdateLayout();
             var cinemaAction = (Button)window.RootElement.FindName("TheaterToggle");
-            Check(cinemaAction.Content is "布置影院" && !controller.Snapshot.TheaterActive, "首页影院卡片提供首次布置且不启动采集");
+            var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
+            var ordinaryOutputs = (ScrollViewer)window.RootElement.FindName("OrdinaryOutputs");
+            var cinemaPane = (ScrollViewer)window.RootElement.FindName("CinemaPane");
+            Check(modes.SelectedItem == modes.Items[0] && ordinaryOutputs.Visibility == Visibility.Visible &&
+                cinemaPane.Visibility == Visibility.Collapsed && !Find<Button>(ordinaryOutputs).Contains(cinemaAction),
+                "普通模式的播放目标只列音响，影院属于独立模式");
+            modes.SelectedItem = modes.Items[1];
+            Check(cinemaPane.Visibility == Visibility.Visible && ordinaryOutputs.Visibility == Visibility.Collapsed &&
+                cinemaAction.Content is "布置影院" && !controller.Snapshot.TheaterActive && Sessions.Count == 0,
+                "空布局可从影院模式开始布置，选择模式不会启动投放");
+            modes.SelectedItem = modes.Items[0];
             Check(vm.Items.Count(i => i.IsGroup) == 1, "原生组合合并为一行，单台音箱单独显示");
             Check(!controller.Snapshot.Speakers.Any(c => c.Selected), "启动不自动投放");
             await Until(() => Find<Button>(window.RootElement).Any(b => b.Name == "SpeakerToggle" && b.DataContext is SpeakerItemViewModel { IsGroup: true }));
@@ -62,6 +72,10 @@ internal static class WindowsUiValidation
             await Until(() => vm.Items.First(i => i.IsGroup).HasControls);
             window.RootElement.UpdateLayout();
             Check(Sessions.All(s => s.Request is not null), "选择组合启动两个模拟会话");
+            modes.SelectedItem = modes.Items[1];
+            Check(controller.Snapshot.Speakers.Count(c => c.Selected) == 2 && !controller.Snapshot.TheaterActive &&
+                !Sessions.Any(s => s.Disposed), "在普通投放中查看影院，保留原会话");
+            modes.SelectedItem = modes.Items[0];
             var source = (ComboBox)window.RootElement.FindName("AudioSourceCombo");
             Check(!source.IsEnabled && Sessions.All(s => s.Request?.Selection is CaptureSelection.SystemMix),
                 "默认投放系统声音，投放期间锁定音频来源");
@@ -313,7 +327,7 @@ internal static class WindowsUiValidation
                 Check(inputEndpoint.IsEnabled && theaterFormat.IsEnabled, "从影院打开通用同步会先释放输入检测");
                 await syncWindow.CloseAsync();
                 await Until(() => calibration.IsEnabled);
-                await ValidateCinemaCardAsync(window, theater, vm, pairChoice.Key!, cinemaAction);
+                await ValidateCinemaModeAsync(window, theater, vm, pairChoice.Key!, cinemaAction);
             }
             finally
             {
@@ -480,7 +494,7 @@ internal static class WindowsUiValidation
         theater.ShowAndActivate();
     }
 
-    private static async Task ValidateCinemaCardAsync(MainWindow window, TheaterWindow theater, WindowsViewModel vm,
+    private static async Task ValidateCinemaModeAsync(MainWindow window, TheaterWindow theater, WindowsViewModel vm,
         string pairKey, Button card)
     {
         static void Click(Button b) => ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)
@@ -529,6 +543,11 @@ internal static class WindowsUiValidation
         };
         theater.AppWindow.Hide();
         window.ShowAndActivate();
+        var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
+        modes.SelectedItem = modes.Items[1];
+        var outputs = (ItemsControl)window.RootElement.FindName("TheaterOutputs");
+        Check(outputs.Items.OfType<CinemaOutputRow>().Any(r => r.Name == "客厅立体声" && r.Roles.Contains("环绕")),
+            "影院模式单独列出已布置的音响及其角色");
         Click(card);
         var notice = (TextBlock)window.RootElement.FindName("TheaterNotice");
         await Until(() => theater.Casting && publishReading is not null && card.IsEnabled);
@@ -540,12 +559,17 @@ internal static class WindowsUiValidation
         Check(!theater.AppWindow.IsVisible && card.Content is "停止影院" && Details("LowFrequency").Contains("有信号") &&
             vm.Items.First(i => i.IsGroup).StateText == "家庭影院使用中", "主界面一键启动影院并显示活动设备与未分配的实测声道");
         dialogRoot = window.RootElement.XamlRoot;
+        var sessionCount = Sessions.Count;
+        modes.SelectedItem = modes.Items[0];
+        Check(theater.Casting && Sessions.Count == sessionCount &&
+            ((FrameworkElement)window.RootElement.FindName("OrdinaryOutputs")).Visibility == Visibility.Visible,
+            "影院投放中切回普通页面仍保持整组播放");
         vm.Items.First(i => i.IsGroup).ToggleCommand.Execute(null);
         await Until(() => InPopups<Button>().Any(b => b.Name == "CloseButton" && b.Content is "取消"));
         Click(InPopups<Button>().Single(b => b.Name == "CloseButton" && b.Content is "取消"));
         await Until(() => card.IsEnabled);
-        Check(theater.Casting && ((FrameworkElement)window.RootElement.FindName("OrdinarySourcePane")).Visibility == Visibility.Collapsed,
-            "取消单独投放保留影院会话，主界面只展示当前影院音源");
+        Check(theater.Casting && modes.SelectedItem == modes.Items[0], "取消单独投放保留影院会话及正在浏览的页面");
+        modes.SelectedItem = modes.Items[1];
 
         // Exercise the real tray panel command while the dialog's owner is hidden.
         // A direct call on the visible main window cannot catch an invisible confirmation.
@@ -572,11 +596,12 @@ internal static class WindowsUiValidation
         quick.AppWindow.Hide();
 
         window.RootElement.UpdateLayout();
-        await SaveImageAsync(window.RootElement, Path.Combine(Path.GetDirectoryName(Program.ValidationReport!)!, "cinema-card.png"));
+        await SaveImageAsync(window.RootElement, Path.Combine(Path.GetDirectoryName(Program.ValidationReport!)!, "cinema-mode.png"));
         Click(card);
         await Until(() => !theater.Casting && card.IsEnabled && !notice.Text.Contains("有信号但未分配"));
-        Check(card.Content is "开始投放" && !Details("LowFrequency").Contains("分配前有信号"),
-            "主界面停止影院并清除实时信号提示");
+        Check(card.Content is "开始投放" && !Details("LowFrequency").Contains("分配前有信号") &&
+            modes.SelectedItem == modes.Items[1], "停止影院后保留影院页面并清除实时信号提示");
+        modes.SelectedItem = modes.Items[0];
         theater.ShowAndActivate();
     }
 

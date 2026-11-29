@@ -20,11 +20,12 @@
         <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" />
       </Grid.RowDefinitions>
-      <Grid ColumnSpacing="20">
+      <Grid ColumnSpacing="20" RowSpacing="8">
+        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
         <StackPanel Spacing="5">
           <TextBlock Text="声音投放" Style="{StaticResource TitleTextBlockStyle}" />
-          <TextBlock Text="{Binding StatusText}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+          <TextBlock x:Name="PlaybackStatus" Text="{Binding StatusText}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <Button Content="音响同步" Click="OnSynchronizationClicked" />
@@ -33,6 +34,10 @@
           </Button>
           <Button x:Name="StopAllButton" Command="{Binding StopCommand}" Content="全部停止" AutomationProperties.Name="停止全部音箱投放" />
         </StackPanel>
+        <SelectorBar x:Name="ModeSelector" Grid.Row="1" Grid.ColumnSpan="2" AutomationProperties.Name="投放模式">
+          <SelectorBarItem x:Name="OrdinaryMode" Text="普通投放" />
+          <SelectorBarItem x:Name="CinemaMode" Text="家庭影院" />
+        </SelectorBar>
       </Grid>
       <local:NowPlayingCard x:Name="MediaCard" Grid.Row="1" />
       <StackPanel x:Name="OrdinarySourcePane" Grid.Row="2" Spacing="5">
@@ -44,7 +49,7 @@
         <TextBlock Text="{Binding AudioSourceHint}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
       </StackPanel>
-      <Grid Grid.Row="3" ColumnSpacing="16">
+      <Grid x:Name="OrdinaryHeading" Grid.Row="3" ColumnSpacing="16">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
         <StackPanel Spacing="5">
           <TextBlock Text="播放到" Style="{StaticResource SubtitleTextBlockStyle}" />
@@ -53,25 +58,8 @@
         <ProgressRing Grid.Column="1" IsActive="{Binding Scanning}" Width="20" Height="20" VerticalAlignment="Center" AutomationProperties.Name="正在查找音箱" />
         <Button x:Name="RefreshButton" Grid.Column="2" Command="{Binding RefreshCommand}" VerticalAlignment="Center" Content="重新扫描" AutomationProperties.Name="重新扫描音箱" />
       </Grid>
-      <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <ScrollViewer x:Name="OrdinaryOutputs" Grid.Row="4" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Spacing="12">
-          <Border Padding="16" CornerRadius="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                  BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
-            <Grid ColumnSpacing="12">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-              <SymbolIcon Symbol="SlideShow" VerticalAlignment="Top" Margin="0,4,0,0" />
-              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
-                <TextBlock Text="家庭影院" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                <TextBlock x:Name="TheaterSummary" Text="设置音响布局" TextWrapping="Wrap" />
-                <TextBlock x:Name="TheaterSource" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                <TextBlock x:Name="TheaterNotice" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
-              </StackPanel>
-              <StackPanel Grid.Column="2" Spacing="4" VerticalAlignment="Center">
-                <Button x:Name="TheaterToggle" Content="布置影院" Click="OnTheaterToggle" HorizontalAlignment="Stretch" />
-                <HyperlinkButton x:Name="TheaterEdit" Content="编辑布局" Click="OnTheaterClicked" />
-              </StackPanel>
-            </Grid>
-          </Border>
           <Border Padding="24" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="12" Visibility="{Binding IsEmpty, Converter={StaticResource BooleanVisibility}}">
             <StackPanel Spacing="8">
               <TextBlock Text="等待音箱出现" Style="{StaticResource BodyStrongTextBlockStyle}" />
@@ -118,6 +106,36 @@
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+        </StackPanel>
+      </ScrollViewer>
+      <ScrollViewer x:Name="CinemaPane" Grid.Row="2" Grid.RowSpan="3" Visibility="Collapsed"
+                    VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Spacing="14">
+          <StackPanel Spacing="4">
+            <TextBlock Text="影院音源" Style="{StaticResource BodyStrongTextBlockStyle}" />
+            <TextBlock x:Name="TheaterSource" TextWrapping="Wrap" />
+          </StackPanel>
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <TextBlock Text="音响布局" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+            <Button x:Name="TheaterEdit" Grid.Column="1" Content="编辑布局" Click="OnTheaterClicked" />
+          </Grid>
+          <TextBlock x:Name="EmptyLayout" Text="尚未布置音响" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          <ItemsControl x:Name="TheaterOutputs">
+            <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="6" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="local:CinemaOutputRow">
+                <Border Padding="14,10" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="{x:Bind Name}" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
+                    <TextBlock Text="{x:Bind Roles}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <TextBlock x:Name="TheaterNotice" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+          <Button x:Name="TheaterToggle" Content="布置影院" Click="OnTheaterToggle" Style="{StaticResource AccentButtonStyle}" />
         </StackPanel>
       </ScrollViewer>
       <StackPanel Grid.Row="5" Spacing="12">

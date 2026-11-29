@@ -29,6 +29,9 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         this.viewModel = viewModel; this.application = application;
+        ModeSelector.SelectedItem = OrdinaryMode;
+        ModeSelector.SelectionChanged += (_, _) => UpdateModePanels();
+        UpdateModePanels();
         viewModel.LeaveCinema = LeaveCinemaAsync;
         Root.DataContext = viewModel;
         viewModel.PropertyChanged += OnViewModelPropertyChanged;
