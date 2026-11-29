@@ -78,9 +78,9 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
         button.Content = new StackPanel { Spacing = 0, Children = { title, detail } };
         var flyout = new Flyout { Placement = FlyoutPlacementMode.Auto };
         button.Flyout = flyout;
+        button.Loaded += (_, _) => flyout.XamlRoot = button.XamlRoot;
         var header = $"{name} · {code}";
         var marker = new Marker(button, detail, flyout, channel, header, code);
-        flyout.Opening += (_, _) => FillFlyout(marker);
         AutomationProperties.SetName(button, header);
         return marker;
     }
@@ -99,7 +99,8 @@ public sealed partial class TheaterSpeakerLayoutView : UserControl
         ToolTipService.SetToolTip(marker.Button, new TextBlock { Text = $"{marker.Header}\n{summary}",
             MaxWidth = 280, TextWrapping = TextWrapping.Wrap });
         AutomationProperties.SetHelpText(marker.Button, summary);
-        if (marker.Flyout.IsOpen) FillFlyout(marker);
+        // Populate the flyout before WinUI opens it, including the unassigned state.
+        FillFlyout(marker);
     }
 
     private static void FillFlyout(Marker marker)

@@ -195,6 +195,8 @@ internal static class WindowsUiValidation
             rowSettings.IsChecked = false;
             var backLeft = (Button)layout.FindName("BackLeft");
             var routeFlyout = (Flyout)backLeft.Flyout;
+            theater.RootElement.UpdateLayout();
+            await Until(() => backLeft.IsLoaded && backLeft.ActualWidth > 0);
             routeFlyout.ShowAt(backLeft);
             await Until(() => routeFlyout.IsOpen && routeFlyout.Content is FrameworkElement { IsLoaded: true });
             Check(Find<TextBlock>((FrameworkElement)routeFlyout.Content).Any(label => label.Text.Contains("客厅左")),
