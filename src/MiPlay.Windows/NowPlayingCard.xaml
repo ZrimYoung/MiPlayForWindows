@@ -5,7 +5,8 @@
           BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
     <Grid ColumnSpacing="16" RowSpacing="8">
       <Grid.ColumnDefinitions><ColumnDefinition Width="96" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-      <Grid Width="96" Height="96" VerticalAlignment="Top" Background="{ThemeResource ControlAltFillColorSecondaryBrush}" CornerRadius="8">
+      <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+      <Grid x:Name="ArtworkBox" Width="96" Height="96" VerticalAlignment="Top" Background="{ThemeResource ControlAltFillColorSecondaryBrush}" CornerRadius="8">
         <FontIcon Glyph="&#xE8D6;" FontSize="30" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         <Image Source="{Binding Artwork}" Stretch="UniformToFill" AutomationProperties.Name="专辑封面" />
       </Grid>
