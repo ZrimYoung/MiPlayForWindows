@@ -10,7 +10,8 @@ public sealed partial class WindowsViewModel
     private static readonly AudioSourceItem FollowSystemOutput = new("", "跟随系统默认输出");
     private AudioSourceItem selectedDirectOutputDevice = FollowSystemOutput;
     private AudioSourceItem? savedFixedOutputDevice;
-    private bool refreshingDirectOutputDevices, canEditChannelRoutes;
+    private IReadOnlyList<AudioSourceItem> availableDirectOutputDevices = [];
+    private bool refreshingDirectOutputDevices, updatingDirectOutputChoices, canEditChannelRoutes;
 
     public ObservableCollection<AudioSourceItem> DirectOutputDevices { get; } = [FollowSystemOutput];
     public ObservableCollection<IndependentChannelRouteItem> IndependentChannelRoutes { get; } = [];
@@ -18,14 +19,15 @@ public sealed partial class WindowsViewModel
     public bool CanEditChannelRoutes => canEditChannelRoutes;
     public string DirectOutputHint => savedFixedOutputDevice is null
         ? "系统声音跟随 Windows 默认播放设备。选择单个应用时，直接捕获该应用的声音。"
-        : $"系统声音固定采集“{savedFixedOutputDevice.DisplayName}”；设备断开时会提示，不会自动改用其它输出。单应用音源优先于此设置。";
+        : $"系统声音固定采集“{selectedDirectOutputDevice.DisplayName}”；设备断开时会提示，不会自动改用其它输出。单应用音源优先于此设置。";
 
     public AudioSourceItem SelectedDirectOutputDevice
     {
         get => selectedDirectOutputDevice;
         set
         {
-            if (value is null || !CanChooseDirectOutput || value == selectedDirectOutputDevice) return;
+            if (value is null || !CanChooseDirectOutput || updatingDirectOutputChoices ||
+                SameEndpoint(value.Id, selectedDirectOutputDevice.Id)) return;
             try { controller.SetFixedOutputDevice(value.Id.Length == 0 ? null : value); }
             catch (Exception exception) { ErrorText = exception.Message; Notify(); }
         }
@@ -40,16 +42,18 @@ public sealed partial class WindowsViewModel
         {
             var outputs = await Task.Run(controller.GetDirectOutputDevices);
             if (disposed) return;
-            DirectOutputDevices.Clear();
-            DirectOutputDevices.Add(FollowSystemOutput);
-            foreach (var output in outputs) DirectOutputDevices.Add(output);
+            availableDirectOutputDevices = outputs;
             UpdateDirectOutputSelection();
         }
         catch (Exception exception) { if (!disposed) ErrorText = $"无法读取电脑输出设备：{exception.Message}"; }
         finally
         {
             refreshingDirectOutputDevices = false;
-            if (!disposed) Notify(nameof(CanChooseDirectOutput));
+            if (!disposed)
+            {
+                Notify(nameof(CanChooseDirectOutput));
+                Notify(nameof(DirectOutputHint));
+            }
         }
     }
 
@@ -80,14 +84,47 @@ public sealed partial class WindowsViewModel
 
     private void UpdateDirectOutputSelection()
     {
-        var selected = FollowSystemOutput;
-        if (savedFixedOutputDevice is { } output)
+        updatingDirectOutputChoices = true;
+        try
         {
-            selected = DirectOutputDevices.FirstOrDefault(item => string.Equals(item.Id, output.Id, StringComparison.OrdinalIgnoreCase))
-                ?? new(output.Id, $"{output.DisplayName}（未连接）");
-            if (!DirectOutputDevices.Contains(selected)) DirectOutputDevices.Add(selected);
+            var choices = new List<AudioSourceItem> { FollowSystemOutput };
+            choices.AddRange(availableDirectOutputDevices);
+            if (savedFixedOutputDevice is { } output && !choices.Any(item => SameEndpoint(item.Id, output.Id)))
+            {
+                var name = DirectOutputDevices.FirstOrDefault(item => SameEndpoint(item.Id, output.Id))?.DisplayName ?? output.DisplayName;
+                choices.Add(new(output.Id, name.EndsWith("（未连接）", StringComparison.Ordinal) ? name : $"{name}（未连接）"));
+            }
+
+            // Keep the collection and unchanged device objects alive. Clearing the
+            // list clears ComboBox.SelectedItem even when our selected value is equal.
+            var desired = choices.DistinctBy(item => item.Id, StringComparer.OrdinalIgnoreCase).Select(incoming =>
+            {
+                var existing = DirectOutputDevices.FirstOrDefault(item => SameEndpoint(item.Id, incoming.Id));
+                return existing is not null && existing.DisplayName == incoming.DisplayName &&
+                    existing.ProcessId == incoming.ProcessId && existing.ProcessStartedAt == incoming.ProcessStartedAt
+                    ? existing : incoming;
+            }).ToArray();
+            for (var index = 0; index < desired.Length; index++)
+            {
+                var previousIndex = -1;
+                for (var candidate = index; candidate < DirectOutputDevices.Count; candidate++)
+                    if (SameEndpoint(DirectOutputDevices[candidate].Id, desired[index].Id))
+                    { previousIndex = candidate; break; }
+                if (previousIndex < 0) DirectOutputDevices.Insert(index, desired[index]);
+                else
+                {
+                    if (previousIndex != index) DirectOutputDevices.Move(previousIndex, index);
+                    if (!ReferenceEquals(DirectOutputDevices[index], desired[index]))
+                        DirectOutputDevices[index] = desired[index];
+                }
+            }
+            while (DirectOutputDevices.Count > desired.Length) DirectOutputDevices.RemoveAt(DirectOutputDevices.Count - 1);
+            selectedDirectOutputDevice = DirectOutputDevices.First(item => SameEndpoint(item.Id, savedFixedOutputDevice?.Id ?? ""));
+            // Renames/reconnections can replace the selected object. Always rebind
+            // to the actual list item, while suppressing two-way binding writes.
+            Notify(nameof(SelectedDirectOutputDevice));
         }
-        Set(ref selectedDirectOutputDevice, selected, nameof(SelectedDirectOutputDevice));
+        finally { updatingDirectOutputChoices = false; }
     }
 
     internal Task SetIndependentChannelRouteAsync(string id, AudioChannelRoute route) =>

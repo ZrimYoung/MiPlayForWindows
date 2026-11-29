@@ -143,6 +143,25 @@ internal static class WindowsUiValidation
                 "切换选项草稿不会改变已保存的采集方式");
             var virtualEndpoint = (ComboBox)routeSettings.RootElement.FindName("VirtualAudioRouteEndpointCombo");
             virtualEndpoint.SelectedItem = vm.VirtualRouteEndpoints.Single(device => device.Id == "virtual-test");
+            var monitorEndpoint = (ComboBox)routeSettings.RootElement.FindName("MonitorAudioRouteEndpointCombo");
+            monitorEndpoint.SelectedItem = vm.MonitorRouteEndpoints.Single(device => device.Id == "test");
+            await vm.RefreshAudioRouteEndpointsAsync();
+            await Task.Delay(80);
+            Check(virtualEndpoint.SelectedItem is AudioSourceItem { Id: "virtual-test" } &&
+                monitorEndpoint.SelectedItem is AudioSourceItem { Id: "test" } &&
+                controller.Snapshot.AudioRoute.Mode == DesktopAudioRouteMode.Direct,
+                "刷新保留虚拟设备和电脑监听草稿，控件不变空且不提前保存");
+            audio!.VirtualOutputPresent = false;
+            await vm.RefreshAudioRouteEndpointsAsync();
+            await Task.Delay(80);
+            Check(virtualEndpoint.SelectedItem is AudioSourceItem { Id: "virtual-test", DisplayName: var missingName } &&
+                missingName.Contains("未连接"), "设备暂时断开后仍显示已选虚拟端点，不丢失草稿");
+            audio.VirtualOutputPresent = true;
+            audio.VirtualOutputName = "模拟虚拟声卡（更名）";
+            await vm.RefreshAudioRouteEndpointsAsync();
+            await Task.Delay(80);
+            Check(virtualEndpoint.SelectedItem is AudioSourceItem { Id: "virtual-test", DisplayName: "模拟虚拟声卡（更名）" } &&
+                monitorEndpoint.SelectedItem is AudioSourceItem { Id: "test" }, "虚拟设备重连和改名后按ID恢复，电脑监听保持选择");
             var saveRoute = (Button)routeSettings.RootElement.FindName("SaveAudioRouteButton");
             await Until(() => saveRoute.Command.CanExecute(null));
             saveRoute.Command.Execute(null);
@@ -398,6 +417,22 @@ internal static class WindowsUiValidation
         output.SelectedItem = vm.DirectOutputDevices.First(o => o.Id == "test");
         await Until(() => controller.Snapshot.FixedOutputDevice?.Id == "test");
         Check(controller.Snapshot.AudioSource is null, "固定输出选择已接入真实控件并保存为系统音源");
+        for (var refresh = 0; refresh < 2; refresh++)
+        {
+            await vm.RefreshDirectOutputDevicesAsync();
+            await Task.Delay(80);
+            Check(output.SelectedItem is AudioSourceItem { Id: "test" } && controller.Snapshot.FixedOutputDevice?.Id == "test",
+                "刷新普通播放设备后选中项和持久化设备均保留：" + (refresh + 1));
+        }
+        audio!.DefaultOutputPresent = false;
+        await vm.RefreshDirectOutputDevicesAsync();
+        await Task.Delay(80);
+        Check(output.SelectedItem is AudioSourceItem { Id: "test", DisplayName: var missingOutput } && missingOutput.Contains("未连接") &&
+            controller.Snapshot.FixedOutputDevice?.Id == "test", "普通设备断开仍保留已选ID，不自动改用默认输出");
+        audio.DefaultOutputPresent = true;
+        await vm.RefreshDirectOutputDevicesAsync();
+        await Task.Delay(80);
+        Check(output.SelectedItem is AudioSourceItem { Id: "test", DisplayName: "测试输出" }, "普通设备重连后恢复真实名称与选择");
         output.SelectedItem = vm.DirectOutputDevices.First(o => o.Id == "");
         await Until(() => controller.Snapshot.FixedOutputDevice is null);
         settings.SelectCategory("Routing");
@@ -661,11 +696,15 @@ internal static class WindowsUiValidation
     private sealed class NoAudioPlatform : IDesktopAudioPlatform
     {
         public int CaptureCalls;
+        public bool DefaultOutputPresent = true, VirtualOutputPresent = true;
+        public string VirtualOutputName = "模拟虚拟声卡";
         public bool SupportsLocalMute => true;
         public bool SupportsVirtualAudioRoute => true;
         public event EventHandler? Suspending { add { } remove { } }
         public AudioSourceItem GetDefaultOutputDevice() => new("test", "测试输出");
-        public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [GetDefaultOutputDevice(), new("virtual-test", "模拟虚拟声卡")];
+        public IReadOnlyList<AudioSourceItem> GetOutputDevices() =>
+            [..(DefaultOutputPresent ? new[] { GetDefaultOutputDevice() } : []),
+             ..(VirtualOutputPresent ? new[] { new AudioSourceItem("virtual-test", VirtualOutputName) } : [])];
         public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [new("42", "模拟播放器", 42)];
         public IAudioCaptureSource CreateCapture(CaptureSelection selection)
         { CaptureCalls++; throw new InvalidOperationException("UI validation must never capture audio."); }
