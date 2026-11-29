@@ -107,7 +107,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         IAacEncoderFactory? encoderFactory = null,
         bool drainBeforeMediaReady = false,
         bool disposeWhenEmpty = true,
-        int audioBitRate = MiPlayProtocolConstants.AacBitRate)
+        int audioBitRate = MiPlayProtocolConstants.AacBitRate,
+        int? startupParticipantCount = null)
     {
         if (participantCount is < 1 or > 63)
         {
@@ -119,7 +120,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
             selection,
             Enumerable.Repeat(AudioChannelRoute.Stereo, participantCount).ToArray(),
             ffmpegPath,
-            cancellationToken, encoderFactory, drainBeforeMediaReady, disposeWhenEmpty, audioBitRate).ConfigureAwait(false);
+            cancellationToken, encoderFactory, drainBeforeMediaReady, disposeWhenEmpty, audioBitRate,
+            startupParticipantCount).ConfigureAwait(false);
     }
 
     public static async Task<MiPlaySharedAudioSession> StartAsync(
@@ -131,7 +133,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         IAacEncoderFactory? encoderFactory = null,
         bool drainBeforeMediaReady = false,
         bool disposeWhenEmpty = true,
-        int audioBitRate = MiPlayProtocolConstants.AacBitRate)
+        int audioBitRate = MiPlayProtocolConstants.AacBitRate,
+        int? startupParticipantCount = null)
     {
         MiPlayAudioQuality.Validate(audioBitRate);
         ArgumentNullException.ThrowIfNull(audioSources);
@@ -142,6 +145,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(participantRoutes));
         }
+        if (startupParticipantCount is < 1 or > MaximumParticipantCount)
+            throw new ArgumentOutOfRangeException(nameof(startupParticipantCount));
         if (participantRoutes.Any(route => !Enum.IsDefined(route) || route.IsTheater()))
         {
             throw new ArgumentOutOfRangeException(nameof(participantRoutes));
@@ -172,7 +177,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
             }
             cancellationToken.ThrowIfCancellationRequested();
             return new MiPlaySharedAudioSession(
-                participantRoutes.Count,
+                startupParticipantCount ?? participantRoutes.Count,
                 routeEncoders,
                 sourceBuffer,
                 capture, groupLifetime, drainBeforeMediaReady, disposeWhenEmpty);

@@ -1,16 +1,19 @@
 using DLNACast.Core.MiPlay;
+using DLNACast.Core.Audio;
 using DLNACast.Core.Models;
 
 namespace MiPlay.Desktop.Services;
 
 public sealed record SpeakerCard(string Id, string Name, string Model, bool Online, bool Selected,
     string State, string Message, int? Volume, int DelayMilliseconds,
-    string GroupId = "", string GroupName = "", string Channel = "", string Failure = "None");
+    string GroupId = "", string GroupName = "", string Channel = "", string Failure = "None",
+    AudioChannelRoute ChannelRoute = AudioChannelRoute.Stereo);
 public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool Scanning,
     string DiscoveryMessage, bool MuteLocalOutput, bool SupportsLocalMute, long Revision = 0,
     bool SynchronizedPlayback = true, int AudioBitRate = MiPlayProtocolConstants.AacBitRate)
 {
     public AudioSourceItem? AudioSource { get; init; }
+    public AudioSourceItem? FixedOutputDevice { get; init; }
     public bool CanChangeAudioSource { get; init; }
     public DesktopAudioRouteSettings AudioRoute { get; init; } = new();
     public bool SupportsVirtualAudioRoute { get; init; }
@@ -58,7 +61,8 @@ public sealed class DesktopController : IAsyncDisposable
         this.platform = new(platform); this.discovery = discovery; this.store = store;
         if (discovery is SpeakerDiscovery networkDiscovery)
             networkDiscovery.CanReadIdentity = id => { lock (sync) return !theaterActive && (!entries.TryGetValue(id, out var e) || !e.Wanted); };
-        group = new(this.platform);
+        group = new(this.platform, prepareChannelRoutes: () =>
+        { lock (sync) return settings?.Speakers?.Values.Any(p => string.IsNullOrEmpty(p.GroupId) && p.ChannelRoute != AudioChannelRoute.Stereo) == true; });
         this.sessionFactory = sessionFactory ?? CreateSession;
         theaterSessionFactory = sessionFactory ?? (() => new NativeCastSession(this.platform, mediaState));
         this.encoderPath = encoderPath;
@@ -73,6 +77,9 @@ public sealed class DesktopController : IAsyncDisposable
         settings = settings with { Synchronization = settings.Synchronization.Copy() };
         if (!MiPlayAudioQuality.IsSupported(settings.AudioBitRate)) settings = settings with { AudioBitRate = 256_000 };
         settings = settings with { Speakers = settings.Speakers ?? new(), MuteLocalOutput = settings.MuteLocalOutput && platform.SupportsLocalMute };
+        if (settings.FixedOutputDevice is { } fixedOutput &&
+            (string.IsNullOrWhiteSpace(fixedOutput.Id) || fixedOutput.Id.Length > 2048 || fixedOutput.ProcessId is not null))
+            settings = settings with { FixedOutputDevice = null };
         if (!platform.SupportsVirtualAudioRoute || settings.AudioRoute is null ||
             !Enum.IsDefined(settings.AudioRoute.Mode) ||
             settings.AudioRoute is { Mode: DesktopAudioRouteMode.Virtual, VirtualEndpointId: null or "" })
@@ -80,7 +87,9 @@ public sealed class DesktopController : IAsyncDisposable
         foreach (var (id, value) in settings.Speakers)
         {
             var preferences = value with { Volume = value.Volume is { } v ? Math.Clamp(v, 0, 100) : null,
-                DelayMilliseconds = Math.Clamp(value.DelayMilliseconds, 0, 2000) };
+                DelayMilliseconds = Math.Clamp(value.DelayMilliseconds, 0, 2000),
+                ChannelRoute = string.IsNullOrEmpty(value.GroupId) && IsIndependentRoute(value.ChannelRoute)
+                    ? value.ChannelRoute : AudioChannelRoute.Stereo };
             entries[id] = CreateEntry(id, preferences);
         }
         platform.Suspending += OnSuspending;
@@ -96,11 +105,13 @@ public sealed class DesktopController : IAsyncDisposable
                     e.Online, e.Wanted, e.Status.State.ToString(), e.Status.Message,
                     e.Status.State == DesktopCastState.Casting ? e.Service.ReceiverVolume ?? e.Preferences.Volume : e.Preferences.Volume,
                     settings.Synchronization.Resolve(OutputSynchronization.SpeakerKey(e.Id), e.Preferences.DelayMilliseconds),
-                    e.Preferences.GroupId, e.Preferences.GroupName, e.Preferences.Channel, e.Status.Failure.ToString())).ToArray(),
+                    e.Preferences.GroupId, e.Preferences.GroupName, e.Preferences.Channel, e.Status.Failure.ToString(),
+                    e.Preferences.ChannelRoute)).ToArray(),
                     scanning, discoveryMessage, settings.MuteLocalOutput, platform.SupportsLocalMute, ++revision,
                     settings.SynchronizedPlayback, settings.AudioBitRate)
                 {
                     AudioSource = audioSource,
+                    FixedOutputDevice = settings.FixedOutputDevice,
                     CanChangeAudioSource = CanChangeAudioSourceLocked() && settings.AudioRoute.Mode == DesktopAudioRouteMode.Direct,
                     AudioRoute = settings.AudioRoute,
                     SupportsVirtualAudioRoute = platform.SupportsVirtualAudioRoute,
@@ -115,6 +126,60 @@ public sealed class DesktopController : IAsyncDisposable
     }
 
     public IReadOnlyList<AudioSourceItem> GetAudioApplications() => platform.GetCandidateProcesses();
+    public IReadOnlyList<AudioSourceItem> GetDirectOutputDevices() => platform.GetOutputDevices();
+
+    public void SetFixedOutputDevice(AudioSourceItem? output)
+    {
+        if (output is not null)
+        {
+            if (output.ProcessId is not null || string.IsNullOrWhiteSpace(output.Id))
+                throw new ArgumentException("请选择有效的电脑输出设备。", nameof(output));
+            output = GetDirectOutputDevices().FirstOrDefault(device => SameEndpoint(device.Id, output.Id))
+                ?? throw new InvalidOperationException("所选输出设备已断开，请重新选择。");
+        }
+        lock (sync)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (!CanChangeAudioSourceLocked() || settings.AudioRoute.Mode != DesktopAudioRouteMode.Direct)
+                throw new InvalidOperationException("请停止全部投放，并切换为直接采集后选择输出设备。");
+            var updated = settings with { FixedOutputDevice = output };
+            store.Save(updated);
+            settings = updated;
+            audioSource = null;
+        }
+        Publish();
+    }
+
+    private static bool IsIndependentRoute(AudioChannelRoute route) => route is
+        AudioChannelRoute.Stereo or AudioChannelRoute.LeftAsMono or AudioChannelRoute.RightAsMono;
+
+    public async Task SetChannelRouteAsync(string id, AudioChannelRoute route)
+    {
+        if (!IsIndependentRoute(route)) throw new ArgumentOutOfRangeException(nameof(route));
+        var entry = Get(id);
+        await configurationGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+        try
+        {
+            lock (sync)
+            {
+                if (theaterActive) throw new InvalidOperationException("请先停止家庭影院或音响同步测试。");
+                if (!string.IsNullOrEmpty(entry.Preferences.GroupId))
+                    throw new InvalidOperationException("官方立体声组合由音箱管理左右声道。");
+                if (entry.Preferences.ChannelRoute == route) return;
+                modeChanging = true;
+            }
+            await StopAllAsync().ConfigureAwait(false);
+            lock (sync)
+            {
+                // Receiver identity can change while transports are stopping.
+                if (!string.IsNullOrEmpty(entry.Preferences.GroupId))
+                    throw new InvalidOperationException("官方立体声组合由音箱管理左右声道。");
+                entry.Preferences = entry.Preferences with { ChannelRoute = route };
+                Save(entry);
+            }
+        }
+        finally { lock (sync) modeChanging = false; configurationGate.Release(); Publish(); }
+    }
 
     public OutputSynchronization Synchronization { get { lock (sync) return settings.Synchronization.Copy(); } }
 
@@ -558,7 +623,8 @@ public sealed class DesktopController : IAsyncDisposable
         entry.Preferences = before with {
             Name = string.IsNullOrWhiteSpace(identity.Name) ? before.Name : identity.Name,
             Model = string.IsNullOrWhiteSpace(identity.Model) ? before.Model : identity.Model,
-            GroupId = identity.GroupId, GroupName = identity.GroupName, Channel = identity.Channel };
+            GroupId = identity.GroupId, GroupName = identity.GroupName, Channel = identity.Channel,
+            ChannelRoute = string.IsNullOrEmpty(identity.GroupId) ? before.ChannelRoute : AudioChannelRoute.Stereo };
         if (entry.Speaker is { } speaker) entry.Speaker = speaker with { Identity = identity, Name = entry.Preferences.Name, Model = entry.Preferences.Model };
         if (entry.Preferences != before) Save(entry);
         if (topologyChanged && discovery is SpeakerDiscovery network)
@@ -592,6 +658,8 @@ public sealed class DesktopController : IAsyncDisposable
         Speaker speaker;
         CaptureSelection.Process? process;
         CaptureSelection.VirtualSystemMix? virtualMix;
+        CaptureSelection.SystemMix? fixedOutput;
+        AudioChannelRoute route;
         int delay, audioBitRate;
         lock (sync)
         {
@@ -606,13 +674,16 @@ public sealed class DesktopController : IAsyncDisposable
                 ? new(processId, audioSource.DisplayName) { StartedAt = audioSource.ProcessStartedAt } : null;
             virtualMix = settings.AudioRoute is { Mode: DesktopAudioRouteMode.Virtual, VirtualEndpointId: { } endpoint }
                 ? new(endpoint, settings.AudioRoute.MonitorEndpointId) : null;
+            fixedOutput = process is null && virtualMix is null && settings.FixedOutputDevice is { } output
+                ? new(output.Id, output.DisplayName) : null;
+            route = string.IsNullOrEmpty(entry.Preferences.GroupId) ? entry.Preferences.ChannelRoute : AudioChannelRoute.Stereo;
             Save(entry);
         }
         try
         {
             int? volume; lock (sync) volume = entry.Preferences.Volume;
             if (volume is { } value) await entry.Service.SetVolumeAsync(value, token).ConfigureAwait(false);
-            await entry.Service.StartAsync(speaker, token, delay, audioBitRate, process, virtualMix).ConfigureAwait(false);
+            await entry.Service.StartAsync(speaker, token, delay, audioBitRate, process, virtualMix, fixedOutput, route).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { store.Log("start", ex.Message); }
