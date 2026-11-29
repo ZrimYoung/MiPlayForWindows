@@ -1,82 +1,180 @@
-<Window x:Class="MiPlay.Windows.SettingsWindow"
-    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:MiPlay.Windows">
-  <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
-    <Grid.Resources><local:BooleanVisibilityConverter x:Key="RouteVisibility" /></Grid.Resources>
-    <Grid.RowDefinitions><RowDefinition Height="48" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:local="using:MiPlay.Windows" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="MiPlay.Windows.SettingsWindow">
+  <Grid x:Name="Root" Background="Transparent">
+    <Grid.Resources>
+      <local:BooleanVisibilityConverter x:Key="RouteVisibility" />
+    </Grid.Resources>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="48" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+    <Border x:Name="OpaqueBackground" Grid.RowSpan="2" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" IsHitTestVisible="False" />
+    <Image x:Name="AlbumBackground" Grid.RowSpan="2" Stretch="UniformToFill" IsHitTestVisible="False" />
     <Grid x:Name="TitleBar" Margin="16,0,140,0">
       <TextBlock Text="MiPlay 设置" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center" />
     </Grid>
-    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-      <StackPanel Margin="28,12,28,28" Spacing="24">
-        <TextBlock Text="设置" Style="{StaticResource TitleTextBlockStyle}" />
-        <StackPanel Spacing="12">
-          <TextBlock Text="声音与投放" Style="{StaticResource SubtitleTextBlockStyle}" />
-          <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
-            <StackPanel Spacing="18">
-              <ComboBox x:Name="AudioQualityCombo" Header="AAC 音质" ItemsSource="{Binding AudioQualities}" SelectedIndex="{Binding AudioQualityIndex, Mode=TwoWay}" HorizontalAlignment="Stretch" AutomationProperties.Name="AAC 音质" />
-              <ToggleSwitch x:Name="SyncToggle" Header="多音箱同步" OnContent="同步投放" OffContent="独立兼容模式" IsOn="{Binding SynchronizedPlayback, Mode=TwoWay}" AutomationProperties.Name="多音箱同步投放" />
-              <TextBlock Text="切换音质或同步模式会停止当前投放，之后请重新选择音箱。512 kbps 为实验选项。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
-            </StackPanel>
-          </Border>
-          <Border x:Name="AudioRouteCard" Visibility="{Binding SupportsVirtualAudioRoute, Converter={StaticResource RouteVisibility}}" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
-            <StackPanel Spacing="12">
-              <ComboBox x:Name="AudioRouteModeCombo" Header="系统声音采集方式" ItemsSource="{Binding AudioRouteModes}" SelectedIndex="{Binding AudioRouteModeIndex, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
-              <StackPanel Visibility="{Binding ShowVirtualRouteOptions, Converter={StaticResource RouteVisibility}}" Spacing="12">
-                <TextBlock Text="从 Windows 输出设备列表选择已安装的虚拟播放端，例如 CABLE Input。虚拟声卡模式投放系统声音。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
-                <ComboBox x:Name="VirtualAudioRouteEndpointCombo" Header="虚拟音频设备（播放端）" PlaceholderText="选择已安装的虚拟音频设备" ItemsSource="{Binding VirtualRouteEndpoints}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedVirtualRouteEndpoint, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
-                <ComboBox x:Name="MonitorAudioRouteEndpointCombo" Header="电脑播放设备" ItemsSource="{Binding MonitorRouteEndpoints}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedMonitorRouteEndpoint, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
-                <Button Content="刷新设备" IsEnabled="{Binding CanRefreshAudioRoute}" Click="OnRefreshAudioRouteEndpoints" />
+    <NavigationView x:Name="SettingsNavigation" Grid.Row="1" IsSettingsVisible="False" IsBackButtonVisible="Collapsed" PaneDisplayMode="Left" OpenPaneLength="185" CompactPaneLength="48" SelectionChanged="OnSettingsCategoryChanged">
+      <NavigationView.MenuItems>
+        <NavigationViewItem x:Name="AppearanceCategory" Content="外观" Tag="Appearance">
+          <NavigationViewItem.Icon>
+            <FontIcon Glyph="&#xE790;" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem Content="音源" Tag="Source">
+          <NavigationViewItem.Icon>
+            <FontIcon Glyph="&#xE8D6;" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem Content="声音与投放" Tag="Playback">
+          <NavigationViewItem.Icon>
+            <FontIcon Glyph="&#xE767;" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem Content="声道分配" Tag="Routing">
+          <NavigationViewItem.Icon>
+            <FontIcon Glyph="&#xE8AB;" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem Content="封面" Tag="Artwork">
+          <NavigationViewItem.Icon>
+            <FontIcon Glyph="&#xEB9F;" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem Content="媒体信息" Tag="Media">
+          <NavigationViewItem.Icon>
+            <FontIcon Glyph="&#xE90B;" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem Content="诊断" Tag="Diagnostics">
+          <NavigationViewItem.Icon>
+            <FontIcon Glyph="&#xE90F;" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+      </NavigationView.MenuItems>
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="24,12,24,28" Spacing="16">
+          <TextBlock x:Name="CategoryTitle" Text="外观" Style="{StaticResource TitleTextBlockStyle}" />
+          <StackPanel x:Name="AppearancePage" Spacing="18">
+            <ComboBox x:Name="ThemeChoice" Header="主题" HorizontalAlignment="Stretch" SelectionChanged="OnThemeChoiceChanged">
+              <ComboBoxItem Content="跟随系统" Tag="System" />
+              <ComboBoxItem Content="浅色" Tag="Light" />
+              <ComboBoxItem Content="深色" Tag="Dark" />
+            </ComboBox>
+            <ComboBox x:Name="BackgroundChoice" Header="背景" HorizontalAlignment="Stretch" SelectionChanged="OnBackgroundChoiceChanged">
+              <ComboBoxItem Content="原生云母" Tag="Mica" />
+              <ComboBoxItem Content="专辑氛围" Tag="Album" />
+            </ComboBox>
+            <TextBlock Text="专辑氛围使用当前封面。系统关闭透明效果或开启高对比度时使用纯色。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+          </StackPanel>
+          <StackPanel x:Name="SourcePage" Spacing="18" Visibility="Collapsed">
+            <ComboBox x:Name="SettingsAudioSourceCombo" Header="捕获范围" HorizontalAlignment="Stretch" ItemsSource="{Binding AudioSources}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedAudioSource, Mode=TwoWay}" IsEnabled="{Binding CanChangeAudioSource}" DropDownOpened="OnSettingsAudioSourcesOpened" />
+            <TextBlock Text="{Binding AudioSourceHint}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+            <ComboBox x:Name="DirectOutputCombo" Header="播放设备" HorizontalAlignment="Stretch" ItemsSource="{Binding DirectOutputDevices}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDirectOutputDevice, Mode=TwoWay}" IsEnabled="{Binding CanChooseDirectOutput}" />
+            <Button Content="刷新播放设备" Click="OnRefreshDirectOutputs" IsEnabled="{Binding CanChangeAudioSource}" />
+            <TextBlock Text="{Binding DirectOutputHint}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+            <Border x:Name="AudioRouteCard" Visibility="{Binding SupportsVirtualAudioRoute, Converter={StaticResource RouteVisibility}}" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
+              <StackPanel Spacing="12">
+                <ComboBox x:Name="AudioRouteModeCombo" Header="系统声音采集方式" ItemsSource="{Binding AudioRouteModes}" SelectedIndex="{Binding AudioRouteModeIndex, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
+                <StackPanel Visibility="{Binding ShowVirtualRouteOptions, Converter={StaticResource RouteVisibility}}" Spacing="12">
+                  <TextBlock Text="从 Windows 输出设备列表选择已安装的虚拟播放端，例如 CABLE Input。虚拟声卡模式投放系统声音。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
+                  <ComboBox x:Name="VirtualAudioRouteEndpointCombo" Header="虚拟音频设备（播放端）" PlaceholderText="选择已安装的虚拟音频设备" ItemsSource="{Binding VirtualRouteEndpoints}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedVirtualRouteEndpoint, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
+                  <ComboBox x:Name="MonitorAudioRouteEndpointCombo" Header="电脑播放设备" ItemsSource="{Binding MonitorRouteEndpoints}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedMonitorRouteEndpoint, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
+                  <Button Content="刷新设备" IsEnabled="{Binding CanRefreshAudioRoute}" Click="OnRefreshAudioRouteEndpoints" />
+                </StackPanel>
+                <TextBlock Text="{Binding AudioRouteHint}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" AutomationProperties.LiveSetting="Polite" />
+                <Button x:Name="SaveAudioRouteButton" Content="保存采集方式" Command="{Binding SaveAudioRouteCommand}" />
               </StackPanel>
-              <TextBlock Text="{Binding AudioRouteHint}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" AutomationProperties.LiveSetting="Polite" />
-              <Button x:Name="SaveAudioRouteButton" Content="保存采集方式" Command="{Binding SaveAudioRouteCommand}" />
-            </StackPanel>
-          </Border>
-          <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
-            <StackPanel Spacing="10">
-              <ToggleSwitch x:Name="MuteToggle" Header="仅音箱播放（实验）" OnContent="投放时静音电脑" OffContent="电脑同时播放" IsEnabled="{Binding CanMuteLocalOutput}" IsOn="{Binding MuteLocalOutput, Mode=TwoWay}" AutomationProperties.Name="仅音箱播放" />
-              <TextBlock Text="{Binding LocalOutputHint}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
-            </StackPanel>
-          </Border>
-          <Border x:Name="MuteRecoveryCard" Visibility="Collapsed" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
-            <StackPanel Spacing="10">
-              <TextBlock Text="恢复上次的电脑声音" Style="{StaticResource BodyStrongTextBlockStyle}" />
-              <TextBlock Text="上次投放有静音记录。如果你后来手动静音，可以保留当前状态。" TextWrapping="Wrap" />
-              <ComboBox x:Name="RecoveryOutput" Header="音频输出" DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
-              <StackPanel x:Name="RecoveryActions" Orientation="Horizontal" Spacing="8">
-                <Button Content="解除静音" Click="RestoreLocalOutput" />
-                <Button Content="保留当前状态" Click="KeepLocalOutputState" />
+            </Border>
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
+              <StackPanel Spacing="10">
+                <ToggleSwitch x:Name="MuteToggle" Header="仅音箱播放（实验）" OnContent="投放时静音电脑" OffContent="电脑同时播放" IsEnabled="{Binding CanMuteLocalOutput}" IsOn="{Binding MuteLocalOutput, Mode=TwoWay}" AutomationProperties.Name="仅音箱播放" />
+                <TextBlock Text="{Binding LocalOutputHint}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
               </StackPanel>
-              <InfoBar x:Name="MuteRecoveryError" Severity="Error" IsClosable="False" />
-            </StackPanel>
-          </Border>
-          <Border x:Name="RouteRecoveryCard" Visibility="Collapsed" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
-            <StackPanel Spacing="10">
-              <TextBlock Text="恢复 Windows 默认输出" Style="{StaticResource BodyStrongTextBlockStyle}" />
-              <TextBlock x:Name="RouteRecoveryDescription" TextWrapping="Wrap" />
-              <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="RestoreRouteButton" Content="恢复原输出" Click="RestorePreviousRoute" />
-                <Button x:Name="KeepRouteButton" Content="保留当前输出" Click="KeepCurrentRoute" />
+            </Border>
+            <Border x:Name="MuteRecoveryCard" Visibility="Collapsed" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
+              <StackPanel Spacing="10">
+                <TextBlock Text="恢复上次的电脑声音" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                <TextBlock Text="上次投放有静音记录。如果你后来手动静音，可以保留当前状态。" TextWrapping="Wrap" />
+                <ComboBox x:Name="RecoveryOutput" Header="音频输出" DisplayMemberPath="DisplayName" HorizontalAlignment="Stretch" />
+                <StackPanel x:Name="RecoveryActions" Orientation="Horizontal" Spacing="8">
+                  <Button Content="解除静音" Click="RestoreLocalOutput" />
+                  <Button Content="保留当前状态" Click="KeepLocalOutputState" />
+                </StackPanel>
+                <InfoBar x:Name="MuteRecoveryError" Severity="Error" IsClosable="False" />
               </StackPanel>
-              <InfoBar x:Name="RouteRecoveryError" Severity="Error" IsClosable="False" />
-            </StackPanel>
-          </Border>
+            </Border>
+            <Border x:Name="RouteRecoveryCard" Visibility="Collapsed" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
+              <StackPanel Spacing="10">
+                <TextBlock Text="恢复 Windows 默认输出" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                <TextBlock x:Name="RouteRecoveryDescription" TextWrapping="Wrap" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <Button x:Name="RestoreRouteButton" Content="恢复原输出" Click="RestorePreviousRoute" />
+                  <Button x:Name="KeepRouteButton" Content="保留当前输出" Click="KeepCurrentRoute" />
+                </StackPanel>
+                <InfoBar x:Name="RouteRecoveryError" Severity="Error" IsClosable="False" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+          <StackPanel x:Name="PlaybackPage" Spacing="18" Visibility="Collapsed">
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
+              <StackPanel Spacing="18">
+                <ComboBox x:Name="AudioQualityCombo" Header="AAC 音质" ItemsSource="{Binding AudioQualities}" SelectedIndex="{Binding AudioQualityIndex, Mode=TwoWay}" HorizontalAlignment="Stretch" AutomationProperties.Name="AAC 音质" />
+                <ToggleSwitch x:Name="SyncToggle" Header="多音箱同步" OnContent="同步投放" OffContent="独立兼容模式" IsOn="{Binding SynchronizedPlayback, Mode=TwoWay}" AutomationProperties.Name="多音箱同步投放" />
+                <TextBlock Text="切换音质或同步模式会停止当前投放，之后请重新选择音箱。512 kbps 为实验选项。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+          <StackPanel x:Name="RoutingPage" Spacing="16" Visibility="Collapsed">
+            <TextBlock Text="为独立音箱选择声道。立体声组合由音箱管理左右声道。更改后需要重新开始投放。" TextWrapping="Wrap" />
+            <ItemsControl x:Name="ChannelRouteOptions" ItemsSource="{Binding IndependentChannelRoutes}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <StackPanel Spacing="14" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <ComboBox Header="{Binding Name}" ItemsSource="{Binding Choices}" SelectedIndex="{Binding ChannelRouteIndex, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" HorizontalAlignment="Stretch" />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <TextBlock x:Name="NoRoutingDevices" Text="未分组的音箱显示在这里。" TextWrapping="Wrap" />
+          </StackPanel>
+          <StackPanel x:Name="ArtworkPage" Spacing="18" Visibility="Collapsed">
+            <ComboBox x:Name="ArtworkFormatChoice" Header="格式" HorizontalAlignment="Stretch" SelectionChanged="OnArtworkFormatChanged" />
+            <ComboBox x:Name="ArtworkDimensionChoice" Header="最长边（像素）" HorizontalAlignment="Stretch" SelectionChanged="OnArtworkDimensionChanged" />
+            <ComboBox x:Name="ArtworkBytesChoice" Header="大小上限" HorizontalAlignment="Stretch" SelectionChanged="OnArtworkBytesChanged">
+              <ComboBoxItem Content="48 KB" Tag="49152" />
+              <ComboBoxItem Content="128 KB" Tag="131072" />
+              <ComboBoxItem Content="256 KB" Tag="262144" />
+              <ComboBoxItem Content="512 KB" Tag="524288" />
+              <ComboBoxItem Content="1 MB" Tag="1048576" />
+            </ComboBox>
+            <NumberBox x:Name="ArtworkQualityChoice" Header="编码质量" Minimum="30" Maximum="100" SmallChange="5" LargeChange="10" SpinButtonPlacementMode="Compact" ValueChanged="OnArtworkQualityChanged" />
+            <ToggleSwitch x:Name="ArtworkPreserveToggle" Header="保留符合限制的原图" OnContent="开启" OffContent="关闭" Toggled="OnArtworkPreserveChanged" />
+            <TextBlock Text="设置立即保存，当前封面会重新处理并同步到音箱。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+            <TextBlock x:Name="ArtworkOutputSummary" Text="{Binding ArtworkSummary}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+            <Button Content="恢复默认" Click="OnResetArtwork" />
+          </StackPanel>
+          <StackPanel x:Name="MediaPage" Spacing="16" Visibility="Collapsed">
+            <ToggleSwitch x:Name="MediaEnabledToggle" Header="读取并投送歌曲信息" OnContent="开启" OffContent="关闭" Toggled="OnMediaEnabledChanged" />
+            <TextBlock Text="读取播放器提供的歌名、封面和进度，并显示播放控制。指定应用采集时，只读取该应用的信息。" TextWrapping="Wrap" />
+            <TextBlock Text="歌词和播放器专用高清封面暂未接入。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+          </StackPanel>
+          <StackPanel x:Name="DiagnosticsPage" Spacing="18" Visibility="Collapsed">
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
+              <StackPanel Spacing="12">
+                <TextBlock Text="音频传输" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                <TextBlock x:Name="LiveAudioDiagnostics" AutomationProperties.Name="实时音频诊断" Text="{Binding AudioDiagnosticsText}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                <TextBlock Text="发送偏差和接收端回报用于排查传输问题。实际出声的时差需用录音测量。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
+                <Button Content="导出诊断" Command="{Binding ExportCommand}" />
+                <TextBlock Text="{Binding DiagnosticPath}" IsTextSelectionEnabled="True" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+          <InfoBar x:Name="SettingsSaveError" Severity="Error" IsOpen="False" IsClosable="True" />
+          <InfoBar IsOpen="{Binding HasError}" IsClosable="False" Message="{Binding ErrorText}" Severity="Error" />
         </StackPanel>
-        <StackPanel Spacing="12">
-          <TextBlock Text="诊断" Style="{StaticResource SubtitleTextBlockStyle}" />
-          <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
-            <StackPanel Spacing="12">
-              <TextBlock Text="音频传输" Style="{StaticResource BodyStrongTextBlockStyle}" />
-              <TextBlock x:Name="LiveAudioDiagnostics" AutomationProperties.Name="实时音频诊断" Text="{Binding AudioDiagnosticsText}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-              <TextBlock Text="发送偏差和接收端回报用于排查传输问题。实际出声的时差需用录音测量。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
-              <Button Content="导出诊断" Command="{Binding ExportCommand}" />
-              <TextBlock Text="{Binding DiagnosticPath}" IsTextSelectionEnabled="True" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
-            </StackPanel>
-          </Border>
-        </StackPanel>
-        <InfoBar IsOpen="{Binding HasError}" IsClosable="False" Message="{Binding ErrorText}" Severity="Error" />
-      </StackPanel>
-    </ScrollViewer>
+      </ScrollViewer>
+    </NavigationView>
   </Grid>
 </Window>

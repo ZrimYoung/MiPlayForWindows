@@ -1,16 +1,19 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using DLNACast.Core.Audio;
+using DLNACast.Core.Models;
 using MiPlay.Desktop.Services;
 
 namespace MiPlay.Desktop;
 
 public sealed record SpeakerPreferences(string Name = "", string Model = "", int? Volume = null, int DelayMilliseconds = 1000,
-    string GroupId = "", string GroupName = "", string Channel = "");
+    string GroupId = "", string GroupName = "", string Channel = "", AudioChannelRoute ChannelRoute = AudioChannelRoute.Stereo);
 public sealed record DesktopSettings(string? LastSpeakerId = null, bool MuteLocalOutput = false,
     Dictionary<string, SpeakerPreferences>? Speakers = null, bool SynchronizedPlayback = true, int AudioBitRate = 256_000)
 {
     public DesktopAudioRouteSettings AudioRoute { get; init; } = new();
+    public AudioSourceItem? FixedOutputDevice { get; init; }
     public OutputSynchronization Synchronization { get; init; } = new();
 }
 

@@ -43,7 +43,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
     private MiPlayReceiverIdentity? receiverIdentity;
     public MiPlayReceiverIdentity? ReceiverIdentity => Volatile.Read(ref receiverIdentity);
     private const int OpenEndedMediaDurationMilliseconds = int.MaxValue;
-    internal static readonly TimeSpan SharedMediaWriteTimeout = TimeSpan.FromSeconds(3);
+    // Bound socket backpressure before a blocked receiver exhausts its siblings'
+    // playback runway. This is independent of overall media send gaps.
+    internal static readonly TimeSpan SharedMediaWriteTimeout = TimeSpan.FromMilliseconds(500);
     public const string ValidatedSourceName = "MI PAD 4/Plus";
     public const MiPlayLegacyStatusQueryOrder ValidatedStatusQueryOrder =
         MiPlayLegacyStatusQueryOrder.VolumeStateMediaInfo;
@@ -263,6 +265,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 .ConfigureAwait(false);
 
         var targetAddress = request.Renderer.Address;
+        var controlPort = ResolveControlPort(request.Renderer);
         var bootstrapGuard = new MiPlayLegacyAudioSourceBootstrapProbeGuard(
             targetAddress,
             explicitlyAuthorized: true,
@@ -277,18 +280,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             SystemLanguage.Select(
                 $"正在连接 {request.Renderer.FriendlyName}（{targetAddress}）…",
                 $"Connecting to {request.Renderer.FriendlyName} ({targetAddress})…"),
-            ProtocolEvidence: $"timeOffsetLeadUs={request.PlaybackDelayMicroseconds}"));
-        using var controlClient = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
-        await WaitForStartupPhaseAsync(
-                controlClient.ConnectAsync(
-                        targetAddress,
-                        MiPlayProtocolConstants.DefaultControlPort,
-                        cancellationToken)
-                    .AsTask(),
-                TimeSpan.FromSeconds(5),
-                "The MiPlay control connection to port 8899 was not established within five seconds.",
-                cancellationToken)
-            .ConfigureAwait(false);
+            ProtocolEvidence: $"controlPort={controlPort};timeOffsetLeadUs={request.PlaybackDelayMicroseconds}"));
+        using var controlClient = await ConnectControlAsync(request.Renderer, cancellationToken).ConfigureAwait(false);
         await using var controlStream = controlClient.GetStream();
 
         report(new MiPlayCastDiagnostics(
@@ -990,7 +983,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                             audioStream,
                             wireWrite,
                             SharedMediaWriteTimeout,
-                            cancellationToken)
+                            cancellationToken,
+                            sharedSubscription.DisposeAsync)
                         .ConfigureAwait(false);
                 }
                 var mediaWriteCompletedAt = Stopwatch.GetTimestamp();
@@ -2304,7 +2298,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
     }
 
     private static async Task WriteAsync(
-        NetworkStream stream,
+        Stream stream,
         ReadOnlyMemory<byte> bytes,
         CancellationToken cancellationToken)
     {
@@ -2313,10 +2307,11 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
     }
 
     internal static async Task WriteSharedMediaAsync(
-        NetworkStream stream,
+        Stream stream,
         ReadOnlyMemory<byte> bytes,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<ValueTask>? detachReceiver = null)
     {
         if (timeout <= TimeSpan.Zero)
         {
@@ -2329,14 +2324,17 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         {
             await WriteAsync(stream, bytes, write.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException exception) when (
-            write.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (Exception exception)
         {
-            throw new TimeoutException(
-                $"The shared MiPlay audio socket remained blocked for more than " +
-                $"{timeout.TotalSeconds:F0} seconds; this receiver will leave the group so the " +
-                "remaining speakers can continue.",
-                exception);
+            // Release both shared barriers before slower transport cleanup.
+            if (detachReceiver is not null) await detachReceiver().ConfigureAwait(false);
+            if (exception is OperationCanceledException &&
+                write.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                throw new TimeoutException(
+                    $"The shared MiPlay audio socket remained blocked for more than " +
+                    $"{timeout.TotalMilliseconds:F0} milliseconds; this receiver will leave the group so the " +
+                    "remaining speakers can continue.", exception);
+            throw;
         }
     }
 
@@ -2352,6 +2350,29 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             throw new InvalidOperationException(
                 "A MiPlay background channel stopped before the media session was canceled.");
         }
+    }
+
+    internal static int ResolveControlPort(RendererDevice renderer)
+    {
+        var port = renderer.MiPlayControlPort ?? MiPlayProtocolConstants.DefaultControlPort;
+        if (port is <= 0 or > ushort.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(renderer), "Invalid MiPlay control port.");
+        return port;
+    }
+
+    internal static async Task<TcpClient> ConnectControlAsync(RendererDevice renderer, CancellationToken token)
+    {
+        var port = ResolveControlPort(renderer);
+        token.ThrowIfCancellationRequested();
+        var client = new TcpClient(renderer.Address.AddressFamily) { NoDelay = true };
+        try
+        {
+            await WaitForStartupPhaseAsync(client.ConnectAsync(renderer.Address, port, token).AsTask(),
+                TimeSpan.FromSeconds(5),
+                $"The MiPlay control connection to port {port} was not established within five seconds.", token).ConfigureAwait(false);
+            return client;
+        }
+        catch { client.Dispose(); throw; }
     }
 
     internal static async Task<T> WaitForStartupPhaseAsync<T>(

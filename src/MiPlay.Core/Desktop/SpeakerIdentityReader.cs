@@ -11,8 +11,9 @@ public sealed record SpeakerIdentity(string Name, string Model, string GroupId, 
 /// <summary>Only version/authentication and GetDeviceInfo; never opens playback or changes receiver settings.</summary>
 public sealed class SpeakerIdentityReader
 {
-    public async Task<SpeakerIdentity?> ReadAsync(IPAddress address, CancellationToken token, int port = 8899)
+    public async Task<SpeakerIdentity?> ReadAsync(IPAddress address, CancellationToken token, int port = MiPlayProtocolConstants.DefaultControlPort)
     {
+        if (port is <= 0 or > ushort.MaxValue) throw new ArgumentOutOfRangeException(nameof(port));
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(3));
         var ct = timeout.Token;

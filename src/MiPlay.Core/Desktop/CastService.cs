@@ -42,10 +42,15 @@ public sealed class CastService : IAsyncDisposable
 
     public async Task StartAsync(Speaker speaker, CancellationToken token = default, int delayMilliseconds = 1000,
         int audioBitRate = MiPlayProtocolConstants.AacBitRate, CaptureSelection.Process? process = null,
-        CaptureSelection.VirtualSystemMix? virtualMix = null)
+        CaptureSelection.VirtualSystemMix? virtualMix = null, CaptureSelection.SystemMix? fixedOutput = null,
+        AudioChannelRoute route = AudioChannelRoute.Stereo)
     {
-        if (process is not null && virtualMix is not null) throw new ArgumentException("虚拟声卡模式用于系统声音投放。");
-        await StartCoreAsync(speaker, token, delayMilliseconds, audioBitRate, (CaptureSelection?)process ?? virtualMix)
+        if ((process is not null ? 1 : 0) + (virtualMix is not null ? 1 : 0) + (fixedOutput is not null ? 1 : 0) > 1)
+            throw new ArgumentException("请选择一种音频来源。");
+        if (route is not (AudioChannelRoute.Stereo or AudioChannelRoute.LeftAsMono or AudioChannelRoute.RightAsMono))
+            throw new ArgumentOutOfRangeException(nameof(route));
+        await StartCoreAsync(speaker, token, delayMilliseconds, audioBitRate, (CaptureSelection?)process ?? virtualMix ?? (CaptureSelection?)fixedOutput,
+            route: route)
             .ConfigureAwait(false);
     }
 
@@ -173,6 +178,13 @@ public sealed class CastService : IAsyncDisposable
                             var output = platform.GetDefaultOutputDevice();
                             selection = new CaptureSelection.SystemMix(output.Id, output.DisplayName);
                         }
+                        else if (requestedSource is CaptureSelection.SystemMix fixedSelection)
+                        {
+                            var output = platform.GetOutputDevices().FirstOrDefault(device =>
+                                string.Equals(device.Id, fixedSelection.EndpointId, StringComparison.OrdinalIgnoreCase))
+                                ?? throw new AudioCaptureException("所选输出设备已断开，请重新选择音源。");
+                            selection = fixedSelection with { EndpointId = output.Id, DisplayName = output.DisplayName };
+                        }
                         else selection = requestedSource;
                         attempt.CancelAfter(TimeSpan.FromSeconds(30));
                         await session.StartAsync(new(selected.Renderer, selection, path,
@@ -186,7 +198,8 @@ public sealed class CastService : IAsyncDisposable
                         Publish(new(DesktopCastState.Casting, volumeWarning ?? $"正在投放到 {selected.Name}",
                             volumeWarning is null ? DesktopFailure.None : DesktopFailure.VolumeControl, session.Diagnostics));
                         ready.TrySetResult();
-                        monitor = MonitorSessionAsync(session, (selection as CaptureSelection.SystemMix)?.EndpointId, attempt.Token);
+                        monitor = MonitorSessionAsync(session, requestedSource is null
+                            ? (selection as CaptureSelection.SystemMix)?.EndpointId : null, attempt.Token);
                         var winner = await Task.WhenAny(ended.Task, monitor).ConfigureAwait(false);
                         if (winner == monitor) await monitor.ConfigureAwait(false);
                         terminalDiagnostics = await ended.Task.WaitAsync(attempt.Token).ConfigureAwait(false);

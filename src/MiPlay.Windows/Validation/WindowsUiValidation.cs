@@ -325,6 +325,7 @@ internal static class WindowsUiValidation
                 Check(vm.StopCommand.CanExecute(null) && !source.IsEnabled, "家庭影院运行时可全部停止并锁定普通采集");
             await Until(() => source.IsEnabled);
             await SaveImageAsync(theater.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "home-theater.png"));
+            await ValidateDesktopParityAsync(window, vm, controller, report);
             window.ShowAndActivate();
             Check(audio!.CaptureCalls == 0 && !vm.HasError, "全程未采集音频且无界面错误");
             PostMessage(WindowNative.GetWindowHandle(window), 0x0010, 0, 0);
@@ -352,6 +353,91 @@ internal static class WindowsUiValidation
             }, new JsonSerializerOptions { WriteIndented = true }));
             await exit();
         }
+    }
+
+    private static async Task ValidateDesktopParityAsync(MainWindow window, WindowsViewModel vm,
+        DesktopController controller, string report)
+    {
+        var media = (NowPlayingCard)window.RootElement.FindName("MediaCard");
+        Check(media.ViewModel?.Title == "示例歌曲" && media.ViewModel.HasMedia && !media.ViewModel.CanPlayPause,
+            "媒体卡片使用合成数据，未提供播放器能力时禁用控制");
+        window.ShowAndActivate();
+        window.RootElement.UpdateLayout();
+        var coverBox = (FrameworkElement)media.FindName("ArtworkBox");
+        var progressBar = (Slider)media.FindName("ProgressSlider");
+        var origin = new global::Windows.Foundation.Point(0, 0);
+        Check(progressBar.TransformToVisual(media).TransformPoint(origin).Y >=
+            coverBox.TransformToVisual(media).TransformPoint(origin).Y + coverBox.ActualHeight,
+            "媒体进度位于封面下方，窄窗也不重叠");
+        var settings = window.OpenSettings();
+        await Until(() => settings.RootElement.IsLoaded);
+        var navigation = (NavigationView)settings.RootElement.FindName("SettingsNavigation");
+        Check(navigation.MenuItems.Count == 7, "独立设置提供七个分类入口");
+        var theme = (ComboBox)settings.RootElement.FindName("ThemeChoice");
+        var background = (ComboBox)settings.RootElement.FindName("BackgroundChoice");
+        settings.SelectCategory("Appearance");
+        theme.SelectedIndex = 1;
+        background.SelectedIndex = 1;
+        Check(window.RootElement.RequestedTheme == ElementTheme.Light && settings.RootElement.RequestedTheme == ElementTheme.Light,
+            "外观偏好立即同步到主窗和设置，未改变音频设置");
+        await Task.Delay(100);
+        await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-appearance.png"));
+        settings.SelectCategory("Artwork");
+        var format = (ComboBox)settings.RootElement.FindName("ArtworkFormatChoice");
+        format.SelectedItem = "PNG";
+        ((ComboBox)settings.RootElement.FindName("ArtworkDimensionChoice")).SelectedItem = 512;
+        var saved = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
+        Check(saved.ArtworkFormat == "PNG" && saved.MaxDimension == 512 && !saved.AvailableFormats.Contains("WebP"),
+            "封面设置真实保存，仅列出已提供编码器的格式");
+        await Task.Delay(100);
+        await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-artwork.png"));
+        settings.SelectCategory("Source");
+        await vm.RefreshDirectOutputDevicesAsync();
+        var output = (ComboBox)settings.RootElement.FindName("DirectOutputCombo");
+        await Until(() => output.IsEnabled && vm.DirectOutputDevices.Any(o => o.Id == "test"));
+        output.SelectedItem = vm.DirectOutputDevices.First(o => o.Id == "test");
+        await Until(() => controller.Snapshot.FixedOutputDevice?.Id == "test");
+        Check(controller.Snapshot.AudioSource is null, "固定输出选择已接入真实控件并保存为系统音源");
+        output.SelectedItem = vm.DirectOutputDevices.First(o => o.Id == "");
+        await Until(() => controller.Snapshot.FixedOutputDevice is null);
+        settings.SelectCategory("Routing");
+        settings.RootElement.UpdateLayout();
+        var options = (ItemsControl)settings.RootElement.FindName("ChannelRouteOptions");
+        await Until(() => Find<ComboBox>(options).Any());
+        Check(options.Items.Count == 1, "普通声道列表只包含独立音箱，不覆盖官方立体声组合");
+        var route = Find<ComboBox>(options).First();
+        route.SelectedIndex = 1;
+        await Until(() => controller.Snapshot.Speakers.Single(s => s.Id == "single").ChannelRoute == DLNACast.Core.Audio.AudioChannelRoute.LeftAsMono);
+        route.SelectedIndex = 0;
+        await Until(() => controller.Snapshot.Speakers.Single(s => s.Id == "single").ChannelRoute == DLNACast.Core.Audio.AudioChannelRoute.Stereo);
+        Check(true, "普通左右路由控件连接控制器，选择可恢复");
+        await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-routing.png"));
+        settings.Close();
+        var reopened = window.OpenSettings();
+        await Until(() => reopened.RootElement.IsLoaded);
+        Check(((ComboBox)reopened.RootElement.FindName("ThemeChoice")).SelectedIndex == 1 &&
+            ((ComboBox)reopened.RootElement.FindName("BackgroundChoice")).SelectedIndex == 1 &&
+            (string?)((ComboBox)reopened.RootElement.FindName("ArtworkFormatChoice")).SelectedItem == "PNG",
+            "关闭重开设置保留主题、背景和封面参数");
+        reopened.SelectCategory("Appearance");
+        ((ComboBox)reopened.RootElement.FindName("ThemeChoice")).SelectedIndex = 2;
+        Check(window.RootElement.RequestedTheme == ElementTheme.Dark, "深色选择立即应用到已打开主窗口");
+        var quick = window.QuickControl;
+        quick.ShowAt(1000, 800);
+        await Until(() => quick.RootElement.IsLoaded);
+        quick.RootElement.UpdateLayout();
+        Check(ReferenceEquals(((NowPlayingCard)quick.RootElement.FindName("MediaCard")).ViewModel, media.ViewModel) &&
+            quick.RootElement.RequestedTheme == ElementTheme.Dark, "托盘浮窗复用媒体和设备状态，并采用相同主题");
+        await Task.Delay(250);
+        await SaveImageAsync(quick.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "quick-controls.png"));
+        quick.AppWindow.Hide();
+        ((ComboBox)reopened.RootElement.FindName("ThemeChoice")).SelectedIndex = 0;
+        ((ComboBox)reopened.RootElement.FindName("BackgroundChoice")).SelectedIndex = 0;
+        reopened.Close();
+        window.ShowAndActivate();
+        await Task.Delay(350);
+        window.RootElement.UpdateLayout();
+        await SaveImageAsync(window.RootElement, Path.ChangeExtension(report, ".png"));
     }
 
     private static async Task ValidateSurroundSettingsAsync(TheaterWindow theater, DesktopController controller)
@@ -460,6 +546,31 @@ internal static class WindowsUiValidation
         await Until(() => card.IsEnabled);
         Check(theater.Casting && ((FrameworkElement)window.RootElement.FindName("OrdinarySourcePane")).Visibility == Visibility.Collapsed,
             "取消单独投放保留影院会话，主界面只展示当前影院音源");
+
+        // Exercise the real tray panel command while the dialog's owner is hidden.
+        // A direct call on the visible main window cannot catch an invisible confirmation.
+        window.AppWindow.Hide();
+        var quick = window.QuickControl;
+        quick.ShowAt(1000, 800);
+        await Until(() => quick.AppWindow.IsVisible && quick.RootElement.IsLoaded);
+        quick.RootElement.UpdateLayout();
+        var quickSpeaker = Find<Button>(quick.RootElement).Single(button =>
+            button.DataContext is SpeakerItemViewModel { IsGroup: true } item &&
+            ReferenceEquals(button.Command, item.ToggleCommand));
+        Check(!window.AppWindow.IsVisible && quickSpeaker.IsEnabled && quickSpeaker.Content is "切换为单独投放",
+            "主窗口隐藏时，托盘快捷控制仍提供影院切换入口");
+        var sessionsBeforeTraySwitch = Sessions.Count;
+        Click(quickSpeaker);
+        await Until(() => window.AppWindow.IsVisible &&
+            InPopups<Button>().Any(button => button.Name == "CloseButton" && button.Content is "取消"));
+        Check(window.AppWindow.IsVisible, "托盘切换影院先恢复主窗口，使确认框可见");
+        Click(InPopups<Button>().Single(button => button.Name == "CloseButton" && button.Content is "取消"));
+        await Until(() => card.IsEnabled && !vm.IsWorking &&
+            !InPopups<Button>().Any(button => button.Name == "CloseButton" && button.Content is "取消"));
+        Check(theater.Casting && !vm.Items.Any(item => item.Selected) && Sessions.Count == sessionsBeforeTraySwitch,
+            "托盘取消切换可完成，保留原影院且不创建普通投放会话");
+        quick.AppWindow.Hide();
+
         window.RootElement.UpdateLayout();
         await SaveImageAsync(window.RootElement, Path.Combine(Path.GetDirectoryName(Program.ValidationReport!)!, "cinema-card.png"));
         Click(card);
@@ -513,7 +624,14 @@ internal static class WindowsUiValidation
     private static async Task SaveImageAsync(FrameworkElement root, string path)
     {
         var bitmap = new RenderTargetBitmap();
-        await bitmap.RenderAsync(root);
+        // RenderTargetBitmap omits the OS compositor's Mica surface. Supply
+        // the themed fallback while capturing so translucent controls are not
+        // exported as almost-white pixels on a transparent PNG.
+        var fill = root.FindName("OpaqueBackground") as FrameworkElement;
+        var previous = fill?.Visibility;
+        if (fill is not null) fill.Visibility = Visibility.Visible;
+        try { await bitmap.RenderAsync(root); }
+        finally { if (fill is not null && previous is { } visibility) fill.Visibility = visibility; }
         var buffer = await bitmap.GetPixelsAsync();
         var pixels = new byte[buffer.Length];
         using (var reader = DataReader.FromBuffer(buffer)) reader.ReadBytes(pixels);

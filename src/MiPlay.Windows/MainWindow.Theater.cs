@@ -64,6 +64,9 @@ public sealed partial class MainWindow
 
     private async Task<bool> ConfirmSwitchAsync(string title, string message, string accept)
     {
+        // A speaker can also be selected from the tray while the main window
+        // is hidden. Bring the dialog's XamlRoot into view before confirming.
+        ShowAndActivate();
         var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = title, Content = message,
             PrimaryButtonText = accept, CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
