@@ -119,6 +119,19 @@ public sealed class MiPlayWfdAudioPacketizer
     }
 
     /// <summary>
+    /// A shared timestamp owns the complete transport correction, including
+    /// stalls preceding this sender's join. Its historical value is retained
+    /// per AU so replay across a recovery boundary uses the original wire PTS.
+    /// </summary>
+    internal IReadOnlyList<MiPlayWfdAudioPacket> PacketizeSharedAccessUnit(
+        ReadOnlySpan<byte> adtsAccessUnit, MiPlayOutputTimestamp timestamp)
+    {
+        timestampOffset90Khz = timestamp.TransportAdvance90Khz;
+        return PacketizeAccessUnit(adtsAccessUnit, timestamp.ProgramClockReference27Mhz / 300,
+            timestamp.PresentationTimestamp90Khz, (ushort)(timestamp.ProgramClockReference27Mhz % 300));
+    }
+
+    /// <summary>
     /// Packetizes one AAC access unit into one or more RTP packets. All
     /// fragments retain the access unit's RTP timestamp; only the final
     /// fragment has the marker bit, exactly as in the rooted-phone trace.

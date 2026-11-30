@@ -6,7 +6,29 @@ namespace DLNACast.Tests;
 public sealed class MiPlayDynamicLateJoinReplayTests
 {
     [Fact]
-    public async Task OneSecondHistoryFeedsANewSenderBeforeTheNextSharedLiveBoundary()
+    public void JoiningAfterACompletedTransportRecoveryUsesTheFoundersMediaPosition()
+    {
+        var timeline = new MiPlaySharedOutputTimeline();
+        var founder = new MiPlayWfdAudioPacketizer();
+        var bytes = MiPlayAdtsStreamParserTests.CreateMpeg4AccessUnit(682, 0x5a);
+        var initial = timeline.GetTimestamp(0, 1_000_000);
+        Assert.Single(founder.PacketizeSharedAccessUnit(bytes, initial));
+        var recovery = timeline.RecoverAfterSend(0, 1_500_000);
+        Assert.Equal(45_000U, recovery);
+        founder.AdvanceTimeline90Khz(recovery);
+
+        var after = timeline.GetTimestamp(1, 1_521_333);
+        var existing = Assert.Single(founder.PacketizeSharedAccessUnit(bytes, after));
+        var joining = new MiPlayWfdAudioPacketizer();
+        var newcomer = Assert.Single(joining.PacketizeSharedAccessUnit(bytes, after));
+        Assert.Equal(existing.Timestamp90Khz, newcomer.Timestamp90Khz);
+        Assert.Equal(founder.NextMediaPosition90Khz, joining.NextMediaPosition90Khz);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OneSecondHistoryFeedsANewSenderBeforeTheNextSharedLiveBoundary(bool recoverDuringHistory)
     {
         var broadcast = new MiPlaySharedAccessUnitBroadcast(3);
         var sends = new MiPlaySharedSendCompletionCoordinator(3);
@@ -18,6 +40,7 @@ public sealed class MiPlayDynamicLateJoinReplayTests
         var firstPacketizer = new MiPlayWfdAudioPacketizer();
         var secondPacketizer = new MiPlayWfdAudioPacketizer();
         var source = MiPlayAdtsStreamParserTests.CreateMpeg4AccessUnit(682, 0x5a);
+        var originalTimestamps = new Dictionary<long, uint>();
 
         for (var index = 0; index < 100; index++)
         {
@@ -31,18 +54,20 @@ public sealed class MiPlayDynamicLateJoinReplayTests
 
             var output = timeline.GetTimestamp(
                 index,
-                5_000_000 + MiPlaySharedOutputTimeline.CalculateEncoderPresentationTimeMicroseconds(index));
-            var firstPacket = Assert.Single(firstPacketizer.PacketizeAccessUnit(
-                frames[0].AccessUnit.Bytes,
-                output.ProgramClockReference27Mhz / 300,
-                output.PresentationTimestamp90Khz,
-                (ushort)(output.ProgramClockReference27Mhz % 300)));
-            var secondPacket = Assert.Single(secondPacketizer.PacketizeAccessUnit(
-                frames[1].AccessUnit.Bytes,
-                output.ProgramClockReference27Mhz / 300,
-                output.PresentationTimestamp90Khz,
-                (ushort)(output.ProgramClockReference27Mhz % 300)));
+                5_000_000 + MiPlaySharedOutputTimeline.CalculateEncoderPresentationTimeMicroseconds(index) +
+                (recoverDuringHistory && index > 60 ? 500_000UL : 0));
+            var firstPacket = Assert.Single(firstPacketizer.PacketizeSharedAccessUnit(frames[0].AccessUnit.Bytes, output));
+            var secondPacket = Assert.Single(secondPacketizer.PacketizeSharedAccessUnit(frames[1].AccessUnit.Bytes, output));
             Assert.Equal(firstPacket.WireFrame, secondPacket.WireFrame);
+            originalTimestamps[index] = firstPacket.Timestamp90Khz;
+            if (recoverDuringHistory && index == 60)
+            {
+                var advance = timeline.RecoverAfterSend(index,
+                    5_500_000 + MiPlaySharedOutputTimeline.CalculateEncoderPresentationTimeMicroseconds(index));
+                Assert.Equal(45_000U, advance);
+                firstPacketizer.AdvanceTimeline90Khz(advance);
+                secondPacketizer.AdvanceTimeline90Khz(advance);
+            }
 
             await Task.WhenAll(
                 Complete(sends, firstSend, index, 1_000_000 + index * 21_333),
@@ -61,11 +86,8 @@ public sealed class MiPlayDynamicLateJoinReplayTests
         foreach (var replay in history)
         {
             var output = timeline.GetTimestamp(replay.AccessUnitIndex, 99_000_000);
-            lastReplayPacket = Assert.Single(latePacketizer.PacketizeAccessUnit(
-                replay.AccessUnit.Bytes,
-                output.ProgramClockReference27Mhz / 300,
-                output.PresentationTimestamp90Khz,
-                (ushort)(output.ProgramClockReference27Mhz % 300)));
+            lastReplayPacket = Assert.Single(latePacketizer.PacketizeSharedAccessUnit(replay.AccessUnit.Bytes, output));
+            Assert.Equal(originalTimestamps[replay.AccessUnitIndex], lastReplayPacket.Timestamp90Khz);
         }
 
         MiPlaySharedSendParticipant lateSend = default;
@@ -73,6 +95,8 @@ public sealed class MiPlayDynamicLateJoinReplayTests
             AudioChannelRoute.Stereo,
             joinIndex => lateSend = sends.Register(joinIndex));
         Assert.Equal(100, late.StartAccessUnitIndex);
+        var firstNextSequence = firstPacketizer.NextSequenceNumber;
+        var secondNextSequence = secondPacketizer.NextSequenceNumber;
 
         var livePublish = broadcast.PublishAsync(
             StereoFrame(source, 100),
@@ -84,28 +108,19 @@ public sealed class MiPlayDynamicLateJoinReplayTests
         await livePublish;
         var liveOutput = timeline.GetTimestamp(
             100,
-            5_000_000 + MiPlaySharedOutputTimeline.CalculateEncoderPresentationTimeMicroseconds(100));
-        var firstLive = Assert.Single(firstPacketizer.PacketizeAccessUnit(
-            liveFrames[0].AccessUnit.Bytes,
-            liveOutput.ProgramClockReference27Mhz / 300,
-            liveOutput.PresentationTimestamp90Khz,
-            (ushort)(liveOutput.ProgramClockReference27Mhz % 300)));
-        var secondLive = Assert.Single(secondPacketizer.PacketizeAccessUnit(
-            liveFrames[1].AccessUnit.Bytes,
-            liveOutput.ProgramClockReference27Mhz / 300,
-            liveOutput.PresentationTimestamp90Khz,
-            (ushort)(liveOutput.ProgramClockReference27Mhz % 300)));
-        var lateLive = Assert.Single(latePacketizer.PacketizeAccessUnit(
-            liveFrames[2].AccessUnit.Bytes,
-            liveOutput.ProgramClockReference27Mhz / 300,
-            liveOutput.PresentationTimestamp90Khz,
-            (ushort)(liveOutput.ProgramClockReference27Mhz % 300)));
+            5_000_000 + MiPlaySharedOutputTimeline.CalculateEncoderPresentationTimeMicroseconds(100) +
+            (recoverDuringHistory ? 500_000UL : 0));
+        var firstLive = Assert.Single(firstPacketizer.PacketizeSharedAccessUnit(liveFrames[0].AccessUnit.Bytes, liveOutput));
+        var secondLive = Assert.Single(secondPacketizer.PacketizeSharedAccessUnit(liveFrames[1].AccessUnit.Bytes, liveOutput));
+        var lateLive = Assert.Single(latePacketizer.PacketizeSharedAccessUnit(liveFrames[2].AccessUnit.Bytes, liveOutput));
 
         Assert.NotNull(lastReplayPacket);
         Assert.Equal(unchecked((ushort)(lastReplayPacket.SequenceNumber + 1)), lateLive.SequenceNumber);
         Assert.Equal(firstLive.Timestamp90Khz, lateLive.Timestamp90Khz);
         Assert.Equal(secondLive.Timestamp90Khz, lateLive.Timestamp90Khz);
         Assert.NotEqual(firstLive.SequenceNumber, lateLive.SequenceNumber);
+        Assert.Equal(firstNextSequence, firstLive.SequenceNumber);
+        Assert.Equal(secondNextSequence, secondLive.SequenceNumber);
         Assert.All(liveFrames, frame => Assert.True(frame.ParticipatesInSendBarrier));
 
         var completed = await Task.WhenAll(
@@ -113,6 +128,19 @@ public sealed class MiPlayDynamicLateJoinReplayTests
             Complete(sends, secondSend, 100, 3_133_400),
             Complete(sends, lateSend, 100, 3_133_500));
         Assert.All(completed, value => Assert.Equal(0.2, value.SendCompletionSkewMilliseconds, 3));
+
+        // A later recovery must be applied once to both existing and newly joined senders.
+        var secondAdvance = timeline.RecoverAfterSend(100,
+            5_300_000 + MiPlaySharedOutputTimeline.CalculateEncoderPresentationTimeMicroseconds(100) +
+            (recoverDuringHistory ? 500_000UL : 0));
+        foreach (var packetizer in new[] { firstPacketizer, secondPacketizer, latePacketizer })
+            packetizer.AdvanceTimeline90Khz(secondAdvance);
+        var afterSecondRecovery = timeline.GetTimestamp(101,
+            5_300_000 + MiPlaySharedOutputTimeline.CalculateEncoderPresentationTimeMicroseconds(101) +
+            (recoverDuringHistory ? 500_000UL : 0));
+        var continued = new[] { firstPacketizer, secondPacketizer, latePacketizer }
+            .Select(packetizer => Assert.Single(packetizer.PacketizeSharedAccessUnit(source, afterSecondRecovery))).ToArray();
+        Assert.All(continued, packet => Assert.Equal(continued[0].Timestamp90Khz, packet.Timestamp90Khz));
     }
 
     private static IReadOnlyDictionary<AudioChannelRoute, MiPlayEncodedAccessUnit> StereoFrame(

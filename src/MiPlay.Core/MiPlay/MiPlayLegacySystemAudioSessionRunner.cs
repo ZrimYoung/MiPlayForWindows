@@ -946,11 +946,10 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 // PCR/TIME_OFFSET use the tablet packetization clock above;
                 // capture metadata remains diagnostic and never substitutes
                 // for the encoder's normalized media PTS.
-                var packets = packetizer.PacketizeAccessUnit(
-                    accessUnit,
-                    liveProgramClockReference90Khz,
-                    outputTimestamp?.PresentationTimestamp90Khz,
-                    liveProgramClockReferenceExtension);
+                var packets = outputTimestamp is { } sharedTimestamp
+                    ? packetizer.PacketizeSharedAccessUnit(accessUnit, sharedTimestamp)
+                    : packetizer.PacketizeAccessUnit(accessUnit, liveProgramClockReference90Khz,
+                        liveProgramClockReferenceExtension: liveProgramClockReferenceExtension);
                 if (packets.Count is < 1 or > 2)
                 {
                     throw new InvalidOperationException("An AAC access unit exceeded the validated two-fragment boundary.");

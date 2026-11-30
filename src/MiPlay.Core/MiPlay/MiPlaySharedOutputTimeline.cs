@@ -73,7 +73,8 @@ internal sealed class MiPlaySharedOutputTimeline
                 MiPlayWfdMediaClock.CreateTabletProgramClockReference27Mhz(outputMicroseconds),
                 corrected,
                 correctionCount,
-                correctionMicroseconds);
+                correctionMicroseconds,
+                transportAdvance90Khz);
             previousOutputMicroseconds = outputMicroseconds;
             lastAccessUnitIndex = accessUnitIndex;
             retainedTimestamps.Add(accessUnitIndex, current);
@@ -141,4 +142,5 @@ internal readonly record struct MiPlayOutputTimestamp(
     ulong ProgramClockReference27Mhz,
     bool Corrected,
     long CorrectionCount,
-    ulong TotalCorrectionMicroseconds);
+    ulong TotalCorrectionMicroseconds,
+    ulong TransportAdvance90Khz = 0);
