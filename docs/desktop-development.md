@@ -111,7 +111,7 @@ Mac 更多设置可开启「读取 Apple Music 歌词（实验）」，需要用
 
 独立设置窗口的「封面」页支持 JPEG（默认）、PNG 与 WebP。设置保存后会重新处理并补送当前封面；不需要停止音频。JPEG/WebP 的质量值控制有损编码，100 不代表无损；PNG 不使用质量值。符合所选格式、尺寸、字节上限及单帧/方向条件的原图可以直接发送。
 
-`python scripts/prepare-desktop-webp-windows.py` 从依赖清单中的官方 libwebp 1.6.0 源码和固定 SHA-256 构建 x64 编解码库。Windows 打包脚本会先准备此库，随包携带 DLL、许可、PATENTS 和构建配方。使用静态 MSVC 运行库，封面编码、WebP 输入解码及本地预览不依赖另装商店扩展。源码运行前也需准备此库；不可用时隐藏 WebP 选项，已保存的 WebP 偏好暂以 JPEG 输出并显示原因。
+`python scripts/prepare-desktop-webp-windows.py` 从依赖清单中的官方 libwebp 1.6.0 源码和固定 SHA-256 构建 x64 编解码库，首次构建需要 Visual Studio 的 MSVC x64 C++ 工具。Windows 打包脚本会先准备此库，随包携带 DLL、许可、PATENTS 和构建配方。使用静态 MSVC 运行库，封面编码、WebP 输入解码及本地预览不依赖另装商店扩展。源码运行前也需准备此库；不可用时隐藏 WebP 选项，已保存的 WebP 偏好暂以 JPEG 输出并显示原因。
 
 输入图片最多 8 MiB、6400 万像素；封面输出仍受最长边及最大 1 MiB 字节上限约束。设置中的「当前输出」显示实际编码结果。接收端显示兼容性独立于本机编解码能力；如设备无法显示 WebP，改用 JPEG。本次不增加在线高清封面搜索，系统媒体提供的原图分辨率仍决定可用细节。
 
