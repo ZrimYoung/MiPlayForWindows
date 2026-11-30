@@ -21,6 +21,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
     private readonly object stateGate = new();
     private readonly SemaphoreSlim refresh = new(0, 1), commands = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
+    private readonly AppleMusicArtworkEnhancer artworkEnhancer;
     private GlobalSystemMediaTransportControlsSessionManager? manager;
     private Session? session;
     private AudioSourceItem? captureSource;
@@ -30,12 +31,16 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
     private string sourceName = "";
     private byte[]? sourceArtwork;
     private PreparedArtwork? preparedArtwork;
+    private byte[]? preparedSource;
+    private byte[]? failedEnhancedSource;
+    private ArtworkOptions? failedEnhancedOptions;
+    private string artworkSourceStatus = "", artworkOrigin = "";
     private ArtworkOptions? preparedOptions;
     private Task? worker;
     private long contentRevision, uiRevision, bindingRevision, recordingRevision;
     private int metadataDirty = 1;
     private volatile bool disposed, busy;
-    private bool mediaEnabled;
+    private bool mediaEnabled, highResolutionEnabled;
     private volatile bool ordinaryMediaSuspended;
     private DateTimeOffset lastMetadataRead;
     private volatile string commandStatus = "";
@@ -43,10 +48,16 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
     public MediaPreferences Preferences { get; }
 
     public WindowsMediaBridge(DesktopController controller, DispatcherQueue dispatcher, string profileDirectory)
+        : this(controller, dispatcher, profileDirectory, new AppleMusicCachedArtworkResolver()) { }
+
+    internal WindowsMediaBridge(DesktopController controller, DispatcherQueue dispatcher, string profileDirectory,
+        IAppleMusicArtworkResolver artworkResolver)
     {
         this.controller = controller; this.dispatcher = dispatcher;
         Preferences = new(profileDirectory);
         mediaEnabled = Preferences.Enabled;
+        highResolutionEnabled = Preferences.AppleMusicHighResolution;
+        artworkEnhancer = new(artworkResolver, () => Signal());
         ViewModel.SetExecutor(ExecuteAsync);
     }
 
@@ -75,6 +86,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             if (disposed || (Equals(captureSource, next) && ordinaryMediaSuspended == value.SuppressOrdinaryMedia)) return;
             ordinaryMediaSuspended = value.SuppressOrdinaryMedia;
             captureSource = next; contentRevision++; bindingRevision++; commandStatus = "";
+            artworkEnhancer.Reset();
             ClearCurrentLocked(ordinaryMediaSuspended ? "影院或同步测试期间暂停普通歌曲信息" : "正在读取所选音源的媒体信息…",
                 ordinaryMediaSuspended ? "" : next?.DisplayName ?? "");
         }
@@ -86,12 +98,29 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         {
             if (disposed) return;
             contentRevision++;
+            var enhancementChanged = highResolutionEnabled != Preferences.AppleMusicHighResolution;
+            if (enhancementChanged || !Preferences.Enabled)
+            {
+                highResolutionEnabled = Preferences.AppleMusicHighResolution;
+                artworkEnhancer.Reset();
+            }
             if (mediaEnabled != Preferences.Enabled)
             {
                 mediaEnabled = Preferences.Enabled; bindingRevision++; commandStatus = "";
                 ClearCurrentLocked(mediaEnabled ? "正在读取系统媒体信息…" : "已关闭系统媒体信息");
             }
-            else controller.UpdateMedia(null);
+            else
+            {
+                controller.UpdateMedia(null);
+                if (enhancementChanged)
+                {
+                    // Revoke the old enhanced display immediately. Keep the song
+                    // and controls while the ordinary observer restores its cover.
+                    current = current with { Artwork = null, ArtworkSummary = "正在重新处理当前封面…",
+                        ArtworkSourceStatus = highResolutionEnabled ? "正在查找 Apple Music 高清封面…" : "已关闭 Apple Music 高清封面" };
+                    Post(current);
+                }
+            }
         }
         Signal(true);
     }
@@ -204,6 +233,8 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             if (!same)
             {
                 sourceArtwork = null; preparedArtwork = null; preparedOptions = null; commandStatus = "";
+                preparedSource = failedEnhancedSource = null; failedEnhancedOptions = null;
+                artworkOrigin = artworkSourceStatus = ""; artworkEnhancer.Reset();
                 Publish(BuildPresentation(incoming, position, playing, playback, null), rate, revision);
             }
             byte[]? bytes = null;
@@ -216,18 +247,49 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             else if (!same) sourceArtwork = null;
             track = incoming;
         }
-        var options = Preferences.Artwork;
-        if (sourceArtwork is not null && preparedOptions != options)
-        {
-            try { preparedArtwork = await WindowsArtworkEncoder.EncodeAsync(sourceArtwork, options, token).WaitAsync(TimeSpan.FromSeconds(5), token); }
-            catch (Exception e) when (e is not OperationCanceledException) { preparedArtwork = null; }
-            preparedOptions = options;
-        }
         if (track is null) return;
         var timedTrack = track with { DurationSeconds = duration > 0 ? duration : track.DurationSeconds };
         if (track != timedTrack) { lock (stateGate) recordingRevision++; }
         track = timedTrack;
+        EnhancementSnapshot enhancement;
+        lock (stateGate)
+        {
+            if (disposed || ordinaryMediaSuspended || revision != contentRevision || !Preferences.Enabled) return;
+            var bindingKey = $"{bindingRevision}:{recordingRevision}:{SourceKeyLocked()}";
+            enhancement = artworkEnhancer.Request(new(track, sourceArtwork, bindingKey), Preferences.AppleMusicHighResolution);
+        }
+        artworkSourceStatus = enhancement.Status;
+        var options = Preferences.Artwork;
+        var failedEnhancement = enhancement.Bytes is not null && ReferenceEquals(enhancement.Bytes, failedEnhancedSource) && failedEnhancedOptions == options;
+        var enhancedBytes = failedEnhancement ? null : enhancement.Bytes;
+        if (failedEnhancement) artworkSourceStatus = "高清封面处理失败，使用系统封面";
+        var effectiveArtwork = enhancedBytes ?? sourceArtwork;
+        var origin = enhancedBytes is null ? "" : enhancement.Status;
+        if (effectiveArtwork is not null && (preparedOptions != options || !ReferenceEquals(preparedSource, effectiveArtwork)))
+        {
+            var previous = preparedArtwork;
+            var previousSource = preparedSource;
+            var previousOptions = preparedOptions;
+            preparedArtwork = await PrepareArtworkAsync(effectiveArtwork, options, token);
+            if (preparedArtwork is null && enhancedBytes is not null)
+            {
+                failedEnhancedSource = enhancedBytes; failedEnhancedOptions = options;
+                artworkSourceStatus = "高清封面处理失败，使用系统封面";
+                effectiveArtwork = sourceArtwork; origin = "";
+                preparedArtwork = ReferenceEquals(previousSource, sourceArtwork) && previousOptions == options ? previous
+                    : sourceArtwork is null ? null : await PrepareArtworkAsync(sourceArtwork, options, token);
+            }
+            preparedOptions = options; preparedSource = effectiveArtwork; artworkOrigin = origin;
+        }
         Publish(BuildPresentation(track, position, playing, playback, preparedArtwork), rate, revision);
+    }
+
+    private static async Task<PreparedArtwork?> PrepareArtworkAsync(byte[] bytes, ArtworkOptions options, CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try { return await WindowsArtworkEncoder.EncodeAsync(bytes, options, timeout.Token).WaitAsync(timeout.Token); }
+        catch (Exception) when (!token.IsCancellationRequested) { return null; }
     }
 
     private MediaPresentation BuildPresentation(MediaTrack item, double position, bool playing,
@@ -237,7 +299,8 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         return new(item, sourceName, position, playing, controls.IsPreviousEnabled,
             controls.IsPlayPauseToggleEnabled || (playing ? controls.IsPauseEnabled : controls.IsPlayEnabled),
             controls.IsNextEnabled, controls.IsPlaybackPositionEnabled, artwork?.Bytes,
-            artwork?.Summary ?? "当前没有可用封面", commandStatus, busy);
+            artwork is null ? "当前没有可用封面" : artwork.Summary + (artworkOrigin.Length == 0 ? "" : " · " + artworkOrigin),
+            commandStatus, busy, ArtworkSourceStatus: artworkSourceStatus);
     }
 
     private void Publish(MediaPresentation value, double rate, long revision)
@@ -279,7 +342,12 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         var revision = Interlocked.Increment(ref uiRevision);
         dispatcher.TryEnqueue(() => { if (!disposed && revision == Volatile.Read(ref uiRevision)) ViewModel.Apply(value); });
     }
-    private void ResetContent() { track = null; sourceArtwork = null; preparedArtwork = null; preparedOptions = null; }
+    private void ResetContent()
+    {
+        track = null; sourceArtwork = null; preparedArtwork = null; preparedOptions = null; preparedSource = null;
+        failedEnhancedSource = null; failedEnhancedOptions = null;
+        artworkOrigin = artworkSourceStatus = ""; artworkEnhancer.Reset();
+    }
     private static string Text(string? text) => string.IsNullOrEmpty(text) ? "" : text[..Math.Min(512, text.Length)].Replace('\0', ' ');
     private static string SourceDisplayName(string id)
     {
@@ -365,9 +433,9 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         return target.TryChangePlaybackPositionAsync(Math.Clamp(requested.Ticks, minimum.Ticks, maximum.Ticks));
     }
 
-    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; } Signal(true); }
-    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; } Signal(true); }
-    private void OnMediaChanged(Session sender, MediaPropertiesChangedEventArgs args) { lock (stateGate) contentRevision++; Signal(true); }
+    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; artworkEnhancer.Reset(); } Signal(true); }
+    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; artworkEnhancer.Reset(); } Signal(true); }
+    private void OnMediaChanged(Session sender, MediaPropertiesChangedEventArgs args) { lock (stateGate) { contentRevision++; artworkEnhancer.Reset(); } Signal(true); }
     private void OnPlaybackChanged(Session sender, PlaybackInfoChangedEventArgs args) => Signal();
     private void OnTimelineChanged(Session sender, TimelinePropertiesChangedEventArgs args) => Signal();
     private void DetachSession()
@@ -392,9 +460,10 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             disposed = true; contentRevision++; uiRevision++;
             ViewModel.SetExecutor((_, _, _) => Task.CompletedTask);
             controller.Changed -= OnCaptureChanged; Preferences.Changed -= OnPreferencesChanged;
-            controller.UpdateMedia(null); lifetime.Cancel();
+            controller.UpdateMedia(null); lifetime.Cancel(); artworkEnhancer.Reset();
         }
         if (worker is not null) await worker.ConfigureAwait(false);
+        await artworkEnhancer.DisposeAsync().ConfigureAwait(false);
         await commands.WaitAsync().ConfigureAwait(false); commands.Release();
         lifetime.Dispose(); refresh.Dispose(); commands.Dispose();
     }

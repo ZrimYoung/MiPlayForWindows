@@ -88,14 +88,30 @@ public sealed class MediaPolicyTests
         var directory = Path.Combine(Path.GetTempPath(), "MiPlay-media-tests-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var preferences = new MediaPreferences(directory, () => false) { Enabled = false, ArtworkFormat = "WebP", MaxDimension = 99999, MaxBytes = 99999999, Quality = 999 };
+            var preferences = new MediaPreferences(directory, () => false) { Enabled = false, ArtworkFormat = "WebP", MaxDimension = 99999, MaxBytes = 99999999, Quality = 999, AppleMusicHighResolution = true };
             var reloaded = new MediaPreferences(directory, () => false);
             Assert.False(reloaded.Enabled); Assert.Equal("WebP", reloaded.ArtworkFormat);
+            Assert.True(reloaded.AppleMusicHighResolution);
             Assert.Equal(2048, reloaded.MaxDimension); Assert.Equal(1024 * 1024, reloaded.MaxBytes); Assert.Equal(100, reloaded.Quality);
             Assert.Equal(new[] { "JPEG", "PNG" }, reloaded.AvailableFormats);
             var text = File.ReadAllText(Path.Combine(directory, "windows-media-preferences.json"));
             Assert.DoesNotContain("Title", text); Assert.DoesNotContain("ArtworkBase64", text);
             reloaded.ResetArtwork(); Assert.Equal(1024, reloaded.MaxDimension); Assert.False(reloaded.Enabled);
+            Assert.False(reloaded.AppleMusicHighResolution);
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+    [Fact]
+    public void LegacyMediaPreferencesDoNotEnableNetworkEnhancement()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "MiPlay-media-legacy-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(Path.Combine(directory, "windows-media-preferences.json"), "{\"ArtworkFormat\":\"PNG\",\"MaxDimension\":512}");
+            var preferences = new MediaPreferences(directory);
+            Assert.False(preferences.AppleMusicHighResolution); Assert.Equal("PNG", preferences.ArtworkFormat);
+            Assert.Equal(512, preferences.MaxDimension);
         }
         finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
     }

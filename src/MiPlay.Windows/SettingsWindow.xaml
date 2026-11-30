@@ -144,6 +144,9 @@
             </ComboBox>
             <NumberBox x:Name="ArtworkQualityChoice" Header="编码质量" Minimum="30" Maximum="100" SmallChange="5" LargeChange="10" SpinButtonPlacementMode="Compact" ValueChanged="OnArtworkQualityChanged" />
             <ToggleSwitch x:Name="ArtworkPreserveToggle" Header="保留符合限制的原图" OnContent="开启" OffContent="关闭" Toggled="OnArtworkPreserveChanged" />
+            <ToggleSwitch x:Name="AppleMusicHighResolutionToggle" Header="获取 Apple Music 高清封面（实验）" OnContent="开启" OffContent="关闭" Toggled="OnAppleMusicHighResolutionChanged" />
+            <TextBlock Text="读取 Apple Music 的封面缓存，可能联网获取高清图；找不到匹配时使用系统封面。无需开发者密钥。投送图片仍受上方尺寸和大小上限限制。" TextWrapping="Wrap" Opacity="0.75" />
+            <TextBlock x:Name="ArtworkSourceStatus" Text="{Binding ArtworkSourceStatus}" TextWrapping="Wrap" Opacity="0.75" />
             <TextBlock Text="设置立即保存，当前封面会重新处理并同步到音箱。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
             <TextBlock x:Name="ArtworkOutputSummary" Text="{Binding ArtworkSummary}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
             <Button Content="恢复默认" Click="OnResetArtwork" />

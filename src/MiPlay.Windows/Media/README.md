@@ -29,7 +29,31 @@ application is matched using its OS AppUserModelId or exact executable identifie
 an unavailable or unrecognized identity produces empty metadata rather than using
 an unrelated player. GSMTC identifies the source application, not a PID, so it does
 not prove which of several instances of the same application owns a session.
-No lyric lookup or player-specific online search is performed.
+No lyric lookup or title-based online search is performed.
+
+The optional Apple Music high-resolution switch defaults off, including when
+loading older preferences. It checks only the dedicated `artwork.sqlite` and
+image directories in the known Music library and two AMPLibraryAgent caches.
+The read-only Windows SQLite connection follows the live WAL; schema changes,
+unavailable files, ambiguous matches and unsupported addresses fall back to the
+system cover. At most 128 recent rows and 32 MiB of images are inspected per
+attempt. Byte-identical current artwork takes priority over strict spatial image
+comparison. Cache times and song names never establish picture identity.
+
+A matching cache record can supply a larger local picture or an Apple CDN image
+address. The verified `Music.../v4/...` asset path format is also supported.
+Only HTTPS Apple image hosts are fetched, with three checked redirects, a
+15-second deadline and 8 MiB response limit; downloaded content must match the
+current picture and have larger dimensions. No Apple Music catalog API,
+developer token, account cookie or encrypted library database is used.
+
+Resolution lookup runs in a separate cancellable worker, with one active request
+and one replacement pending. Source, recording, duration, thumbnail and binding
+changes invalidate old results. System artwork is available while lookup runs;
+misses retry no sooner than 30 seconds. Preference changes re-encode the current
+source. An enhanced-image encoding failure restores the system cover. Disabling
+the switch immediately withdraws the old enhanced preview. Downloaded pictures
+stay in bounded process memory; output still honors the chosen format/size limits.
 
 Cinema playback and synchronization reserve a separate audio input. While that
 reservation is active, the ordinary media card and forwarding are cleared and

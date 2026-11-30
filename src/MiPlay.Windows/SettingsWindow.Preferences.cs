@@ -29,8 +29,10 @@ public sealed partial class SettingsWindow
         ArtworkQualityChoice.Value = MediaOptions.Quality;
         ArtworkQualityChoice.IsEnabled = MediaOptions.ArtworkFormat != "PNG";
         ArtworkPreserveToggle.IsOn = MediaOptions.PreserveOriginal;
+        AppleMusicHighResolutionToggle.IsOn = MediaOptions.AppleMusicHighResolution;
         MediaEnabledToggle.IsOn = MediaOptions.Enabled;
         ArtworkOutputSummary.DataContext = application.NowPlaying;
+        ArtworkSourceStatus.DataContext = application.NowPlaying;
         UpdateArtworkFormatHint();
         updatingPreferences = false;
     }
@@ -98,6 +100,7 @@ public sealed partial class SettingsWindow
     private void OnArtworkQualityChanged(NumberBox sender, NumberBoxValueChangedEventArgs args) => SavePreference(() =>
     { if (double.IsFinite(args.NewValue)) MediaOptions.Quality = (int)args.NewValue; });
     private void OnArtworkPreserveChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.PreserveOriginal = ArtworkPreserveToggle.IsOn);
+    private void OnAppleMusicHighResolutionChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.AppleMusicHighResolution = AppleMusicHighResolutionToggle.IsOn);
     private void OnMediaEnabledChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.Enabled = MediaEnabledToggle.IsOn);
     private void OnResetArtwork(object sender, RoutedEventArgs args) => SavePreference(() => { MediaOptions.ResetArtwork(); InitializePreferences(); });
 }
