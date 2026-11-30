@@ -14,7 +14,7 @@ internal sealed class OutputSynchronizationWindow : Window
     private OutputSynchronization draft;
     private readonly ComboBox reference = new() { Header = "基准音响", DisplayMemberPath = "Name", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox target = new() { Header = "调整哪台音响", DisplayMemberPath = "Name", HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly NumberBox buffer = new() { Header = "播放缓冲（毫秒）", Minimum = 0, Maximum = 2000, SmallChange = 50, Value = 1000 };
+    private readonly DelayEditor buffer = new() { Header = "播放缓冲", Value = 1000 };
     private readonly TextBlock adjustment = new() { TextWrapping = TextWrapping.Wrap, FontSize = 24 };
     private readonly TextBlock effectiveDelay = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap };
@@ -33,7 +33,7 @@ internal sealed class OutputSynchronizationWindow : Window
     internal FrameworkElement RootElement { get; }
     internal ComboBox ReferenceSelector => reference;
     internal ComboBox TargetSelector => target;
-    internal NumberBox BufferEditor => buffer;
+    internal DelayEditor BufferEditor => buffer;
     internal OutputSynchronization Draft => draft.Copy();
 
     internal OutputSynchronizationWindow(DesktopController controller)
@@ -151,10 +151,10 @@ internal sealed class OutputSynchronizationWindow : Window
         };
         buffer.ValueChanged += (_, args) =>
         {
-            if (updating || busy || !double.IsFinite(args.NewValue)) return;
+            if (updating || busy || !double.IsFinite(buffer.Value)) return;
             try
             {
-                var next = draft with { BufferMilliseconds = (int)Math.Round(args.NewValue) };
+                var next = draft with { BufferMilliseconds = (int)Math.Round(buffer.Value) };
                 next.Validate(); draft = next; dirty = true;
             }
             catch (Exception ex) { ShowError(ex.Message); }

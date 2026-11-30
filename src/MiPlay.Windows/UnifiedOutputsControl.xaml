@@ -1,6 +1,7 @@
 <UserControl x:Class="MiPlay.Windows.UnifiedOutputsControl"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:MiPlay.Windows">
   <ItemsControl x:Name="OutputGroups" ItemsSource="{Binding Groups}">
     <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="12" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
     <ItemsControl.ItemTemplate>
@@ -28,8 +29,7 @@
                       <Expander x:Name="OutputOptions" Header="音量、延迟与声道" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="12">
                           <Slider x:Name="OutputVolume" Header="音量" Value="{Binding Volume, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}" Minimum="0" Maximum="100" StepFrequency="1" AutomationProperties.Name="输出音量" />
-                          <NumberBox x:Name="OutputDelay" Header="延迟 (ms)" Value="{Binding Delay, Mode=TwoWay}" Minimum="0" Maximum="2000"
-                                     SmallChange="1" LargeChange="10" SpinButtonPlacementMode="Inline" IsEnabled="{Binding CanAdjust}" AutomationProperties.Name="输出延迟，毫秒" />
+                          <local:DelayEditor x:Name="OutputDelay" Value="{Binding Delay, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}" />
                           <TextBlock Text="{Binding ChannelSummary}" TextWrapping="Wrap" />
                           <Button Content="配置影院声道" Command="{Binding EditChannelsCommand}" IsEnabled="{Binding CanEditChannels}" />
                           <TextBlock Text="延迟为播放预留时间，实际出声还取决于设备和驱动。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
