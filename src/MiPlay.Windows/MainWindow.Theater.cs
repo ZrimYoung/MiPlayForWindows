@@ -11,17 +11,9 @@ public sealed partial class MainWindow
     private void UpdateModePanels()
     {
         var cinema = ModeSelector.SelectedItem == CinemaMode;
-        OrdinarySourcePane.Visibility = OrdinaryHeading.Visibility = OrdinaryOutputs.Visibility =
+        OrdinaryHeading.Visibility = OrdinaryOutputs.Visibility =
             cinema ? Visibility.Collapsed : Visibility.Visible;
         CinemaPane.Visibility = cinema ? Visibility.Visible : Visibility.Collapsed;
-        UpdatePlaybackStatus();
-    }
-
-    private void UpdatePlaybackStatus()
-    {
-        var idleCinema = ModeSelector.SelectedItem == CinemaMode &&
-            theaterEditor is not { Casting: true } && theaterEditor is not { HasOrdinaryCast: true };
-        PlaybackStatus.Visibility = idleCinema ? Visibility.Collapsed : Visibility.Visible;
     }
 
     internal void UpdateTheaterMode(TheaterWindow editor)
@@ -39,7 +31,6 @@ public sealed partial class MainWindow
         TheaterToggle.IsEnabled = !switchingTheater && !editor.OtherSession;
         TheaterEdit.Visibility = editor.CanStart || editor.Casting || editor.OtherSession ? Visibility.Visible : Visibility.Collapsed;
         viewModel.UpdateCinemaState(editor.Casting, editor.PlayingDevices);
-        UpdatePlaybackStatus();
     }
 
     private async void OnTheaterToggle(object sender, RoutedEventArgs args)

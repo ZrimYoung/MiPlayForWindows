@@ -116,7 +116,7 @@ public sealed partial class WindowsViewModel : ObservableModel, IAsyncDisposable
         get
         {
             var count = Items.Sum(i => i.SelectedMemberCount);
-            return CinemaPlaying ? "正在使用家庭影院" : count > 0 ? $"正在投放到 {count} 台音箱" : "选择音箱，开始投放";
+            return CinemaPlaying ? "正在使用家庭影院" : count > 0 ? $"正在投放到 {count} 台音箱" : "准备投放";
         }
     }
 

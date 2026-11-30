@@ -4,6 +4,8 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using DLNACast.Core.Models;
+using DLNACast.Core.Abstractions;
 using MiPlay.Core.Audio;
 using MiPlay.Desktop.Services;
 using MiPlay.Platform.Windows;
@@ -16,6 +18,9 @@ namespace MiPlay.Windows;
 public sealed partial class TheaterWindow : Window
 {
     private readonly DesktopController controller;
+    private readonly IAudioSourceCatalog capturePlatform;
+    private AudioSourceItem? applicationSource;
+    private bool HasInput => applicationSource is not null || SelectedEndpoint is not null;
     private readonly TheaterCastGroup group;
     private readonly string profilePath;
     private readonly SemaphoreSlim playbackGate = new(1, 1);
@@ -36,9 +41,11 @@ public sealed partial class TheaterWindow : Window
     private long captureGeneration;
     internal FrameworkElement RootElement => Root;
 
-    internal TheaterWindow(DesktopController controller, string profileDirectory)
+    internal TheaterWindow(DesktopController controller, string profileDirectory, IAudioSourceCatalog capturePlatform)
     {
         this.controller = controller;
+        this.capturePlatform = capturePlatform;
+        applicationSource = controller.Snapshot.AudioSource;
         group = controller.CreateTheaterCastGroup();
         profilePath = Path.Combine(profileDirectory, "theater.json");
         InitializeComponent();
@@ -143,7 +150,7 @@ public sealed partial class TheaterWindow : Window
             try
             {
                 await Task.WhenAll(activeRoutes.Values.SelectMany(route =>
-                    new[] { route.Delay.DisposeAsync().AsTask(), route.Volume.DisposeAsync().AsTask() }));
+                    route.Delays.Values.Append(route.Volume).Select(sender => sender.DisposeAsync().AsTask())));
             }
             finally
             {
@@ -198,21 +205,22 @@ public sealed partial class TheaterWindow : Window
     internal async Task StartConfiguredAsync()
     {
         Error.IsOpen = false;
-        if (SelectedEndpoint is not { } endpoint)
+        await StopInputDetectionAsync();
+        applicationSource = controller.Snapshot.AudioSource;
+        if (!HasInput)
         {
             CaptureOptions.IsExpanded = true;
             Endpoint.Focus(FocusState.Programmatic);
             throw new InvalidOperationException("请选择虚拟声卡的录音端。");
         }
-        await StopInputDetectionAsync();
         if (HasDraft) SaveProfile();
         lastReading = null;
         var assignments = BuildAssignments(networkRows, null, null, out var rowIds);
-        var local = LocalEnabled.IsOn ? PrepareLocal(null, endpoint.Id) : null;
+        var captureId = applicationSource is null ? SelectedEndpoint?.Id : null;
+        var local = LocalEnabled.IsOn ? PrepareLocal(null, captureId) : null;
         var generation = ++captureGeneration;
-        await StartAsync(ReadSource(endpoint.Id, SurroundStrength, reading => OnReading(reading, generation),
-            (TheaterCaptureMode)CaptureFormat.SelectedIndex, default, SurroundMode),
-            assignments, rowIds, local, endpoint.Id, true, false);
+        await StartAsync(ReadSelectedInput(generation, default),
+            assignments, rowIds, local, captureId, true, false);
     }
 
     private async void OnCalibration(object sender, RoutedEventArgs args) => await RunAsync(async () =>
@@ -228,9 +236,9 @@ public sealed partial class TheaterWindow : Window
         if (preview is not null) { await StopInputDetectionAsync(); return; }
         await RunAsync(async () =>
         {
-            var endpoint = SelectedEndpoint ?? throw new InvalidOperationException("请选择虚拟声卡的录音端。");
-            var mode = (TheaterCaptureMode)CaptureFormat.SelectedIndex;
-            await DetectInputAsync(token => DrainPreviewAsync(endpoint.Id, mode, SurroundStrength, SurroundMode, token));
+            applicationSource = controller.Snapshot.AudioSource;
+            if (!HasInput) throw new InvalidOperationException("请选择虚拟声卡的录音端。");
+            await DetectInputAsync(DrainPreviewAsync);
         });
     }
 
@@ -267,10 +275,17 @@ public sealed partial class TheaterWindow : Window
     internal Func<string, float, Action<TheaterCaptureReading>, TheaterCaptureMode, CancellationToken, TheaterSurroundMode,
         IAsyncEnumerable<TheaterAudioBlock>> ReadSource { get; set; } = WindowsTheaterCapture.ReadAsync;
 
-    private async Task DrainPreviewAsync(string endpointId, TheaterCaptureMode mode, float strength, TheaterSurroundMode surroundMode, CancellationToken token)
+    private IAsyncEnumerable<TheaterAudioBlock> ReadSelectedInput(long generation, CancellationToken token)
     {
-        var generation = ++captureGeneration;
-        await foreach (var _ in ReadSource(endpointId, strength, reading => OnReading(reading, generation), mode, token, surroundMode)
+        void Notify(TheaterCaptureReading reading) => OnReading(reading, generation);
+        return applicationSource is { } source
+            ? WindowsTheaterApplicationCapture.ReadAsync(capturePlatform, source, SurroundStrength, SurroundMode, Notify, token)
+            : ReadSource(SelectedEndpoint!.Id, SurroundStrength, Notify, (TheaterCaptureMode)CaptureFormat.SelectedIndex, token, SurroundMode);
+    }
+
+    private async Task DrainPreviewAsync(CancellationToken token)
+    {
+        await foreach (var _ in ReadSelectedInput(++captureGeneration, token)
             .ConfigureAwait(false)) { }
     }
 
@@ -300,7 +315,7 @@ public sealed partial class TheaterWindow : Window
                 localTransferred = true;
                 foreach (var (row, ids) in rowIds)
                     activeRoutes.Add(row, new(ids,
-                        new LatestValueSender(120, value => SendGroupValueAsync(ids, value, true, token), () => { }),
+                        ids.ToDictionary(id => id, id => new LatestValueSender(120, value => SendGroupValueAsync([id], value, true, token), () => { })),
                         new LatestValueSender(120, value => SendGroupValueAsync(ids, value, false, token), () => { })));
                 UpdateControls();
                 SetStatus(beat ? "正在准备校准节拍" : audition is not null ? "正在连接试听音响" : "正在准备播放");
@@ -391,7 +406,7 @@ public sealed partial class TheaterWindow : Window
             throw new InvalidOperationException("请选择可用的电脑播放设备。");
         mix ??= row.GetMix();
         ValidateMix(mix, device.Name);
-        return new(id, mix, controller.Synchronization.Resolve(MiPlay.Desktop.OutputSynchronization.LocalKey(id), row.DelayMilliseconds), row.VolumePercent, captureId);
+        return new(id, mix, row.EffectiveDelay(controller.Synchronization, MiPlay.Desktop.OutputSynchronization.LocalKey(id)), row.VolumePercent, captureId);
     }
 
     private void SetLocalOutput(WindowsTheaterLocalOutput? next)
@@ -433,8 +448,15 @@ public sealed partial class TheaterWindow : Window
     private void ApplyDelay(OutputRow row)
     {
         if (playback is null) return;
-        if (row.Local) { lock (localGate) localOutput?.SetDelay(row.DelayMilliseconds); }
-        else if (activeRoutes.TryGetValue(row, out var route)) route.Delay.Schedule(row.DelayMilliseconds);
+        var profile = controller.Synchronization;
+        if (row.Local && row.SavedDeviceKey is { } key)
+        {
+            var delay = row.EffectiveDelay(profile, MiPlay.Desktop.OutputSynchronization.LocalKey(key));
+            lock (localGate) localOutput?.SetDelay(delay);
+        }
+        else if (activeRoutes.TryGetValue(row, out var route))
+            foreach (var (id, sender) in route.Delays)
+                sender.Schedule(row.EffectiveDelay(profile, MiPlay.Desktop.OutputSynchronization.SpeakerKey(id)));
     }
 
     private void ApplyVolume(OutputRow row)
@@ -490,7 +512,8 @@ public sealed partial class TheaterWindow : Window
                 SetStatus($"正在试听「{name}」{side}");
                 speakerLayout.SetAudition(right ? row.GetMix().Right : row.GetMix().Left);
                 signal.SelectSide(right);
-                await Task.Delay(TimeSpan.FromMilliseconds(row.DelayMilliseconds + 1250), sequence.Token);
+                var wait = BaseDelays(row).Max() + row.DelayTrim;
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(wait, 0, 2000) + 1250), sequence.Token);
             }
             completed = true;
         }
@@ -558,10 +581,12 @@ public sealed partial class TheaterWindow : Window
     {
         var idle = playback is null && audition is null;
         if (idle && preview is null) signalTimeout.Stop();
-        Endpoint.IsEnabled = CaptureFormat.IsEnabled = idle && preview is null;
+        EndpointHint.Text = applicationSource is null ? "把播放器输出到与此录音端配对的虚拟播放端。" :
+            $"当前只采集「{applicationSource.DisplayName}」的立体声。选择系统声音可使用下方配置的录音端。";
+        Endpoint.IsEnabled = CaptureFormat.IsEnabled = idle && preview is null && applicationSource is null;
         Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
         Strength.IsEnabled = idle && SurroundMode != TheaterSurroundMode.Original;
-        Meter.Content = preview is null ? "检测录音端" : "停止检测";
+        Meter.Content = preview is null ? "检测输入" : "停止检测";
         Meter.IsEnabled = idle;
         Stop.IsEnabled = playback is not null || audition is not null || preview is not null;
         Stop.Visibility = Stop.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
@@ -596,5 +621,5 @@ public sealed partial class TheaterWindow : Window
 
     private void ShowError(string message) { Error.Message = message; Error.IsOpen = true; DashboardChanged?.Invoke(); }
 
-    private sealed record ActiveRoute(string[] SpeakerIds, LatestValueSender Delay, LatestValueSender Volume);
+    private sealed record ActiveRoute(string[] SpeakerIds, Dictionary<string, LatestValueSender> Delays, LatestValueSender Volume);
 }

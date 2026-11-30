@@ -99,7 +99,7 @@ public partial class App : Application
         {
             if (theaterWindow is null)
             {
-                theaterWindow = new TheaterWindow(desktopController, store.DirectoryPath);
+                theaterWindow = new TheaterWindow(desktopController, store.DirectoryPath, platform);
                 theaterWindow.OpenSynchronization = () => ShowSynchronization();
                 theaterWindow.DashboardChanged += () => window?.UpdateTheaterMode(theaterWindow);
                 window?.UpdateTheaterMode(theaterWindow);

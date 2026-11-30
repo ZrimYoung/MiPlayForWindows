@@ -55,13 +55,15 @@ internal sealed class WindowAppearance : IDisposable
     private void Apply()
     {
         if (disposed) return;
-        root.RequestedTheme = preferences.Theme switch { "Light" => ElementTheme.Light, "Dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+        var theme = preferences.Theme switch { "Light" => ElementTheme.Light, "Dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+        if (root.RequestedTheme != theme) root.RequestedTheme = theme;
         var highContrast = new HighContrast { Size = (uint)Marshal.SizeOf<HighContrast>() };
         var contrasting = SystemParametersInfo(0x0042, highContrast.Size, ref highContrast, 0) && (highContrast.Flags & 1) != 0;
         bool effects; try { effects = ui.AdvancedEffectsEnabled; } catch (COMException) { effects = false; }
         var showAlbum = preferences.Background == "Album" && effects && !contrasting;
         var useMica = !showAlbum && effects && !contrasting;
-        window.SystemBackdrop = useMica ? new MicaBackdrop() : null;
+        if (useMica && window.SystemBackdrop is not MicaBackdrop) window.SystemBackdrop = new MicaBackdrop();
+        else if (!useMica && window.SystemBackdrop is not null) window.SystemBackdrop = null;
         if (root.FindName("OpaqueBackground") is FrameworkElement fill)
             fill.Visibility = useMica ? Visibility.Collapsed : Visibility.Visible;
         if (album is not null)

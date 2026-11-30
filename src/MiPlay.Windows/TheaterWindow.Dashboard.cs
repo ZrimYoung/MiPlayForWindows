@@ -6,7 +6,40 @@ using MiPlay.Platform.Windows;
 
 namespace MiPlay.Windows;
 
-public sealed record CinemaOutputRow(string Name, string Roles);
+public sealed class CinemaOutputRow : ViewModels.ObservableModel
+{
+    private string name = "", roles = "", pairTiming = "";
+    private int delay;
+    private bool canAdjust;
+    internal Action<int>? AdjustDelay { get; set; }
+    public string Name => name;
+    public string Roles => roles;
+    public string PairTiming => pairTiming;
+    public Visibility PairTimingVisibility => pairTiming.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    public string DelayName => $"{Name} 播放延迟，毫秒";
+    public bool CanAdjust => canAdjust;
+    public double Delay
+    {
+        get => delay;
+        set
+        {
+            if (canAdjust && double.IsFinite(value) && value != delay)
+                AdjustDelay?.Invoke((int)Math.Clamp(Math.Round(value), 0, 2000));
+        }
+    }
+    internal void UpdateLabels(string label, string role)
+    {
+        if (Set(ref name, label, nameof(Name))) Notify(nameof(DelayName));
+        Set(ref roles, role, nameof(Roles));
+    }
+    internal void UpdateTiming(int value, string pair, bool enabled)
+    {
+        Set(ref delay, value, nameof(Delay));
+        if (Set(ref pairTiming, pair, nameof(PairTiming))) Notify(nameof(PairTimingVisibility));
+        Set(ref canAdjust, enabled, nameof(CanAdjust));
+    }
+    internal void RestoreDisplayedDelay() => Notify(nameof(Delay));
+}
 
 public sealed partial class TheaterWindow
 {
@@ -54,10 +87,10 @@ public sealed partial class TheaterWindow
         finally { dashboardReady = true; UpdateControls(); }
     });
 
-    private void UpdateRoomSummary(List<TheaterSpeakerLayoutView.Assignment> assignments)
+    private void UpdateRoomSummary(List<TheaterSpeakerLayoutView.Assignment> assignments, List<OutputRow> outputs)
     {
         room = assignments.ToArray();
-        var rows = room.Select(output =>
+        var rows = room.Select((output, index) =>
         {
             var channels = output.Mix.Left.Concat(output.Mix.Right).ToHashSet();
             var roles = new List<string>();
@@ -68,9 +101,53 @@ public sealed partial class TheaterWindow
             if (roles.Count == 0) roles.Add("未分配声道");
             var state = !output.IsOnline ? " · 离线" : output.LeftOnline == false ? " · 左侧离线" :
                 output.RightOnline == false ? " · 右侧离线" : "";
-            return new CinemaOutputRow(output.Name, string.Join("、", roles) + state);
+            var row = outputs[index];
+            row.Dashboard.UpdateLabels(output.Name, string.Join("、", roles) + state);
+            UpdateDashboardTiming(row);
+            return row.Dashboard;
         }).ToArray();
         if (!RoomOutputs.SequenceEqual(rows)) RoomOutputs = rows;
+    }
+
+    private int[] BaseDelays(OutputRow row)
+    {
+        if (row.Choice is not { Key: { } key } choice) return [row.DelayMilliseconds];
+        var profile = controller.Synchronization;
+        if (row.Local) return [profile.Resolve(MiPlay.Desktop.OutputSynchronization.LocalKey(key), row.DelayMilliseconds)];
+        return choice.Members.Select(m => profile.Resolve(MiPlay.Desktop.OutputSynchronization.SpeakerKey(m.Id), row.DelayMilliseconds))
+            .DefaultIfEmpty(row.DelayMilliseconds).ToArray();
+    }
+
+    private void UpdateDashboardTiming(OutputRow row)
+    {
+        var times = BaseDelays(row).Select(delay => Math.Clamp(delay + row.DelayTrim, 0, 2000)).ToArray();
+        var pair = times.Length == 2 && times[0] != times[1] ? $"左 {times[0]} ms · 右 {times[1]} ms" : "";
+        var editable = playback is null && audition is null || activeRoutes.ContainsKey(row) ||
+            row.Local && playback is not null && LocalEnabled.IsOn;
+        row.Dashboard.UpdateTiming(times[0], pair, editable && (!reserved || playback is not null));
+    }
+
+    private void SetDashboardDelay(OutputRow row, int requested)
+    {
+        var bases = BaseDelays(row);
+        // Shift a stereo pair together, retaining any previously calibrated difference.
+        var trim = Math.Clamp(requested - bases[0], -bases.Min(), 2000 - bases.Max());
+        try
+        {
+            if (appliedProfile is { } profile && row.SavedDeviceKey is { } key)
+            {
+                OutputSettings Update(OutputSettings saved) => saved with { DelayTrim = trim };
+                if (row.Local && profile.Local is { } local && local.DeviceKey == key)
+                    WriteProfile(profile with { Local = Update(local) });
+                else if (!row.Local && profile.Outputs?.Any(s => s.DeviceKey == key) == true)
+                    WriteProfile(profile with { Outputs = profile.Outputs.Select(s => s.DeviceKey == key ? Update(s) : s).ToArray() });
+            }
+            row.DelayTrim = trim;
+            ApplyDelay(row);
+            RefreshRoutingPresentation();
+        }
+        catch (Exception ex) { ShowError(ex.Message); }
+        if (row.Dashboard.Delay != requested) row.Dashboard.RestoreDisplayedDelay();
     }
 
     private void UpdateChannelSignals()
@@ -78,7 +155,7 @@ public sealed partial class TheaterWindow
         var observing = preview is not null || Casting;
         var peaks = observing ? lastReading?.BusPeaks : null;
         speakerLayout.SetSignals(peaks, audition is null && !OtherSession);
-        IReadOnlyList<TheaterChannel>? layout = (TheaterCaptureMode)CaptureFormat.SelectedIndex switch
+        IReadOnlyList<TheaterChannel>? layout = applicationSource is not null ? [TheaterChannel.FrontLeft, TheaterChannel.FrontRight] : (TheaterCaptureMode)CaptureFormat.SelectedIndex switch
         {
             TheaterCaptureMode.Exclusive71 => TheaterAudioBlock.Surround71Layout,
             TheaterCaptureMode.Exclusive51 => [TheaterChannel.FrontLeft, TheaterChannel.FrontRight, TheaterChannel.FrontCenter,

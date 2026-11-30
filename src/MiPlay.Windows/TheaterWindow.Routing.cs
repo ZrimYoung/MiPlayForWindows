@@ -74,6 +74,7 @@ public sealed partial class TheaterWindow
             };
         }
 
+        row.Dashboard.AdjustDelay = value => SetDashboardDelay(row, value);
         row.Changed += RefreshRoutingPresentation;
         row.Remove.Click += (_, _) =>
         {
@@ -90,7 +91,7 @@ public sealed partial class TheaterWindow
                     member.Status.State is DesktopCastState.Error or DesktopCastState.Idle))
                     await group.RetryMemberAsync(id);
         });
-        row.Delay.ValueChanged += (_, _) => { ApplyDelay(row); RefreshDraft(); };
+        row.Delay.ValueChanged += (_, _) => { ApplyDelay(row); RefreshRoutingPresentation(); };
         row.Volume.ValueChanged += (_, _) => { ApplyVolume(row); RefreshDraft(); };
         return row;
     }
@@ -265,7 +266,7 @@ public sealed partial class TheaterWindow
                 if (!used.Add(id)) throw new InvalidOperationException($"「{device.Name}」和另一个输出使用了同一台音响。");
                 var channel = member.Right ? mix.Right : mix.Left;
                 var output = device.StereoPair ? new TheaterStereoMix(channel, channel) : mix;
-                assignments.Add(new(id, TheaterSpeakerRole.FrontLeft, controller.Synchronization.Resolve(MiPlay.Desktop.OutputSynchronization.SpeakerKey(id), row.DelayMilliseconds),
+                assignments.Add(new(id, TheaterSpeakerRole.FrontLeft, row.EffectiveDelay(controller.Synchronization, MiPlay.Desktop.OutputSynchronization.SpeakerKey(id)),
                     row == audition ? null : row.VolumePercent, output));
             }
         }
@@ -293,7 +294,7 @@ public sealed partial class TheaterWindow
             var calibrated = keys.Any(id => profile.Corrections?.ContainsKey(id) == true);
             row.Delay.Visibility = calibrated ? Visibility.Collapsed : Visibility.Visible;
             row.SynchronizationHint.Visibility = calibrated ? Visibility.Visible : Visibility.Collapsed;
-            row.SynchronizationHint.Text = calibrated ? "音响同步 · " + string.Join(" / ", keys.Select(id => profile.Resolve(id, row.DelayMilliseconds))) + " ms（在音响同步窗口调整）" : "";
+            row.SynchronizationHint.Text = calibrated ? "音响同步 · " + string.Join(" / ", keys.Select(id => row.EffectiveDelay(profile, id))) + " ms（可在影院列表微调）" : "";
             if (calibrated) row.Delay.IsEnabled = false;
         }
     }
@@ -304,12 +305,17 @@ public sealed partial class TheaterWindow
 
     private void SaveProfile()
     {
-        var temporary = profilePath + ".tmp";
         var settings = CurrentProfile();
+        WriteProfile(settings);
+        RefreshRoutingPresentation();
+    }
+
+    private void WriteProfile(TheaterProfile settings)
+    {
+        var temporary = profilePath + ".tmp";
         File.WriteAllText(temporary, JsonSerializer.Serialize(settings));
         File.Move(temporary, profilePath, true);
         RememberApplied(settings);
-        RefreshRoutingPresentation();
     }
 
     private TheaterProfile? Load()
@@ -326,7 +332,7 @@ public sealed partial class TheaterWindow
         public string DisplayName => !Online ? $"离线 · {Name}" : StereoPair ? $"{Name} · 立体声组合" : Name;
     }
 
-    private sealed record OutputSettings(string? DeviceKey, string Name, TheaterStereoMix? Mix, int DelayMilliseconds, int Volume);
+    private sealed record OutputSettings(string? DeviceKey, string Name, TheaterStereoMix? Mix, int DelayMilliseconds, int Volume, int DelayTrim = 0);
     private sealed record SavedSpeaker(TheaterSpeakerAssignment Assignment, string Name);
     private sealed record TheaterProfile(string? EndpointId = null, float SurroundStrength = 0,
         TheaterCaptureMode CaptureMode = TheaterCaptureMode.EndpointFormat, OutputSettings[]? Outputs = null,
@@ -347,6 +353,10 @@ public sealed partial class TheaterWindow
         internal event Action? Changed;
         internal Func<OutputChoice, bool>? AcceptDeviceChange { get; set; }
 
+        internal CinemaOutputRow Dashboard { get; } = new();
+        internal int DelayTrim { get; set; }
+        internal int EffectiveDelay(MiPlay.Desktop.OutputSynchronization profile, string key) =>
+            Math.Clamp(profile.Resolve(key, DelayMilliseconds) + DelayTrim, 0, 2000);
         internal bool Local { get; }
         internal Border Card { get; }
         internal ComboBox Device { get; }
@@ -368,6 +378,7 @@ public sealed partial class TheaterWindow
         internal OutputRow(bool local, OutputSettings previous)
         {
             Local = local;
+            DelayTrim = Math.Clamp(previous.DelayTrim, -2000, 2000);
             SavedDeviceKey = previous.DeviceKey;
             SavedName = previous.Name;
             Device = new()
@@ -382,7 +393,7 @@ public sealed partial class TheaterWindow
             };
             Delay = new()
             {
-                Header = "延迟 ms", Minimum = 0, Maximum = 2000, Value = Math.Clamp(previous.DelayMilliseconds, 0, 2000),
+                Header = "基础延迟 (ms)", Minimum = 0, Maximum = 2000, Value = Math.Clamp(previous.DelayMilliseconds, 0, 2000),
                 SmallChange = 1, LargeChange = 10, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
             };
             if (Application.Current.Resources.TryGetValue("BodyStrongTextBlockStyle", out var style) && style is Style bodyStrong)
@@ -442,7 +453,7 @@ public sealed partial class TheaterWindow
         }
 
         internal TheaterStereoMix GetMix() => new(left.Get(), right.Get());
-        internal OutputSettings ToSettings() => new(SavedDeviceKey, SavedName, GetMix(), DelayMilliseconds, VolumePercent);
+        internal OutputSettings ToSettings() => new(SavedDeviceKey, SavedName, GetMix(), DelayMilliseconds, VolumePercent, DelayTrim);
 
         internal bool CanAuditionSide(bool right)
         {

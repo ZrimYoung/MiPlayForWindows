@@ -32,7 +32,8 @@ public sealed partial class TheaterWindow
 
     private void UpdateInputSummary()
     {
-        if (SelectedEndpoint is not { } endpoint)
+        var sourceName = applicationSource?.DisplayName ?? SelectedEndpoint?.Name;
+        if (sourceName is null)
         {
             InputSummary.Text = "请选择音源";
             return;
@@ -43,13 +44,13 @@ public sealed partial class TheaterWindow
         {
             var hasSignal = reading.Peaks.Any(peak => peak > .0001f);
             var status = hasSignal ? "有信号" : "暂无信号";
-            InputSummary.Text = $"{endpoint.Name} · {reading.Channels.Count} 声道 · {(observing ? status : $"上次检测{status}")}";
+            InputSummary.Text = $"{sourceName} · {reading.Channels.Count} 声道 · {(observing ? status : $"上次检测{status}")}";
         }
         else
         {
-            var format = CaptureFormat.SelectedIndex > 0 && CaptureFormat.SelectedItem is ComboBoxItem { Content: string name }
+            var format = applicationSource is not null ? " · 应用立体声" : CaptureFormat.SelectedIndex > 0 && CaptureFormat.SelectedItem is ComboBoxItem { Content: string name }
                 ? $" · {name}" : "";
-            InputSummary.Text = $"{endpoint.Name}{format} · {(observing ? "等待播放器出声" : "待检测")}";
+            InputSummary.Text = $"{sourceName}{format} · {(observing ? "等待播放器出声" : "待检测")}";
         }
     }
 
@@ -60,10 +61,12 @@ public sealed partial class TheaterWindow
         UpdateInputSummary();
         var rows = networkRows.Concat(LocalEnabled.IsOn && localRow is { } local ? [local] : Array.Empty<OutputRow>());
         var assignments = new List<TheaterSpeakerLayoutView.Assignment>();
+        var outputs = new List<OutputRow>();
         var available = 0;
         foreach (var row in rows)
         {
             if (row.Choice is not { Key: not null } device) continue;
+            outputs.Add(row);
             if (row.CanAudition) available++;
             var left = device.StereoPair ? device.Members.FirstOrDefault(member => !member.Right) : null;
             var right = device.StereoPair ? device.Members.FirstOrDefault(member => member.Right) : null;
@@ -72,14 +75,14 @@ public sealed partial class TheaterWindow
                 left?.Name, right?.Name));
         }
         speakerLayout.SetAssignments(assignments);
-        UpdateRoomSummary(assignments);
+        UpdateRoomSummary(assignments, outputs);
 
         var idle = playback is null && audition is null;
         Start.Content = available == 0 ? "开始投放" : $"投放到 {available} 组音响";
-        Start.IsEnabled = idle && SelectedEndpoint is not null && available > 0;
+        Start.IsEnabled = idle && HasInput && available > 0;
         Calibration.IsEnabled = true;
         EmptyOutputs.Visibility = networkRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        Readiness.Text = !idle || preview is not null ? "" : SelectedEndpoint is null ? "先选择音源" :
+        Readiness.Text = !idle || preview is not null ? "" : !HasInput ? "先选择音源" :
             available == 0 ? "请添加可用音响并分配声道" : "";
         Readiness.Visibility = Readiness.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         UpdateChannelSignals();
@@ -93,6 +96,16 @@ public sealed partial class TheaterWindow
         {
             if (closing || snapshot.Revision < reservationRevision) return;
             reservationRevision = snapshot.Revision;
+            if (applicationSource != snapshot.AudioSource)
+            {
+                applicationSource = snapshot.AudioSource;
+                preview?.Cancel();
+                captureGeneration++;
+                lastReading = null;
+                InputFormat.Text = "等待输入信号";
+                ChannelLevels.Text = CaptureDetails.Text = "";
+                UpdateControls();
+            }
             var ordinary = snapshot.Speakers.Any(s => s.Selected);
             if (reserved != snapshot.TheaterActive || HasOrdinaryCast != ordinary)
             {
@@ -106,7 +119,13 @@ public sealed partial class TheaterWindow
             discoveryRevision = snapshot.Revision;
             var topology = snapshot.Speakers.Select(card => new SpeakerTopology(card.Id, card.Name, card.Online,
                 card.GroupId, card.GroupName, card.Channel)).OrderBy(card => card.Id, StringComparer.Ordinal).ToArray();
-            if (knownTopology.SequenceEqual(topology)) { UpdateSynchronizationDelays(); return; }
+            if (knownTopology.SequenceEqual(topology))
+            {
+                UpdateSynchronizationDelays();
+                foreach (var row in networkRows) UpdateDashboardTiming(row);
+                if (localRow is not null) UpdateDashboardTiming(localRow);
+                return;
+            }
             knownTopology = topology;
             RefreshNetworkChoices();
             UpdateControls();

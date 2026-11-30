@@ -2,6 +2,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using DLNACast.Core.Abstractions;
+using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 using Microsoft.UI.Xaml;
@@ -52,12 +53,23 @@ internal static class WindowsUiValidation
             window.RootElement.UpdateLayout();
             var cinemaAction = (Button)window.RootElement.FindName("TheaterToggle");
             var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
+            var shared = new[] { "PlaybackHeader", "MediaCard", "SharedInput", "AudioSourceCombo", "ModeSelector" }
+                .Select(name => (FrameworkElement)window.RootElement.FindName(name)).ToArray();
+            global::Windows.Foundation.Rect[] SharedBounds()
+            {
+                window.RootElement.UpdateLayout();
+                return shared.Select(element => element.TransformToVisual(window.RootElement).TransformBounds(
+                    new global::Windows.Foundation.Rect(0, 0, element.ActualWidth, element.ActualHeight))).ToArray();
+            }
+            var idleBounds = SharedBounds();
             var ordinaryOutputs = (ScrollViewer)window.RootElement.FindName("OrdinaryOutputs");
             var cinemaPane = (ScrollViewer)window.RootElement.FindName("CinemaPane");
             Check(modes.SelectedItem == modes.Items[0] && ordinaryOutputs.Visibility == Visibility.Visible &&
                 cinemaPane.Visibility == Visibility.Collapsed && !Find<Button>(ordinaryOutputs).Contains(cinemaAction),
                 "普通模式的播放目标只列音响，影院属于独立模式");
             modes.SelectedItem = modes.Items[1];
+            Check(idleBounds.All(bounds => bounds.Height > 0) && idleBounds.SequenceEqual(SharedBounds()) &&
+                shared.All(element => element.Visibility == Visibility.Visible), "空闲切换模式时标题、媒体、输入和模式栏的位置与尺寸完全相同");
             Check(cinemaPane.Visibility == Visibility.Visible && ordinaryOutputs.Visibility == Visibility.Collapsed &&
                 cinemaAction.Content is "布置影院" && !controller.Snapshot.TheaterActive && Sessions.Count == 0,
                 "空布局可从影院模式开始布置，选择模式不会启动投放");
@@ -71,8 +83,10 @@ internal static class WindowsUiValidation
             await Until(() => controller.Snapshot.Speakers.Count(c => c.Selected) == 2 && Sessions.Count == 2);
             await Until(() => vm.Items.First(i => i.IsGroup).HasControls);
             window.RootElement.UpdateLayout();
+            var liveBounds = SharedBounds();
             Check(Sessions.All(s => s.Request is not null), "选择组合启动两个模拟会话");
             modes.SelectedItem = modes.Items[1];
+            Check(liveBounds.SequenceEqual(SharedBounds()), "投放时浏览另一模式保持公共区域位置");
             Check(controller.Snapshot.Speakers.Count(c => c.Selected) == 2 && !controller.Snapshot.TheaterActive &&
                 !Sessions.Any(s => s.Disposed), "在普通投放中查看影院，保留原会话");
             modes.SelectedItem = modes.Items[0];
@@ -129,6 +143,11 @@ internal static class WindowsUiValidation
             source.IsDropDownOpen = false;
             source.SelectedIndex = 1;
             await Until(() => controller.Snapshot.AudioSource?.ProcessId == 42);
+            modes.SelectedItem = modes.Items[1];
+            await Until(() => ((TextBlock)window.RootElement.FindName("TheaterSource")).Text.Contains("模拟播放器"));
+            Check(source.SelectedItem is AudioSourceItem { ProcessId: 42 } && SharedBounds()[3].Height > 0,
+                "影院直接使用同一个应用选择控件和已选播放器");
+            modes.SelectedItem = modes.Items[0];
             Check(!((ToggleSwitch)reopenedSettings.RootElement.FindName("MuteToggle")).IsEnabled && vm.MuteLocalOutput,
                 "下拉列表刷新音频会话，单应用投放保留但不应用系统静音设置");
             reopenedSettings.Close();
@@ -340,13 +359,13 @@ internal static class WindowsUiValidation
                     "检测时编辑声道即时更新摆位图");
                 var calibrationPeer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(calibration);
                 ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)calibrationPeer).Invoke();
-                await Until(() => detecting.IsCompleted && meter.Content is "检测录音端");
+                await Until(() => detecting.IsCompleted && meter.Content is "检测输入");
                 syncWindow = window.OpenSynchronization()!;
                 await Until(() => syncWindow.RootElement.IsLoaded);
                 Check(inputEndpoint.IsEnabled && theaterFormat.IsEnabled, "从影院打开通用同步会先释放输入检测");
                 await syncWindow.CloseAsync();
                 await Until(() => calibration.IsEnabled);
-                await ValidateCinemaModeAsync(window, theater, vm, pairChoice.Key!, cinemaAction);
+                await ValidateCinemaModeAsync(window, theater, vm, controller, pairChoice.Key!, cinemaAction);
             }
             finally
             {
@@ -504,7 +523,7 @@ internal static class WindowsUiValidation
         ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(save)).Invoke();
         var path = Path.Combine(profileDirectory!, "theater.json");
         await Until(() => File.Exists(path));
-        var reopened = new TheaterWindow(controller, profileDirectory!);
+        var reopened = new TheaterWindow(controller, profileDirectory!, audio!);
         try
         {
             Check(((ComboBox)reopened.RootElement.FindName("Mode")).SelectedIndex == (int)TheaterSurroundMode.Original &&
@@ -514,7 +533,7 @@ internal static class WindowsUiValidation
         finally { await reopened.CloseAsync(); }
 
         await File.WriteAllTextAsync(path, "{\"SurroundStrength\":0.55}");
-        var legacy = new TheaterWindow(controller, profileDirectory!);
+        var legacy = new TheaterWindow(controller, profileDirectory!, audio!);
         try
         {
             Check(((ComboBox)legacy.RootElement.FindName("Mode")).SelectedIndex == (int)TheaterSurroundMode.All &&
@@ -530,7 +549,7 @@ internal static class WindowsUiValidation
     }
 
     private static async Task ValidateCinemaModeAsync(MainWindow window, TheaterWindow theater, WindowsViewModel vm,
-        string pairKey, Button card)
+        DesktopController controller, string pairKey, Button card)
     {
         static void Click(Button b) => ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)
             new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(b)).Invoke();
@@ -581,11 +600,25 @@ internal static class WindowsUiValidation
         var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
         modes.SelectedItem = modes.Items[1];
         var outputs = (ItemsControl)window.RootElement.FindName("TheaterOutputs");
+        controller.SaveSynchronization(new(1000, new() { ["speaker:left"] = -20, ["speaker:right"] = 15 }));
+        window.RootElement.UpdateLayout();
+        var timing = Find<NumberBox>(outputs).Single(box => box.Name == "CinemaDelay" && box.DataContext is CinemaOutputRow { Name: "客厅立体声" });
+        await Until(() => timing.Value == 980);
         Check(outputs.Items.OfType<CinemaOutputRow>().Any(r => r.Name == "客厅立体声" && r.Roles.Contains("环绕")),
             "影院模式单独列出已布置的音响及其角色");
         Click(card);
         var notice = (TextBlock)window.RootElement.FindName("TheaterNotice");
         await Until(() => theater.Casting && publishReading is not null && card.IsEnabled);
+        var playing = Sessions.Where(session => !session.Disposed).ToArray();
+        timing.Value = 1090;
+        await Until(() => playing.Any(session => session.Delay == 1090) && playing.Any(session => session.Delay == 1125));
+        Check(playing.All(session => !session.Disposed) && theater.Casting &&
+            outputs.Items.OfType<CinemaOutputRow>().Any(row => row.PairTiming.Contains("右 1125 ms")),
+            "影院列表实时调整已连接组合，保留左右 35 ms 校准差且无需重连");
+        using (var persisted = JsonDocument.Parse(File.ReadAllText(Path.Combine(profileDirectory!, "theater.json"))))
+            Check(persisted.RootElement.GetProperty("Outputs").EnumerateArray().Any(item =>
+                item.GetProperty("DeviceKey").GetString() == pairKey && item.GetProperty("DelayTrim").GetInt32() == 110),
+                "列表微调按设备保存");
         var channels = TheaterAudioBlock.Surround71Layout;
         var peaks = new float[channels.Count];
         peaks[(int)TheaterChannel.LowFrequency] = .25f;
@@ -636,6 +669,41 @@ internal static class WindowsUiValidation
         await Until(() => !theater.Casting && card.IsEnabled && !notice.Text.Contains("有信号但未分配"));
         Check(card.Content is "开始投放" && !Details("LowFrequency").Contains("分配前有信号") &&
             modes.SelectedItem == modes.Items[1], "停止影院后保留影院页面并清除实时信号提示");
+        var sharedSource = (ComboBox)window.RootElement.FindName("AudioSourceCombo");
+        await Until(() => sharedSource.IsEnabled);
+        await vm.RefreshAudioSourcesAsync();
+        sharedSource.SelectedItem = vm.AudioSources.Single(item => item.ProcessId == 42);
+        endpoint.SelectedIndex = -1;
+        await Until(() => theater.CanStart && theater.SourceSummary.Contains("模拟播放器"));
+        audio!.SimulateApplication = true;
+        try
+        {
+            using var inputTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await using (var samples = MiPlay.Platform.Windows.WindowsTheaterApplicationCapture.ReadAsync(
+                audio, vm.SelectedAudioSource, 0, TheaterSurroundMode.Original, _ => { }, inputTimeout.Token).GetAsyncEnumerator())
+            {
+                Check(await samples.MoveNextAsync() && samples.Current.FrameCount == PcmFrameFormat.MiPlayAac.SamplesPerFrame &&
+                    samples.Current.Channels.SequenceEqual(TheaterAudioBlock.Surround71Layout) &&
+                    samples.Current.InterleavedSamples[0] == .5f && samples.Current.InterleavedSamples.Skip(1).All(v => v == 0),
+                    "应用左声道标记按 48 kHz 进入影院前左，其余七路保持静音");
+            }
+            var meter = (Button)theater.RootElement.FindName("Meter");
+            Click(meter);
+            await Until(() => audio.ApplicationCapture?.Running == true);
+            Check(audio.ApplicationCapture?.Selection is CaptureSelection.Process { ProcessId: 42 } &&
+                !format.IsEnabled && endpoint.SelectedItem is null, "影院检测从选定应用读取立体声，无需配置录音端点");
+            Click(meter);
+            await Until(() => audio.ApplicationCapture?.Running == false && meter.Content is "检测输入");
+            Click(card);
+            await Until(() => theater.Casting && card.IsEnabled);
+            Check(theater.SourceSummary.Contains("模拟播放器") && Sessions.Any(session => !session.Disposed),
+                "同一应用输入可启动影院音响组");
+            Click(card);
+            await Until(() => !theater.Casting && sharedSource.IsEnabled);
+        }
+        finally { audio.SimulateApplication = false; }
+        sharedSource.SelectedIndex = 0;
+        await Until(() => controller.Snapshot.AudioSource is null);
         modes.SelectedItem = modes.Items[0];
         theater.ShowAndActivate();
     }
@@ -663,6 +731,7 @@ internal static class WindowsUiValidation
     {
         if (!value) throw new InvalidOperationException(message);
         Checks.Add(message);
+        Console.WriteLine(message);
     }
     [DllImport("user32.dll", EntryPoint = "PostMessageW")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -721,6 +790,8 @@ internal static class WindowsUiValidation
     private sealed class NoAudioPlatform : IDesktopAudioPlatform
     {
         public int CaptureCalls;
+        public bool SimulateApplication;
+        public SyntheticAppCapture? ApplicationCapture;
         public bool DefaultOutputPresent = true, VirtualOutputPresent = true;
         public string VirtualOutputName = "模拟虚拟声卡";
         public bool SupportsLocalMute => true;
@@ -732,10 +803,34 @@ internal static class WindowsUiValidation
              ..(VirtualOutputPresent ? new[] { new AudioSourceItem("virtual-test", VirtualOutputName) } : [])];
         public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [new("42", "模拟播放器", 42)];
         public IAudioCaptureSource CreateCapture(CaptureSelection selection)
-        { CaptureCalls++; throw new InvalidOperationException("UI validation must never capture audio."); }
+        {
+            if (SimulateApplication && selection is CaptureSelection.Process { ProcessId: 42 })
+                return ApplicationCapture = new SyntheticAppCapture(selection);
+            CaptureCalls++;
+            throw new InvalidOperationException("UI validation must never capture audio.");
+        }
         public IMediaPacingClock CreateMediaClock() => new MonotonicMediaPacingClock();
         public void Dispose() { }
     }
+    private sealed class SyntheticAppCapture(CaptureSelection selection) : IAudioCaptureSource
+    {
+        internal volatile bool Running;
+        public bool IsRunning => Running;
+        public CaptureSelection Selection => selection;
+        public CaptureHealth Health => new(DateTimeOffset.UtcNow, null, null, 1);
+        public event EventHandler<Exception>? CaptureFailed { add { } remove { } }
+        public Task StartAsync(PcmFrameBuffer destination, CancellationToken token)
+        {
+            Running = true;
+            var frame = new byte[destination.FrameByteCount];
+            frame[1] = 64;
+            destination.Write(frame);
+            return Task.CompletedTask;
+        }
+        public Task StopAsync() { Running = false; return Task.CompletedTask; }
+        public ValueTask DisposeAsync() { Running = false; return ValueTask.CompletedTask; }
+    }
+
     private sealed class PreviewEncoderFactory : IAacEncoderFactory
     {
         public IAacEncoder Start(string executablePath, int bitRate) => new PreviewEncoder();

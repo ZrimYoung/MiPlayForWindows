@@ -17,7 +17,7 @@
           <StackPanel Spacing="12">
             <ComboBox x:Name="Endpoint" Header="录音端点" HorizontalAlignment="Stretch" DisplayMemberPath="Name"
                       SelectionChanged="OnEndpointChanged" />
-            <TextBlock Text="把播放器输出到与此录音端配对的虚拟播放端。" TextWrapping="Wrap"
+            <TextBlock x:Name="EndpointHint" Text="把播放器输出到与此录音端配对的虚拟播放端。" TextWrapping="Wrap"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             <ComboBox x:Name="CaptureFormat" Header="采集格式" HorizontalAlignment="Stretch" SelectedIndex="0"
                       SelectionChanged="OnEndpointChanged">
