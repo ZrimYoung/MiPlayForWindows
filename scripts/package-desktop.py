@@ -44,6 +44,17 @@ def copy_winui_resources(build_output, output):
         shutil.copy2(path, destination)
 
 
+def copy_windows_webp(library, source, output, resources):
+    """Copy the private codec and its original upstream notices, never system DLLs."""
+    shutil.copy2(library, output / library.name)
+    notices = resources / "third-party/libwebp"
+    notices.mkdir(parents=True, exist_ok=True)
+    for name in ("COPYING", "PATENTS", "AUTHORS"):
+        shutil.copy2(source / name, notices / name)
+    shutil.copy2(ROOT / "scripts/prepare-desktop-webp-windows.py", notices / "build-recipe.py")
+    shutil.copy2(library.parent / "build-info.json", notices / "build-info.json")
+
+
 def main():
     global VERSION
     parser = argparse.ArgumentParser()
@@ -59,6 +70,13 @@ def main():
     dependency = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dependency)
     ffmpeg, archive = dependency.prepare(args.platform)
+    if args.platform == "windows":
+        webp_spec = importlib.util.spec_from_file_location("webp_windows_dependency", ROOT / "scripts/prepare-desktop-webp-windows.py")
+        webp_dependency = importlib.util.module_from_spec(webp_spec)
+        webp_spec.loader.exec_module(webp_dependency)
+        # Prepare before MSBuild evaluates the native Content items, so both
+        # normal build and publish receive the same self-contained codec.
+        webp_library, webp_source = webp_dependency.prepare()
     rid = "osx-arm64" if args.platform == "macos" else "win-x64"
     artifacts = ROOT / "artifacts/desktop"
     stage = artifacts / VERSION / rid
@@ -91,6 +109,7 @@ def main():
     run(*publish)
     if args.platform == "windows":
         copy_winui_resources(build_output, output)
+        copy_windows_webp(webp_library, webp_source, output, resources)
         for binary in ffmpeg.parent.iterdir():
             if binary.name == "ffmpeg.exe" or binary.suffix.lower() == ".dll":
                 shutil.copy2(binary, output / binary.name)

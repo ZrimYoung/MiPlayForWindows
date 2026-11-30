@@ -15,6 +15,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PlatformTarget>x64</PlatformTarget>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <MiPlayWebPDirectory>$(MSBuildThisFileDirectory)..\..\artifacts\dependencies\webp-windows</MiPlayWebPDirectory>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\MiPlay.Core\MiPlay.Core.csproj" />
@@ -28,5 +29,8 @@
     <Content Include="..\..\packaging\browser-licenses\*" Link="third-party\browser\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\DLNACast.App\Assets\MiPlay.ico" Link="Assets\MiPlay.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\DLNACast.App\Assets\MiPlayMark.png" Link="Assets\MiPlayMark.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- scripts/package-desktop.py prepares the pinned x64/static-CRT codec first. -->
+    <Content Include="$(MiPlayWebPDirectory)\libMiPlayWebP.dll" Condition="Exists('$(MiPlayWebPDirectory)\libMiPlayWebP.dll')" Link="libMiPlayWebP.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(MiPlayWebPDirectory)\licenses\*" Link="third-party\libwebp\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
