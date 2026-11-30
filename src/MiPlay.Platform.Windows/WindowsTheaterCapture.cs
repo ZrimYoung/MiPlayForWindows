@@ -69,6 +69,15 @@ public static class WindowsTheaterCapture
             ReadAsync(endpointId, strength, reading, mode, token, surroundMode),
             routePlaybackEndpoint ? () => WindowsDefaultRouteCoordinator.Shared.Acquire(endpointId) : null, token);
 
+    /// <summary>Applies processing to normalized source PCM before any surround generation or speaker routing.</summary>
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadSystemProcessedAsync(string endpointId, float strength,
+        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess,
+        Action<TheaterCaptureReading>? reading = null, TheaterCaptureMode mode = TheaterCaptureMode.EndpointFormat,
+        CancellationToken token = default, TheaterSurroundMode surroundMode = TheaterSurroundMode.All,
+        bool routePlaybackEndpoint = false) => ReadWithRouteLeaseAsync(
+            ReadProcessedAsync(endpointId, strength, preprocess, reading, mode, token, surroundMode),
+            routePlaybackEndpoint ? () => WindowsDefaultRouteCoordinator.Shared.Acquire(endpointId) : null, token);
+
     internal static async IAsyncEnumerable<TheaterAudioBlock> ReadWithRouteLeaseAsync(
         IAsyncEnumerable<TheaterAudioBlock> source, Func<IDisposable>? acquire,
         [EnumeratorCancellation] CancellationToken token = default)
@@ -90,11 +99,26 @@ public static class WindowsTheaterCapture
         return AudioClientStreamFlags.EventCallback | (flow == DataFlow.Render ? AudioClientStreamFlags.Loopback : 0);
     }
 
-    public static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
         string endpointId, float surroundStrength, Action<TheaterCaptureReading>? onReading = null,
         TheaterCaptureMode mode = TheaterCaptureMode.EndpointFormat,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default,
-        TheaterSurroundMode surroundMode = TheaterSurroundMode.All)
+        CancellationToken cancellationToken = default,
+        TheaterSurroundMode surroundMode = TheaterSurroundMode.All) =>
+        ReadCoreAsync(endpointId, surroundStrength, null, onReading, mode, cancellationToken, surroundMode);
+
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadProcessedAsync(
+        string endpointId, float surroundStrength, Func<TheaterAudioBlock, TheaterAudioBlock> preprocess,
+        Action<TheaterCaptureReading>? onReading = null, TheaterCaptureMode mode = TheaterCaptureMode.EndpointFormat,
+        CancellationToken cancellationToken = default, TheaterSurroundMode surroundMode = TheaterSurroundMode.All)
+    {
+        ArgumentNullException.ThrowIfNull(preprocess);
+        return ReadCoreAsync(endpointId, surroundStrength, preprocess, onReading, mode, cancellationToken, surroundMode);
+    }
+
+    private static async IAsyncEnumerable<TheaterAudioBlock> ReadCoreAsync(
+        string endpointId, float surroundStrength, Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess,
+        Action<TheaterCaptureReading>? onReading, TheaterCaptureMode mode,
+        [EnumeratorCancellation] CancellationToken cancellationToken, TheaterSurroundMode surroundMode)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
         cancellationToken.ThrowIfCancellationRequested();
@@ -108,7 +132,7 @@ public static class WindowsTheaterCapture
         {
             try
             {
-                CaptureWithRecovery(endpointId, surroundStrength, mode, surroundMode, queue.Writer, onReading, stop.Token);
+                CaptureWithRecovery(endpointId, surroundStrength, mode, surroundMode, preprocess, queue.Writer, onReading, stop.Token);
                 queue.Writer.TryComplete();
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -133,6 +157,7 @@ public static class WindowsTheaterCapture
     }
 
     private static void CaptureWithRecovery(string endpointId, float strength, TheaterCaptureMode mode, TheaterSurroundMode surroundMode,
+        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess,
         ChannelWriter<TheaterAudioBlock> output, Action<TheaterCaptureReading>? reading, CancellationToken token)
     {
         var progress = new CaptureProgress();
@@ -142,7 +167,7 @@ public static class WindowsTheaterCapture
             var before = progress.NextSample;
             try
             {
-                Capture(endpointId, strength, mode, surroundMode, output, reading, progress, token);
+                Capture(endpointId, strength, mode, surroundMode, preprocess, output, reading, progress, token);
                 return;
             }
             catch (COMException ex) when ((uint)ex.HResult is 0x88890004 or 0x88890010 or 0x88890026)
@@ -163,6 +188,7 @@ public static class WindowsTheaterCapture
     }
 
     private static void Capture(string endpointId, float strength, TheaterCaptureMode mode, TheaterSurroundMode surroundMode,
+        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess,
         ChannelWriter<TheaterAudioBlock> output, Action<TheaterCaptureReading>? onReading, CaptureProgress progress, CancellationToken token)
     {
         using var enumerator = new MMDeviceEnumerator();
@@ -230,7 +256,8 @@ public static class WindowsTheaterCapture
                     var normalized = decoder.Normalize(pcm);
                     if (normalized.Length > 0)
                     {
-                        var block = surround.Process(new(progress.NextSample, decoder.Channels, normalized, progress.PendingDiscontinuity));
+                        var source = new TheaterAudioBlock(progress.NextSample, decoder.Channels, normalized, progress.PendingDiscontinuity);
+                        var block = surround.Process(ApplyPreprocess(source, preprocess));
                         progress.OutputChannels = block.Channels;
                         if (onReading is not null)
                         {
@@ -261,6 +288,17 @@ public static class WindowsTheaterCapture
             try { client.Stop(); }
             catch (COMException) { }
         }
+    }
+
+    internal static TheaterAudioBlock ApplyPreprocess(TheaterAudioBlock source,
+        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess)
+    {
+        if (preprocess is null) return source;
+        var result = preprocess(source);
+        if (result is null || result.FirstSample != source.FirstSample || result.Discontinuity != source.Discontinuity ||
+            result.InterleavedSamples.Length != source.InterleavedSamples.Length || !result.Channels.SequenceEqual(source.Channels))
+            throw new InvalidDataException("采集处理必须保留原始声道、帧数和采样时间。");
+        return result;
     }
 
     private static AudioClient OpenClient(MMDevice device, WaveFormat? requested, out WaveFormat format)

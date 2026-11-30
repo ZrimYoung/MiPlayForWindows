@@ -21,11 +21,36 @@ public static class WindowsTheaterApplicationCapture
         return ReadAsync(platform, process, strength, mode, notify, token);
     }
 
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadProcessedAsync(
+        IAudioSourceCatalog platform, AudioSourceItem application, float strength,
+        TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
+        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess, CancellationToken token = default)
+    {
+        if (application.ProcessId is not { } pid) throw new ArgumentException("请选择音频应用。", nameof(application));
+        var process = new CaptureSelection.Process(pid, application.DisplayName)
+            { StartedAt = application.ProcessStartedAt };
+        return ReadProcessedAsync(platform, process, strength, mode, notify, preprocess, token);
+    }
+
     /// <summary>Adapts the ordinary system/application capture to the shared PCM processing bus.</summary>
-    public static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
         IAudioSourceCatalog platform, CaptureSelection selection, float strength,
         TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
-        [EnumeratorCancellation] CancellationToken token = default)
+        CancellationToken token = default) => ReadCoreAsync(platform, selection, strength, mode, notify, null, token);
+
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadProcessedAsync(
+        IAudioSourceCatalog platform, CaptureSelection selection, float strength,
+        TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
+        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(preprocess);
+        return ReadCoreAsync(platform, selection, strength, mode, notify, preprocess, token);
+    }
+
+    private static async IAsyncEnumerable<TheaterAudioBlock> ReadCoreAsync(
+        IAudioSourceCatalog platform, CaptureSelection selection, float strength,
+        TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
+        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess, [EnumeratorCancellation] CancellationToken token)
     {
         await using var buffer = new PcmFrameBuffer(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAac, 160);
         await using var capture = platform.CreateCapture(selection);
@@ -64,7 +89,8 @@ public static class WindowsTheaterApplicationCapture
                 var gap = frame.CaptureDiscontinuity || dropped != overruns;
                 if (gap) discontinuities++;
                 overruns = dropped;
-                var block = surround.Process(new(sample, stereo, pcm, gap));
+                var source = new TheaterAudioBlock(sample, stereo, pcm, gap);
+                var block = surround.Process(WindowsTheaterCapture.ApplyPreprocess(source, preprocess));
                 sample += block.FrameCount;
                 for (var i = 0; i < block.InterleavedSamples.Length; i++)
                     busPeaks[i % 8] = Math.Max(busPeaks[i % 8], Math.Abs(block.InterleavedSamples[i]));

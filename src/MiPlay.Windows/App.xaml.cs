@@ -102,6 +102,7 @@ public partial class App : Application
             if (theaterWindow is null)
             {
                 theaterWindow = new TheaterWindow(desktopController, store.DirectoryPath, platform);
+                theaterWindow.BindLoudnessMedia(NowPlaying);
                 theaterWindow.OpenSynchronization = () => ShowSynchronization();
                 theaterWindow.UnifiedDialogRoot = () => window?.RootElement.XamlRoot;
                 theaterWindow.ShowUnifiedOwner = () => window?.ShowAndActivate();

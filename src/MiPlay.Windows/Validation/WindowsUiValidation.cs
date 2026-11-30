@@ -57,6 +57,7 @@ internal static class WindowsUiValidation
             await outputs.RefreshAsync();
             var editor = window.OpenTheater()!;
             editor.AppWindow.Hide();
+            await ValidateTrackLoudnessAsync(window, editor, report);
             var rawCapture = ConfigureSyntheticTheaterCapture(editor);
             window.RootElement.UpdateLayout();
             var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
@@ -178,8 +179,8 @@ internal static class WindowsUiValidation
                 "普通网络模式不启动影院原始端点入口，模拟传输不访问真实音频");
             modes.SelectedItem = modes.Items[1];
             await outputs.StartStopAsync();
-            Check(outputs.IsPlaying && controller.Snapshot.SuppressOrdinaryMedia && pair.IsSelected && single.IsSelected,
-                "影院使用同一份选择开始播放，单独控制媒体抑制状态");
+            Check(outputs.IsPlaying && !controller.Snapshot.SuppressOrdinaryMedia && pair.IsSelected && single.IsSelected,
+                "影院使用同一份选择开始播放，并保留歌曲信息转发");
             modes.SelectedItem = modes.Items[0];
             var beforeApply = Sessions.Count;
             var apply = (Button)window.RootElement.FindName("ApplyOutputsButton");
@@ -288,6 +289,61 @@ internal static class WindowsUiValidation
                 screenshot = Path.ChangeExtension(report, ".png"), settingsScreenshot = SettingsScreenshot(report)
             }, new JsonSerializerOptions { WriteIndented = true }));
             await exit();
+        }
+    }
+
+    private static async Task ValidateTrackLoudnessAsync(MainWindow window, TheaterWindow editor, string report)
+    {
+        var processor = editor.LoudnessProcessor;
+        var original = processor.ExportState().Options;
+        var toggle = (ToggleSwitch)editor.RootElement.FindName("LoudnessEnabled");
+        var kind = (ComboBox)editor.RootElement.FindName("LoudnessKind");
+        var multi = (ComboBox)editor.RootElement.FindName("MultichannelPreset");
+        var input = (TextBox)editor.RootElement.FindName("LoudnessGain");
+        var panel = (Expander)editor.RootElement.FindName("LoudnessOptions");
+        try
+        {
+            Check(!toggle.IsOn && processor.ExportState().Options is { StereoPresetDb: 0, MultichannelPresetDb: 6 },
+                "曲目响度默认关闭，首次立体声0dB、多声道6dB");
+            processor.UpdateTrack(new("ui-track-loudness", "曲目响度测试", 0, 180, true));
+            toggle.IsOn = true;
+            kind.SelectedIndex = 2;
+            Check(processor.Current is { Enabled: true, Kind: TrackLoudnessKind.Multichannel, GainDb: 6 },
+                "启用和本曲类型实际连接固定增益处理器");
+            input.Text = "3.2";
+            Check(processor.Current.GainDb == 6, "本曲增益输入是草稿，键入不会立即改变音量");
+            Check(editor.CommitLoudnessGain() && Math.Abs(processor.Current.GainDb - 3.2) < .0001,
+                "本曲输入提交保留0.1dB精度");
+            var plus = (Button)editor.RootElement.FindName("LoudnessLater");
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(plus)).Invoke();
+            await Until(() => Math.Abs(processor.Current.GainDb - 4.2) < .0001);
+            Check(Math.Abs(processor.Current.GainDb - 4.2) < .0001, "本曲增益加号每次增加1dB");
+            input.Text = "99";
+            Check(!editor.CommitLoudnessGain() && Math.Abs(processor.Current.GainDb - 4.2) < .0001,
+                "超出范围的增益不会应用或悄悄夹到最大值");
+            var automatic = (Button)editor.RootElement.FindName("LoudnessAutomatic");
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(automatic)).Invoke();
+            await Until(() => processor.Current.GainDb == 6);
+            multi.SelectedIndex = 3;
+            Check(processor.Current.GainDb == 6 && processor.ExportState().Options.MultichannelPresetDb == 9,
+                "修改首次多声道预设只改变后续曲目，当前曲目继续固定6dB");
+            input.Text = "6.0";
+            panel.IsExpanded = true;
+            editor.ShowAndActivate();
+            editor.RootElement.UpdateLayout();
+            await Task.Delay(100);
+            await SaveImageAsync(editor.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "track-loudness.png"));
+            Check(input is TextBox && processor.Current.GainDb == 6, "增益使用普通文本框，滚轮没有数字微调行为");
+        }
+        finally
+        {
+            toggle.IsOn = false;
+            multi.SelectedIndex = 2;
+            processor.SetOptions(original);
+            processor.EndSession();
+            editor.BindLoudnessMedia(((NowPlayingCard)window.RootElement.FindName("MediaCard")).ViewModel!);
+            panel.IsExpanded = false;
+            editor.AppWindow.Hide();
         }
     }
 

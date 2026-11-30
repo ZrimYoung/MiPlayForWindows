@@ -265,7 +265,9 @@ public sealed class DesktopController : IAsyncDisposable
     public TheaterCastGroup CreateTheaterCastGroup() => new(platform, discovery, theaterSessionFactory, encoderPath,
         encoderFactory: theaterEncoderFactory, diagnosticsStore: store);
 
-    public IDisposable BeginTheaterPlayback(bool suppressMedia = true)
+    // Ordinary cinema playback uses the same live song state as stereo casting.
+    // Synthetic audition and synchronization signals must opt out explicitly.
+    public IDisposable BeginTheaterPlayback(bool suppressMedia = false)
     {
         lock (sync)
         {

@@ -28,6 +28,7 @@ public sealed partial class TheaterWindow
         lastReading = null;
         if (dashboardReady && ReferenceEquals(sender, Endpoint) && SelectedEndpoint is { } selected) preferredEndpointId = selected.Id;
         UpdateCaptureFormatLabels();
+        if (dashboardReady) UpdateLoudnessTrack();
         RefreshRoutingPresentation();
     }
 

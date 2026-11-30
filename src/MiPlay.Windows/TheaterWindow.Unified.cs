@@ -128,7 +128,7 @@ public sealed partial class TheaterWindow
                 throw new InvalidOperationException("请选择至少一个在线的播放目标。");
             var prepared = PreparedUnifiedMixes(choices.Where(c => c.Key is { } key && unifiedDesired.Contains(key)).ToArray());
             await StartAsync(source, assignments, [], null, captureId, false, false, prepared,
-                suppressMedia: mode == UnifiedPlaybackMode.Cinema);
+                suppressMedia: false);
             unifiedOnline = string.Join("|", snapshot.Speakers.Where(s => s.Online).Select(s => s.Id).Order());
         }
         catch
@@ -149,9 +149,9 @@ public sealed partial class TheaterWindow
         {
             captureId = null;
             unifiedLocalBlocked = "单应用采集仍会由播放器在电脑直接出声。请切换为虚拟音频设备采集后选择电脑输出，避免重复播放。";
-            return WindowsTheaterApplicationCapture.ReadAsync(capturePlatform,
+            return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform,
                 new CaptureSelection.Process(pid, app.DisplayName) { StartedAt = app.ProcessStartedAt },
-                SurroundStrength, surround, Notify);
+                SurroundStrength, surround, Notify, ProcessTrackLoudness);
         }
         if (mode == UnifiedPlaybackMode.Cinema && SelectedEndpoint is { } endpoint)
         {
@@ -185,7 +185,7 @@ public sealed partial class TheaterWindow
             captureId = output.Id;
             selection = new CaptureSelection.SystemMix(output.Id, output.DisplayName, snapshot.MuteLocalOutput);
         }
-        return WindowsTheaterApplicationCapture.ReadAsync(capturePlatform, selection, SurroundStrength, surround, Notify);
+        return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform, selection, SurroundStrength, surround, Notify, ProcessTrackLoudness);
     }
 
     private List<TheaterSpeakerAssignment> BuildUnifiedAssignments(IEnumerable<string> keys, IReadOnlyList<OutputChoice> choices)

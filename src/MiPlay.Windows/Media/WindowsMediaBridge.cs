@@ -87,7 +87,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             ordinaryMediaSuspended = value.SuppressOrdinaryMedia;
             captureSource = next; contentRevision++; bindingRevision++; commandStatus = "";
             artworkEnhancer.Reset();
-            ClearCurrentLocked(ordinaryMediaSuspended ? "影院或同步测试期间暂停普通歌曲信息" : "正在读取所选音源的媒体信息…",
+            ClearCurrentLocked(ordinaryMediaSuspended ? "试听或同步测试期间暂停歌曲信息" : "正在读取所选音源的媒体信息…",
                 ordinaryMediaSuspended ? "" : next?.DisplayName ?? "");
         }
         Signal(true);
@@ -143,7 +143,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
                 {
                     if (ordinaryMediaSuspended)
                     {
-                        DetachSession(); ResetContent(); PublishEmpty("影院或同步测试期间暂停普通歌曲信息");
+                        DetachSession(); ResetContent(); PublishEmpty("试听或同步测试期间暂停歌曲信息");
                     }
                     else if (!Preferences.Enabled)
                     {

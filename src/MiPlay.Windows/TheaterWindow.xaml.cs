@@ -49,6 +49,9 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         group = controller.CreateTheaterCastGroup();
         profilePath = Path.Combine(profileDirectory, "theater.json");
         InitializeComponent();
+        InitializeTrackLoudness(profileDirectory);
+        ReadSource = ReadProcessedSource;
+        UnifiedSystemCapture = ReadProcessedSystemSource;
         LayoutHost.Content = speakerLayout;
         signalTimeout.Tick += (_, _) =>
         {
@@ -117,11 +120,12 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     internal async Task CloseAsync()
     {
         closing = true;
+        UnbindLoudnessMedia();
         signalTimeout.Stop();
         controller.Changed -= OnDiscoveryChanged;
         controller.Changed -= OnUnifiedDiscoveryChanged;
         group.MembersChanged -= OnMembersChanged;
-        try { await StopAsync(); }
+        try { await StopAsync(); await FlushTrackLoudnessAsync(); }
         finally
         {
             try { await group.DisposeAsync(); }
@@ -160,6 +164,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
                 localFeed = null;
                 playback?.Dispose();
                 playback = null;
+                EndTrackLoudnessSession();
                 lease?.Dispose();
                 lease = null;
                 calibrating = allowLocalToggle = false;
@@ -291,7 +296,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     {
         void Notify(TheaterCaptureReading reading) => OnReading(reading, generation);
         return applicationSource is { } source
-            ? WindowsTheaterApplicationCapture.ReadAsync(capturePlatform, source, SurroundStrength, SurroundMode, Notify, token)
+            ? WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform, source, SurroundStrength, SurroundMode, Notify, ProcessTrackLoudness, token)
             : ReadSource(SelectedEndpoint!.Id, SurroundStrength, Notify, (TheaterCaptureMode)CaptureFormat.SelectedIndex, token, SurroundMode);
     }
 
@@ -303,7 +308,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
 
     private async Task StartAsync(IAsyncEnumerable<TheaterAudioBlock> audio, IReadOnlyList<TheaterSpeakerAssignment> assignments,
         Dictionary<OutputRow, string[]> rowIds, WindowsTheaterLocalOutput? startLocal, string? captureId,
-        bool localToggle, bool beat, IReadOnlyList<TheaterStereoMix>? preparedMixes = null, bool suppressMedia = true)
+        bool localToggle, bool beat, IReadOnlyList<TheaterStereoMix>? preparedMixes = null, bool suppressMedia = false)
     {
         await playbackGate.WaitAsync();
         var localTransferred = false;
@@ -314,12 +319,13 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             if (assignments.Count == 0 && startLocal is null && unifiedLocals?.ActiveEndpointIds.Count is not > 0)
                 throw new InvalidOperationException(networkRows.Any(row => row.HasDevice)
                     ? "所选音响均离线，刷新设备后重试。" : "请选择至少一个播放目标。");
-            lease = controller.BeginTheaterPlayback(suppressMedia);
+            lease = controller.BeginTheaterPlayback(suppressMedia || beat || audition is not null);
             playback = new();
             try
             {
                 var token = playback.Token;
                 activeCaptureId = captureId;
+                if (!beat && audition is null) BeginTrackLoudnessSession();
                 allowLocalToggle = localToggle;
                 calibrating = beat;
                 Volatile.Write(ref feedLocal, assignments.Count == 0 ? 1 : 0);

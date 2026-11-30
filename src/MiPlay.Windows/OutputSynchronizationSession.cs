@@ -63,7 +63,7 @@ internal sealed class OutputSynchronizationSession(DesktopController controller)
         if (!reference.Available || !target.Available || reference.Id == target.Id || reference.Keys.Intersect(target.Keys).Any())
             throw new InvalidOperationException("请选择两组不同且完整在线的音响。");
         profile.Validate();
-        lease = controller.BeginTheaterPlayback();
+        lease = controller.BeginTheaterPlayback(suppressMedia: true);
         lifetime = new();
         signal.Select(0);
         targets = [reference, target];

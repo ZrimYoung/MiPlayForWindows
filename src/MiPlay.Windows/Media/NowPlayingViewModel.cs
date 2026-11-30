@@ -37,6 +37,7 @@ public sealed class NowPlayingViewModel : ObservableModel
     public string Subtitle => state.Track is null ? (state.SourceName.Length > 0 ? state.SourceName : "此电脑正在播放的声音")
         : string.Join(" · ", new[] { Artist, Album, SourceName }.Where(s => !string.IsNullOrWhiteSpace(s)));
     public string TrackIdentity => state.CommandToken.Length > 0 ? state.CommandToken : state.Track?.RecordingIdentity ?? "";
+    internal MediaPresentation Snapshot => state;
     public bool HasMedia => state.Track is not null;
     public bool IsPlaying => state.Playing;
     public string PlayPauseLabel => IsPlaying ? "暂停" : "播放";
