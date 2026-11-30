@@ -3,6 +3,8 @@ using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using MiPlay.Core.Audio;
 using MiPlay.Desktop;
+using System.Diagnostics;
+using System.Threading.Channels;
 
 namespace MiPlay.Desktop.Services;
 
@@ -15,6 +17,8 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
     private readonly SemaphoreSlim membershipGate = new(1, 1);
     private Run? current;
     private bool disposed;
+    private readonly TheaterStreamingDiagnosticWriter? streamingDiagnostics = diagnosticsStore is null
+        ? null : new((category, message, status) => diagnosticsStore!.Log(category, message, status));
 
     public event EventHandler? MembersChanged;
 
@@ -221,7 +225,12 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
     public async ValueTask DisposeAsync()
     {
         lock (gate) disposed = true;
-        await StopAsync().ConfigureAwait(false);
+        try { await StopAsync().ConfigureAwait(false); }
+        finally
+        {
+            if (streamingDiagnostics is not null)
+                await streamingDiagnostics.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     private async Task StartRunAsync(Run run, IAsyncEnumerable<TheaterAudioBlock> audio, string path)
@@ -336,15 +345,31 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
 
     private void OnMemberStatusChanged(object? sender, CastStatus status)
     {
-        if (diagnosticsStore is not null && status.State == DesktopCastState.Error)
+        if (diagnosticsStore is not null)
         {
-            string? name = null;
+            Member? member;
+            string? name;
+            string? id;
+            int delay;
+            bool startupComplete;
             lock (gate)
             {
-                if (current is { Startup.IsCompletedSuccessfully: true } run)
-                    name = run.Members.FirstOrDefault(member => ReferenceEquals(member.Service, sender))?.Speaker.Name;
+                member = current?.Members.FirstOrDefault(member => ReferenceEquals(member.Service, sender));
+                name = member?.Speaker.Name;
+                id = member?.Assignment.SpeakerId;
+                delay = member?.Assignment.DelayMilliseconds ?? 0;
+                startupComplete = current?.Startup.IsCompletedSuccessfully == true;
             }
-            if (name is not null)
+            // Select under the membership lock, then do all logging outside it.
+            // Streaming writes also run off the audio/status callback thread.
+            var sampledAt = Stopwatch.GetTimestamp();
+            if (member is not null && member.Diagnostics.TrySample(status, sampledAt,
+                Stopwatch.Frequency, out var epoch))
+            {
+                streamingDiagnostics!.Enqueue("theater-audio",
+                    $"speaker={id};name={name};epoch={epoch};route={member.Route};delayMs={delay};sampleTicks={sampledAt};tickFrequency={Stopwatch.Frequency}", status);
+            }
+            if (name is not null && startupComplete && status.State == DesktopCastState.Error)
                 diagnosticsStore.Log("theater", $"「{name}」{status.Diagnostics?.LastError ?? status.Message}", status);
         }
         PublishMembers();
@@ -357,6 +382,7 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         internal Speaker Speaker = speaker;
         internal AudioChannelRoute Route { get; } = route;
         internal CastService Service { get; } = service;
+        internal TheaterStreamingDiagnosticThrottle Diagnostics { get; } = new();
         internal SemaphoreSlim RetryGate { get; } = new(1, 1);
         internal CancellationTokenSource? JoiningLifetime;
     }
@@ -383,5 +409,72 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         internal Task Startup = Task.CompletedTask;
         internal Task? Stop;
         internal MiPlaySharedAudioSession? Shared;
+    }
+}
+
+/// <summary>One sample per receiver per second, with explicit counter/reconnect epochs.</summary>
+internal sealed class TheaterStreamingDiagnosticThrottle
+{
+    private readonly Lock gate = new();
+    private long? lastSample;
+    private long lastAccessUnits;
+    private long epoch;
+    private bool streaming;
+
+    internal bool TrySample(CastStatus status, long timestamp, long timestampFrequency, out long connectionEpoch)
+    {
+        lock (gate)
+        {
+            connectionEpoch = epoch;
+            if (status.State != DesktopCastState.Casting)
+            {
+                streaming = false;
+                return false;
+            }
+            if (status.Diagnostics is not { State: MiPlayCastState.Streaming } diagnostic)
+                return false;
+            if (!streaming || diagnostic.AccessUnits < lastAccessUnits)
+                epoch++;
+            streaming = true;
+            lastAccessUnits = diagnostic.AccessUnits;
+            connectionEpoch = epoch;
+            // Preserve the rate limit across a reconnect/counter reset too.
+            if (lastSample is { } previous && timestamp - previous < timestampFrequency)
+                return false;
+            lastSample = timestamp;
+            return true;
+        }
+    }
+}
+
+/// <summary>Bounded, lossy diagnostic sampling must never backpressure audio.</summary>
+internal sealed class TheaterStreamingDiagnosticWriter : IAsyncDisposable
+{
+    internal const int Capacity = 128;
+    private readonly Channel<(string Category, string Message, CastStatus Status)> samples =
+        Channel.CreateBounded<(string, string, CastStatus)>(new BoundedChannelOptions(Capacity)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.DropOldest,
+            AllowSynchronousContinuations = false,
+        });
+    private readonly Task writer;
+
+    internal TheaterStreamingDiagnosticWriter(Action<string, string, CastStatus> log)
+    {
+        writer = Task.Run(async () =>
+        {
+            await foreach (var sample in samples.Reader.ReadAllAsync().ConfigureAwait(false))
+                log(sample.Category, sample.Message, sample.Status);
+        });
+    }
+
+    internal void Enqueue(string category, string message, CastStatus status) =>
+        samples.Writer.TryWrite((category, message, status));
+
+    public async ValueTask DisposeAsync()
+    {
+        samples.Writer.TryComplete();
+        await writer.ConfigureAwait(false);
     }
 }

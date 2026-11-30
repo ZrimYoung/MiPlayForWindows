@@ -17,6 +17,40 @@ namespace MiPlay.Tests;
 public sealed class TheaterCastGroupTests
 {
     [Fact]
+    public async Task SuccessfulUnifiedPlaybackWritesBoundedSafeStreamingDiagnostics()
+    {
+        var directory = Directory.CreateTempSubdirectory("miplay-theater-streaming-");
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var receiver = Speaker("system-native", 11);
+            var transport = new Transport();
+            using var platform = new Output();
+            await using (var group = new TheaterCastGroup(platform, new Discovery(receiver), () => transport,
+                () => "fake", new EncoderFactory(), new DesktopStore(directory.FullName)))
+            {
+                await group.StartAsync(Input(), [new(receiver.Id, TheaterSpeakerRole.FrontCenter, 1150)],
+                    [receiver], cancellationToken: timeout.Token);
+                for (var count = 1; count < 100; count++)
+                    transport.ReportStreaming(new(MiPlayCastState.Streaming, "private track", AccessUnits: count,
+                        ProtocolEvidence: "private protocol"));
+            }
+            var lines = await File.ReadAllLinesAsync(Path.Combine(directory.FullName, "diagnostics.jsonl"));
+            var line = Assert.Single(lines);
+            Assert.DoesNotContain("private", line);
+            using var sample = JsonDocument.Parse(line);
+            Assert.Equal("theater-audio", sample.RootElement.GetProperty("category").GetString());
+            Assert.Equal("Casting", sample.RootElement.GetProperty("state").GetString());
+            var message = sample.RootElement.GetProperty("message").GetString()!;
+            Assert.Contains("speaker=system-native", message);
+            Assert.Contains("epoch=1", message);
+            Assert.Contains("delayMs=1150", message);
+            Assert.Contains("sampleTicks=", message);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task SelectedReceiversJoinAndLeaveReservedMixesWithoutRestartingSurvivors()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -397,6 +431,12 @@ public sealed class TheaterCastGroupTests
         {
             Diagnostics = new(MiPlayCastState.Error, "offline", LastError: "offline", FailureKind: MiPlayCastFailureKind.TransportStall);
             DiagnosticsChanged?.Invoke(this, Diagnostics);
+        }
+
+        internal void ReportStreaming(MiPlayCastDiagnostics diagnostic)
+        {
+            Diagnostics = diagnostic;
+            DiagnosticsChanged?.Invoke(this, diagnostic);
         }
 
         public async Task StopAsync()
