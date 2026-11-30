@@ -436,6 +436,11 @@ internal static class WindowsUiValidation
         await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-appearance.png"));
         settings.SelectCategory("Artwork");
         var format = (ComboBox)settings.RootElement.FindName("ArtworkFormatChoice");
+        var hdArtwork = (ToggleSwitch)settings.RootElement.FindName("AppleMusicHighResolutionToggle");
+        Check(!hdArtwork.IsOn, "Apple Music 高清封面默认关闭，界面检查不请求真实播放器缓存或网络");
+        hdArtwork.IsOn = true;
+        Check(new MiPlay.Windows.Media.MediaPreferences(profileDirectory!).AppleMusicHighResolution,
+            "Apple Music 高清封面开关独立保存");
         format.SelectedItem = "PNG";
         ((ComboBox)settings.RootElement.FindName("ArtworkDimensionChoice")).SelectedItem = 512;
         var saved = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
@@ -448,6 +453,8 @@ internal static class WindowsUiValidation
             "WebP 实验选项启用编码质量并说明接收端兼容性");
         var webpPreference = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
         Check(webpPreference.ArtworkFormat == "WebP", "WebP 选择保存后可重新读取");
+        Check(webpPreference.AppleMusicHighResolution && hdArtwork.IsOn,
+            "切换封面格式不关闭 Apple Music 高清来源");
         await ValidateWebpPreviewAsync(media.ViewModel!);
         await Task.Delay(100);
         await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-webp.png"));
@@ -496,7 +503,8 @@ internal static class WindowsUiValidation
         await Until(() => reopened.RootElement.IsLoaded);
         Check(((ComboBox)reopened.RootElement.FindName("ThemeChoice")).SelectedIndex == 1 &&
             ((ComboBox)reopened.RootElement.FindName("BackgroundChoice")).SelectedIndex == 1 &&
-            (string?)((ComboBox)reopened.RootElement.FindName("ArtworkFormatChoice")).SelectedItem == "PNG",
+            (string?)((ComboBox)reopened.RootElement.FindName("ArtworkFormatChoice")).SelectedItem == "PNG" &&
+            ((ToggleSwitch)reopened.RootElement.FindName("AppleMusicHighResolutionToggle")).IsOn,
             "关闭重开设置保留主题、背景和封面参数");
         reopened.SelectCategory("Appearance");
         ((ComboBox)reopened.RootElement.FindName("ThemeChoice")).SelectedIndex = 2;
@@ -512,6 +520,7 @@ internal static class WindowsUiValidation
         quick.AppWindow.Hide();
         ((ComboBox)reopened.RootElement.FindName("ThemeChoice")).SelectedIndex = 0;
         ((ComboBox)reopened.RootElement.FindName("BackgroundChoice")).SelectedIndex = 0;
+        ((ToggleSwitch)reopened.RootElement.FindName("AppleMusicHighResolutionToggle")).IsOn = false;
         reopened.Close();
         window.ShowAndActivate();
         await Task.Delay(350);

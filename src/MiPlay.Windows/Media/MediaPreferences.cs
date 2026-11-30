@@ -9,7 +9,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
 {
     private readonly string path;
     private readonly Func<bool> webpAvailable;
-    private bool enabled = true, preserveOriginal = true;
+    private bool enabled = true, preserveOriginal = true, appleMusicHighResolution;
     private string artworkFormat = "JPEG";
     private int maxDimension = 1024, maxBytes = 256 * 1024, quality = 90;
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -31,6 +31,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
             maxBytes = Math.Clamp(saved.MaxBytes, 48 * 1024, 1024 * 1024);
             quality = Math.Clamp(saved.Quality, 1, 100);
             preserveOriginal = saved.PreserveOriginal;
+            appleMusicHighResolution = saved.AppleMusicHighResolution;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
     }
@@ -42,14 +43,15 @@ public sealed class MediaPreferences : INotifyPropertyChanged
     public int MaxBytes { get => maxBytes; set => Set(ref maxBytes, Math.Clamp(value, 48 * 1024, 1024 * 1024)); }
     public int Quality { get => quality; set => Set(ref quality, Math.Clamp(value, 1, 100)); }
     public bool PreserveOriginal { get => preserveOriginal; set => Set(ref preserveOriginal, value); }
+    public bool AppleMusicHighResolution { get => appleMusicHighResolution; set => Set(ref appleMusicHighResolution, value); }
     public string SaveStatus { get; private set; } = "";
     internal ArtworkOptions Artwork => new(artworkFormat, maxDimension, maxBytes, quality, preserveOriginal);
 
     public void ResetArtwork()
     {
-        artworkFormat = "JPEG"; maxDimension = 1024; maxBytes = 256 * 1024; quality = 90; preserveOriginal = true;
+        artworkFormat = "JPEG"; maxDimension = 1024; maxBytes = 256 * 1024; quality = 90; preserveOriginal = true; appleMusicHighResolution = false;
         Save();
-        foreach (var property in new[] { nameof(ArtworkFormat), nameof(MaxDimension), nameof(MaxBytes), nameof(Quality), nameof(PreserveOriginal) })
+        foreach (var property in new[] { nameof(ArtworkFormat), nameof(MaxDimension), nameof(MaxBytes), nameof(Quality), nameof(PreserveOriginal), nameof(AppleMusicHighResolution) })
             PropertyChanged?.Invoke(this, new(property));
         Changed?.Invoke(this, EventArgs.Empty);
     }
@@ -66,14 +68,14 @@ public sealed class MediaPreferences : INotifyPropertyChanged
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(temporary, JsonSerializer.Serialize(new Saved(enabled, artworkFormat, maxDimension, maxBytes, quality, preserveOriginal)));
+            File.WriteAllText(temporary, JsonSerializer.Serialize(new Saved(enabled, artworkFormat, maxDimension, maxBytes, quality, preserveOriginal, appleMusicHighResolution)));
             File.Move(temporary, path, true); SaveStatus = "";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { SaveStatus = "媒体设置未能保存，请检查配置目录。"; }
         PropertyChanged?.Invoke(this, new(nameof(SaveStatus)));
     }
     private sealed record Saved(bool Enabled = true, string ArtworkFormat = "JPEG", int MaxDimension = 1024,
-        int MaxBytes = 256 * 1024, int Quality = 90, bool PreserveOriginal = true);
+        int MaxBytes = 256 * 1024, int Quality = 90, bool PreserveOriginal = true, bool AppleMusicHighResolution = false);
 }
 
 internal sealed record ArtworkOptions(string Format, int MaxDimension, int MaxBytes, int Quality, bool PreserveOriginal);

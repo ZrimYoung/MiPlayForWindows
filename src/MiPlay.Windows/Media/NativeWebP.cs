@@ -41,6 +41,15 @@ internal static class NativeWebP
         return new(width, height, pixels, orientation);
     }
 
+    internal static bool TryGetDimensions(byte[] bytes, out int width, out int height)
+    {
+        width = height = 0;
+        return bytes.Length is > 0 and <= WindowsArtworkEncoder.MaximumSourceBytes &&
+            TryContainer(bytes, out var orientation) && orientation == 1 && Codec.Value is { } codec &&
+            codec.Info(bytes, (nuint)bytes.Length, out width, out height) != 0 &&
+            width > 0 && height > 0 && (long)width * height <= MaximumPixels;
+    }
+
     internal static byte[]? Encode(byte[] pixels, int width, int height, int quality, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

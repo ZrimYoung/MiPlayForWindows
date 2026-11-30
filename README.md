@@ -12,6 +12,7 @@ MiPlay 共享协议核心继续使用 C#；旧版 WinUI 程序和 Avalonia 界�
 - Windows WinUI 3 入口：`dotnet run --project src/MiPlay.Windows/MiPlay.Windows.csproj -p:Platform=x64`
 - Windows 构建要求：Windows 11 x64、.NET 10 SDK；本地 ZIP 包包含 .NET 与 Windows App SDK，无需安装 MSIX 或证书。
 - Windows 封面支持 JPEG、PNG 和 WebP，可调整尺寸、大小及质量，保留符合限制的原图；WebP 编解码器随包提供。不同接收端对 WebP 的显示支持仍需实测。
+- Windows 可选获取 Apple Music 高清封面：匹配本机封面缓存后读取更大图片，无需 Apple Music API 开发者密钥；默认关闭，找不到时继续使用系统封面。
 
 当前为个人测试版本。用户已反馈上一版可听，详细型号／固件尚待登记；本次多音箱、延迟与静音的实际效果仍需真机验证。
 上游主程序复用授权待确认，本 fork 未自行添加覆盖继承代码的许可证。
