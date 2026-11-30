@@ -12,6 +12,7 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
     IAacEncoderFactory? encoderFactory = null, DesktopStore? diagnosticsStore = null) : IAsyncDisposable
 {
     private readonly Lock gate = new();
+    private readonly SemaphoreSlim membershipGate = new(1, 1);
     private Run? current;
     private bool disposed;
 
@@ -29,7 +30,8 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
 
     public Task StartAsync(IAsyncEnumerable<TheaterAudioBlock> audio,
         IReadOnlyList<TheaterSpeakerAssignment> assignments, IReadOnlyList<Speaker> onlineSpeakers,
-        int audioBitRate = MiPlayProtocolConstants.AacBitRate, CancellationToken cancellationToken = default)
+        int audioBitRate = MiPlayProtocolConstants.AacBitRate, CancellationToken cancellationToken = default,
+        IReadOnlyList<TheaterStereoMix>? preparedMixes = null)
     {
         ArgumentNullException.ThrowIfNull(audio);
         ArgumentNullException.ThrowIfNull(assignments);
@@ -59,23 +61,107 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             ObjectDisposedException.ThrowIf(disposed, this);
             if (current is not null) throw new InvalidOperationException("请先停止当前影院播放。");
             var path = (encoderPath ?? MiPlayFfmpegLocator.RequireExecutable)();
+            var mixes = new Dictionary<AudioChannelRoute, TheaterStereoMix>();
+            foreach (var mix in layout.Select(a => a.Mix).Concat(preparedMixes ?? []).OfType<TheaterStereoMix>())
+            {
+                var frozen = FreezeMix(new("prepared", TheaterSpeakerRole.FrontLeft, Mix: mix)).Mix!;
+                if (!mixes.Values.Any(existing => SameMix(existing, frozen)))
+                    mixes.Add(AudioChannelRoutes.TheaterMixRoute(mixes.Count), frozen);
+            }
             var members = layout.Select((assignment, index) => new Member(assignment, receivers[index],
-                assignment.Mix is null ? assignment.Role.ToAudioRoute() : AudioChannelRoutes.TheaterMixRoute(index),
+                assignment.Mix is null ? assignment.Role.ToAudioRoute() : mixes.First(pair => SameMix(pair.Value, assignment.Mix)).Key,
                 new CastService(platform, discovery, sessionFactory, () => path))).ToArray();
             foreach (var member in members) member.Service.StatusChanged += OnMemberStatusChanged;
-            var run = new Run(members, audioBitRate, cancellationToken);
+            var run = new Run(members, mixes, path, audioBitRate, cancellationToken);
             current = run;
             run.Startup = Task.Run(() => StartRunAsync(run, audio, path));
             return run.Startup;
         }
     }
 
+    private static bool SameMix(TheaterStereoMix a, TheaterStereoMix b) =>
+        a.IsDownmix == b.IsDownmix && a.DownmixSide == b.DownmixSide && a.Left.SequenceEqual(b.Left) && a.Right.SequenceEqual(b.Right);
+
+    /// <summary>Joins an existing encoded route without restarting the other receivers.</summary>
+    public async Task AddMemberAsync(TheaterSpeakerAssignment assignment, Speaker speaker,
+        CancellationToken cancellationToken = default)
+    {
+        assignment = FreezeMix(assignment);
+        if (!string.Equals(assignment.SpeakerId, speaker.Id, StringComparison.OrdinalIgnoreCase) ||
+            assignment.DelayMilliseconds is < 0 or > 2000 || assignment.Volume is < 0 or > 100)
+            throw new ArgumentException("无效的播放设备设置。", nameof(assignment));
+        await membershipGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Run run;
+            Member member;
+            lock (gate)
+            {
+                run = current ?? throw new InvalidOperationException("请先开始投放。");
+                if (!run.Startup.IsCompletedSuccessfully || run.Stop is not null || run.Shared?.IsAvailable != true)
+                    throw new InvalidOperationException("请等待当前投放准备完成。");
+                if (run.Members.Any(m => string.Equals(m.Assignment.SpeakerId, speaker.Id, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("音响已经在当前投放中。");
+                if (run.Members.Length >= AudioChannelRoutes.MaximumSharedRoutes ||
+                    run.Members.Any(m => m.Speaker.Renderer.Address.Equals(speaker.Renderer.Address)))
+                    throw new InvalidOperationException("音响地址重复或超出输出数量限制。");
+                AudioChannelRoute route;
+                if (assignment.Mix is { } mix)
+                {
+                    var pair = run.Mixes.FirstOrDefault(pair => SameMix(pair.Value, mix));
+                    if (pair.Value is null) throw new InvalidOperationException("声道配置已变化，请应用设置后重新投放。");
+                    route = pair.Key;
+                }
+                else route = assignment.Role.ToAudioRoute();
+                if (!run.Shared.HasTheaterRoute(route))
+                    throw new InvalidOperationException("声道配置已变化，请应用设置后重新投放。");
+                member = new(assignment, speaker, route, new(platform, discovery, sessionFactory, () => run.Path));
+                member.Service.StatusChanged += OnMemberStatusChanged;
+                run.Members = [.. run.Members, member];
+            }
+            PublishMembers();
+            var joining = member.JoiningLifetime = CancellationTokenSource.CreateLinkedTokenSource(run.Token, cancellationToken);
+            try { await StartMemberAsync(run, member, joining.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (joining.IsCancellationRequested)
+            {
+                lock (gate) run.Members = run.Members.Where(m => !ReferenceEquals(m, member)).ToArray();
+                member.Service.StatusChanged -= OnMemberStatusChanged;
+                await member.Service.DisposeAsync().ConfigureAwait(false);
+                joining.Dispose();
+                PublishMembers();
+                throw;
+            }
+        }
+        finally { membershipGate.Release(); }
+    }
+
+    public async Task RemoveMemberAsync(string speakerId, CancellationToken cancellationToken = default)
+    {
+        await membershipGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Member? member;
+            lock (gate)
+            {
+                if (current is not { } run) return;
+                member = run.Members.FirstOrDefault(m => string.Equals(m.Assignment.SpeakerId, speakerId, StringComparison.OrdinalIgnoreCase));
+                if (member is null) return;
+                run.Members = run.Members.Where(m => !ReferenceEquals(m, member)).ToArray();
+                member.Service.StatusChanged -= OnMemberStatusChanged;
+            }
+            await member.Service.DisposeAsync().ConfigureAwait(false);
+            member.JoiningLifetime?.Dispose();
+            PublishMembers();
+        }
+        finally { membershipGate.Release(); }
+    }
+
     private static TheaterSpeakerAssignment FreezeMix(TheaterSpeakerAssignment assignment)
     {
         if (assignment.Mix is not { } mix) return assignment;
-        if (mix.Left is null || mix.Right is null || mix.Left.Concat(mix.Right).Any(channel => !Enum.IsDefined(channel)))
+        if (mix.DownmixSide is < -1 or > 1 || mix.Left is null || mix.Right is null || mix.Left.Concat(mix.Right).Any(channel => !Enum.IsDefined(channel)))
             throw new ArgumentException("影院立体声混音包含无效声道。", nameof(assignment));
-        return assignment with { Mix = new(Array.AsReadOnly(mix.Left.ToArray()), Array.AsReadOnly(mix.Right.ToArray())) };
+        return assignment with { Mix = new(Array.AsReadOnly(mix.Left.ToArray()), Array.AsReadOnly(mix.Right.ToArray()), mix.IsDownmix, mix.DownmixSide) };
     }
 
     public Task StopAsync()
@@ -89,22 +175,29 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
 
     public async Task RetryMemberAsync(string speakerId, CancellationToken cancellationToken = default)
     {
-        var (run, member) = FindMember(speakerId);
-        if (!run.Startup.IsCompletedSuccessfully || run.Stop is not null || run.Shared?.IsAvailable != true)
-            throw new InvalidOperationException("请重新开启影院播放后再连接音箱。");
-        using var retry = CancellationTokenSource.CreateLinkedTokenSource(run.Token, cancellationToken);
-        await member.RetryGate.WaitAsync(retry.Token).ConfigureAwait(false);
+        await membershipGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (member.Service.Status.State is not (DesktopCastState.Error or DesktopCastState.Idle)) return;
-            var online = await discovery.SearchAsync(retry.Token).ConfigureAwait(false);
-            var speaker = online.FirstOrDefault(speaker => string.Equals(speaker.Id, speakerId, StringComparison.OrdinalIgnoreCase))
-                ?? throw new InvalidOperationException($"音箱「{member.Speaker.Name}」尚未上线。");
-            retry.Token.ThrowIfCancellationRequested();
-            lock (gate) member.Speaker = speaker;
-            await StartMemberAsync(run, member).WaitAsync(retry.Token).ConfigureAwait(false);
+            var (run, member) = FindMember(speakerId);
+            if (!run.Startup.IsCompletedSuccessfully || run.Stop is not null || run.Shared?.IsAvailable != true)
+                throw new InvalidOperationException("请重新开启影院播放后再连接音箱。");
+            using var retry = CancellationTokenSource.CreateLinkedTokenSource(run.Token, cancellationToken);
+            await member.RetryGate.WaitAsync(retry.Token).ConfigureAwait(false);
+            try
+            {
+                if (member.Service.Status.State is not (DesktopCastState.Error or DesktopCastState.Idle)) return;
+                var online = await discovery.SearchAsync(retry.Token).ConfigureAwait(false);
+                var speaker = online.FirstOrDefault(speaker => string.Equals(speaker.Id, speakerId, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidOperationException($"音箱「{member.Speaker.Name}」尚未上线。");
+                retry.Token.ThrowIfCancellationRequested();
+                lock (gate) member.Speaker = speaker;
+                member.JoiningLifetime?.Dispose();
+                var joining = member.JoiningLifetime = CancellationTokenSource.CreateLinkedTokenSource(run.Token, cancellationToken);
+                await StartMemberAsync(run, member, joining.Token).ConfigureAwait(false);
+            }
+            finally { member.RetryGate.Release(); }
         }
-        finally { member.RetryGate.Release(); }
+        finally { membershipGate.Release(); }
     }
 
     public Task SetDelayAsync(string speakerId, int delayMilliseconds, CancellationToken cancellationToken = default)
@@ -136,9 +229,8 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         try
         {
             PublishMembers();
-            var mixes = run.Members.Where(member => member.Assignment.Mix is not null)
-                .ToDictionary(member => member.Route, member => member.Assignment.Mix!);
-            var routes = run.Members.Select(member => member.Route).ToArray();
+            var mixes = run.Mixes;
+            var routes = run.Members.Select(member => member.Route).Concat(mixes.Keys).Distinct().ToArray();
             for (var index = 0; index < run.Members.Length; index++)
             {
                 var member = run.Members[index];
@@ -175,16 +267,17 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         }
     }
 
-    private async Task StartMemberAsync(Run run, Member member)
+    private async Task StartMemberAsync(Run run, Member member, CancellationToken? cancellationToken = null)
     {
+        var token = cancellationToken ?? run.Token;
         TheaterSpeakerAssignment assignment;
         Speaker speaker;
         lock (gate) { assignment = member.Assignment; speaker = member.Speaker; }
         try
         {
             if (assignment.Volume is { } volume)
-                await member.Service.SetVolumeAsync(volume, run.Token).ConfigureAwait(false);
-            await member.Service.StartTheaterAsync(speaker, run.Token,
+                await member.Service.SetVolumeAsync(volume, token).ConfigureAwait(false);
+            await member.Service.StartTheaterAsync(speaker, token,
                 assignment.DelayMilliseconds, run.AudioBitRate, run.Shared!, member.Route).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
@@ -206,12 +299,14 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
 
     private async Task CleanupRunAsync(Run run)
     {
+        await membershipGate.WaitAsync().ConfigureAwait(false);
         try
         {
             await Task.WhenAll(run.Members.Select(async member =>
             {
                 member.Service.StatusChanged -= OnMemberStatusChanged;
-                await member.Service.DisposeAsync().ConfigureAwait(false);
+                try { await member.Service.DisposeAsync().ConfigureAwait(false); }
+                finally { member.JoiningLifetime?.Dispose(); }
             })).ConfigureAwait(false);
         }
         finally
@@ -221,6 +316,7 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             {
                 run.Lifetime.Dispose();
                 lock (gate) { if (ReferenceEquals(current, run)) current = null; }
+                membershipGate.Release();
                 PublishMembers();
             }
         }
@@ -262,19 +358,25 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         internal AudioChannelRoute Route { get; } = route;
         internal CastService Service { get; } = service;
         internal SemaphoreSlim RetryGate { get; } = new(1, 1);
+        internal CancellationTokenSource? JoiningLifetime;
     }
 
     private sealed class Run
     {
-        internal Run(Member[] members, int audioBitRate, CancellationToken cancellationToken)
+        internal Run(Member[] members, IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix> mixes, string path,
+            int audioBitRate, CancellationToken cancellationToken)
         {
             Members = members;
+            Mixes = mixes;
+            Path = path;
             AudioBitRate = audioBitRate;
             Lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             Token = Lifetime.Token;
         }
 
-        internal Member[] Members { get; }
+        internal Member[] Members { get; set; }
+        internal IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix> Mixes { get; }
+        internal string Path { get; }
         internal int AudioBitRate { get; }
         internal CancellationTokenSource Lifetime { get; }
         internal CancellationToken Token { get; }

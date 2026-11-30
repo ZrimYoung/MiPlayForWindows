@@ -19,6 +19,7 @@ public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool S
     public bool SupportsVirtualAudioRoute { get; init; }
     public bool CanChangeAudioRoute { get; init; }
     public bool TheaterActive { get; init; }
+    public bool SuppressOrdinaryMedia { get; init; }
     public IReadOnlyDictionary<string, SpeakerAudioDiagnostics> AudioDiagnostics { get; init; } =
         new Dictionary<string, SpeakerAudioDiagnostics>();
 }
@@ -48,7 +49,7 @@ public sealed class DesktopController : IAsyncDisposable
     private DesktopSettings settings;
     private AudioSourceItem? audioSource;
     private Task? discoveryTask;
-    private bool scanning, disposed, modeChanging, theaterActive;
+    private bool scanning, disposed, modeChanging, theaterActive, suppressOrdinaryMedia;
     private long revision;
     private string discoveryMessage = "正在查找附近音箱…";
     public event EventHandler<DesktopSnapshot>? Changed;
@@ -116,6 +117,7 @@ public sealed class DesktopController : IAsyncDisposable
                     AudioRoute = settings.AudioRoute,
                     SupportsVirtualAudioRoute = platform.SupportsVirtualAudioRoute,
                     TheaterActive = theaterActive,
+                    SuppressOrdinaryMedia = suppressOrdinaryMedia,
                     CanChangeAudioRoute = platform.SupportsVirtualAudioRoute && CanChangeAudioSourceLocked(),
                     AudioDiagnostics = entries.Values
                         .Select(entry => (entry.Id, Reading: SpeakerAudioDiagnostics.From(entry.Status.Diagnostics)))
@@ -263,12 +265,13 @@ public sealed class DesktopController : IAsyncDisposable
     public TheaterCastGroup CreateTheaterCastGroup() => new(platform, discovery, theaterSessionFactory, encoderPath,
         encoderFactory: theaterEncoderFactory, diagnosticsStore: store);
 
-    public IDisposable BeginTheaterPlayback()
+    public IDisposable BeginTheaterPlayback(bool suppressMedia = true)
     {
         lock (sync)
         {
             if (!CanChangeAudioSourceLocked()) throw new InvalidOperationException("请先停止当前音箱投放。");
             theaterActive = true;
+            suppressOrdinaryMedia = suppressMedia;
         }
         Publish();
         return new TheaterPlaybackLease(this);
@@ -280,7 +283,7 @@ public sealed class DesktopController : IAsyncDisposable
         public void Dispose()
         {
             if (Interlocked.Exchange(ref owner, null) is not { } previous) return;
-            lock (previous.sync) previous.theaterActive = false;
+            lock (previous.sync) previous.theaterActive = previous.suppressOrdinaryMedia = false;
             previous.Publish();
         }
     }

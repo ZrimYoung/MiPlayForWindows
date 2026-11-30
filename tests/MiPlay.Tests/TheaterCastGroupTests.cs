@@ -17,6 +17,65 @@ namespace MiPlay.Tests;
 public sealed class TheaterCastGroupTests
 {
     [Fact]
+    public async Task SelectedReceiversJoinAndLeaveReservedMixesWithoutRestartingSurvivors()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var firstSpeaker = Speaker("first", 11);
+        var secondSpeaker = Speaker("second", 12);
+        var transports = new List<Transport>();
+        using var platform = new Output();
+        await using var group = new TheaterCastGroup(platform, new Discovery(firstSpeaker, secondSpeaker), () =>
+        {
+            var transport = new Transport(); transports.Add(transport); return transport;
+        }, () => "fake", new EncoderFactory());
+        var stereo = TheaterStereoMix.DefaultStereo;
+        var left = stereo with { DownmixSide = -1 };
+        await group.StartAsync(Input(), [new(firstSpeaker.Id, TheaterSpeakerRole.FrontLeft, Mix: stereo)],
+            [firstSpeaker, secondSpeaker], cancellationToken: timeout.Token, preparedMixes: [left]);
+        Assert.Single(transports);
+        var surviving = transports[0];
+
+        await group.AddMemberAsync(new(secondSpeaker.Id, TheaterSpeakerRole.FrontLeft, Mix: left), secondSpeaker, timeout.Token);
+        Assert.Equal(2, transports.Count);
+        Assert.True(transports[1].IsLateJoin);
+        Assert.Same(surviving.Request!.SharedAudioSession, transports[1].Request!.SharedAudioSession);
+        Assert.Equal(DesktopCastState.Casting, group.Members[0].Status.State);
+        await group.RemoveMemberAsync(secondSpeaker.Id, timeout.Token);
+        Assert.Single(group.Members);
+        Assert.Same(surviving.Request.SharedAudioSession, transports[0].Request!.SharedAudioSession);
+
+        await group.AddMemberAsync(new(secondSpeaker.Id, TheaterSpeakerRole.FrontLeft, Mix: stereo), secondSpeaker, timeout.Token);
+        Assert.Equal(3, transports.Count);
+        Assert.Same(surviving.Request.SharedAudioSession, transports[2].Request!.SharedAudioSession);
+        Assert.Equal(surviving.Request.ChannelRoute, transports[2].Request!.ChannelRoute);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => group.AddMemberAsync(
+            new("third", TheaterSpeakerRole.FrontLeft, Mix: new([], [TheaterChannel.FrontCenter])), Speaker("third", 13), timeout.Token));
+        Assert.Equal(2, group.Members.Count);
+    }
+
+    [Fact]
+    public void DefaultDownmixPreservesStereoAndIncludesAllSurroundChannels()
+    {
+        var stereo = new TheaterStereoMixer(TheaterStereoMix.DefaultStereo,
+            [TheaterChannel.FrontLeft, TheaterChannel.FrontRight]);
+        stereo.Mix([.75f, -.5f], out var left, out var right);
+        Assert.Equal(.75f, left); Assert.Equal(-.5f, right);
+        foreach (var channel in TheaterAudioBlock.Surround71Layout)
+        {
+            var mix = new TheaterStereoMixer(TheaterStereoMix.DefaultStereo, [channel]);
+            mix.Mix([.5f], out left, out right);
+            Assert.True(Math.Abs(left) + Math.Abs(right) > .1f, channel.ToString());
+        }
+        var pairLeft = new TheaterStereoMixer(TheaterStereoMix.DefaultStereo with { DownmixSide = -1 },
+            [TheaterChannel.FrontLeft, TheaterChannel.FrontRight]);
+        pairLeft.Mix([.75f, -.5f], out left, out right);
+        Assert.Equal(.75f, left); Assert.Equal(.75f, right);
+        var hot = new TheaterStereoMixer(TheaterStereoMix.DefaultStereo, TheaterAudioBlock.Surround71Layout);
+        hot.Mix(Enumerable.Repeat(1f, 8).ToArray(), out left, out right);
+        Assert.InRange(left, 0, 1); Assert.InRange(right, 0, 1);
+    }
+
+    [Fact]
     public async Task ProjectsContinuousBlocksToDiscreteStereoRoutesWithCommonTiming()
     {
         var roles = new[] { AudioChannelRoute.TheaterFrontLeft, AudioChannelRoute.TheaterSurroundMono };

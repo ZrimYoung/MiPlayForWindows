@@ -6,7 +6,7 @@ using NAudio.Wave;
 namespace MiPlay.Platform.Windows;
 
 /// <summary>Plays the stereo theater mix to one explicitly selected Windows playback endpoint.</summary>
-public sealed class WindowsTheaterLocalOutput : IDisposable
+public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
 {
     private static readonly PropertyKey AdapterEnumerator = new(new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), 24);
     private static readonly PropertyKey AdapterInstance = new(new Guid("B3F8FA53-0004-438E-9003-51A46E139BFC"), 2);

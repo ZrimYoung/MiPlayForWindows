@@ -10,16 +10,25 @@ namespace MiPlay.Platform.Windows;
 
 public static class WindowsTheaterApplicationCapture
 {
-    public static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
         IAudioSourceCatalog platform, AudioSourceItem application, float strength,
         TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
-        [EnumeratorCancellation] CancellationToken token = default)
+        CancellationToken token = default)
     {
         if (application.ProcessId is not { } pid) throw new ArgumentException("请选择音频应用。", nameof(application));
         var process = new CaptureSelection.Process(pid, application.DisplayName)
             { StartedAt = application.ProcessStartedAt };
+        return ReadAsync(platform, process, strength, mode, notify, token);
+    }
+
+    /// <summary>Adapts the ordinary system/application capture to the shared PCM processing bus.</summary>
+    public static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
+        IAudioSourceCatalog platform, CaptureSelection selection, float strength,
+        TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
+        [EnumeratorCancellation] CancellationToken token = default)
+    {
         await using var buffer = new PcmFrameBuffer(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAac, 160);
-        await using var capture = platform.CreateCapture(process);
+        await using var capture = platform.CreateCapture(selection);
         Exception? failure = null;
         void Failed(object? sender, Exception error)
         {
