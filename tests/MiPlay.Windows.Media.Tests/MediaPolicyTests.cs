@@ -88,9 +88,9 @@ public sealed class MediaPolicyTests
         var directory = Path.Combine(Path.GetTempPath(), "MiPlay-media-tests-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var preferences = new MediaPreferences(directory) { Enabled = false, ArtworkFormat = "WebP", MaxDimension = 99999, MaxBytes = 99999999, Quality = 999 };
-            var reloaded = new MediaPreferences(directory);
-            Assert.False(reloaded.Enabled); Assert.Equal("JPEG", reloaded.ArtworkFormat);
+            var preferences = new MediaPreferences(directory, () => false) { Enabled = false, ArtworkFormat = "WebP", MaxDimension = 99999, MaxBytes = 99999999, Quality = 999 };
+            var reloaded = new MediaPreferences(directory, () => false);
+            Assert.False(reloaded.Enabled); Assert.Equal("WebP", reloaded.ArtworkFormat);
             Assert.Equal(2048, reloaded.MaxDimension); Assert.Equal(1024 * 1024, reloaded.MaxBytes); Assert.Equal(100, reloaded.Quality);
             Assert.Equal(new[] { "JPEG", "PNG" }, reloaded.AvailableFormats);
             var text = File.ReadAllText(Path.Combine(directory, "windows-media-preferences.json"));

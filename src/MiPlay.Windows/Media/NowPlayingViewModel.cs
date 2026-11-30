@@ -20,6 +20,8 @@ public sealed class NowPlayingViewModel : ObservableModel
     private Func<MediaAction, double, string, Task> execute = (_, _, _) => Task.CompletedTask;
     private readonly RelayCommand previous, playPause, next;
     private byte[]? artworkBytes;
+    private byte[]? encodedArtworkBytes;
+    private CancellationTokenSource? artworkLoad;
     private ImageSource? artwork;
     private long imageRevision;
     public NowPlayingViewModel()
@@ -65,25 +67,40 @@ public sealed class NowPlayingViewModel : ObservableModel
             nameof(HasMedia), nameof(IsPlaying), nameof(PlayPauseLabel), nameof(PlayPauseGlyph), nameof(PositionSeconds), nameof(DurationSeconds),
             nameof(PositionLabel), nameof(DurationLabel), nameof(Status), nameof(ArtworkSummary), nameof(CanPrevious), nameof(CanPlayPause), nameof(CanNext), nameof(CanSeek) }) Notify(property);
         previous.Refresh(); playPause.Refresh(); next.Refresh();
-        if (ReferenceEquals(artworkBytes, value.Artwork)) return;
-        artworkBytes = value.Artwork; Notify(nameof(ArtworkBytes));
+        if (ReferenceEquals(encodedArtworkBytes, value.Artwork)) return;
+        encodedArtworkBytes = value.Artwork;
+        artworkLoad?.Cancel();
+        artworkBytes = null; Notify(nameof(ArtworkBytes));
         var revision = ++imageRevision;
         artwork = null; Notify(nameof(Artwork));
-        if (artworkBytes is not null) _ = LoadArtworkAsync(artworkBytes, revision);
+        if (encodedArtworkBytes is not null)
+        {
+            var cancellation = new CancellationTokenSource();
+            artworkLoad = cancellation;
+            _ = LoadArtworkAsync(encodedArtworkBytes, revision, cancellation);
+        }
     }
 
-    private async Task LoadArtworkAsync(byte[] bytes, long revision)
+    private async Task LoadArtworkAsync(byte[] bytes, long revision, CancellationTokenSource cancellation)
     {
         try
         {
+            var display = await WindowsArtworkEncoder.CreateDisplayPreviewAsync(bytes, cancellation.Token);
+            if (display is null || revision != imageRevision || cancellation.IsCancellationRequested) return;
+            artworkBytes = display; Notify(nameof(ArtworkBytes));
             using var stream = new InMemoryRandomAccessStream();
-            await stream.WriteAsync(bytes.AsBuffer()); stream.Seek(0);
+            await stream.WriteAsync(display.AsBuffer()).AsTask(cancellation.Token); stream.Seek(0);
             var image = new BitmapImage { DecodePixelWidth = 256 };
-            await image.SetSourceAsync(stream);
-            if (revision != imageRevision) return;
+            await image.SetSourceAsync(stream).AsTask(cancellation.Token);
+            if (revision != imageRevision || cancellation.IsCancellationRequested) return;
             artwork = image; Notify(nameof(Artwork));
         }
         catch (Exception) { if (revision == imageRevision) { artwork = null; Notify(nameof(Artwork)); } }
+        finally
+        {
+            if (ReferenceEquals(artworkLoad, cancellation)) artworkLoad = null;
+            cancellation.Dispose();
+        }
     }
 
     public static NowPlayingViewModel CreatePreview()

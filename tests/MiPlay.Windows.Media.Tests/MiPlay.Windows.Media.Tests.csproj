@@ -9,6 +9,8 @@
     <Compile Include="../../src/MiPlay.Windows/Media/MediaSessionPolicy.cs" Link="MediaSessionPolicy.cs" />
     <Compile Include="../../src/MiPlay.Windows/Media/MediaPreferences.cs" Link="MediaPreferences.cs" />
     <Compile Include="../../src/MiPlay.Windows/Media/WindowsArtworkEncoder.cs" Link="WindowsArtworkEncoder.cs" />
+    <Compile Include="../../src/MiPlay.Windows/Media/NativeWebP.cs" Link="NativeWebP.cs" />
+    <Content Include="../../artifacts/dependencies/webp-windows/libMiPlayWebP.dll" Link="libMiPlayWebP.dll" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />

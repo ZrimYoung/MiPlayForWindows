@@ -17,11 +17,18 @@ public sealed class ArtworkEncoderTests
     [Theory]
     [InlineData("JPEG")]
     [InlineData("PNG")]
+    [InlineData("WebP")]
     public async Task NativeEncodingHonorsDimensionAndByteLimits(string format)
     {
         var source = await SyntheticPngAsync(512);
         var encoded = await WindowsArtworkEncoder.EncodeAsync(source, new(format, 256, 48 * 1024, 90, false), CancellationToken.None);
         Assert.NotNull(encoded); Assert.InRange(encoded.Bytes.Length, 1, 48 * 1024);
+        if (format == "WebP")
+        {
+            var native = NativeWebP.Decode(encoded.Bytes, CancellationToken.None);
+            Assert.NotNull(native); Assert.InRange(native.Width, 1, 256); Assert.InRange(native.Height, 1, 256);
+            return;
+        }
         using var stream = new InMemoryRandomAccessStream(); await stream.WriteAsync(encoded.Bytes.AsBuffer()); stream.Seek(0);
         var decoder = await BitmapDecoder.CreateAsync(stream);
         Assert.True(decoder.PixelWidth <= 256 && decoder.PixelHeight <= 256);

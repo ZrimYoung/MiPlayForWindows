@@ -8,14 +8,17 @@ namespace MiPlay.Windows.Media;
 public sealed class MediaPreferences : INotifyPropertyChanged
 {
     private readonly string path;
+    private readonly Func<bool> webpAvailable;
     private bool enabled = true, preserveOriginal = true;
     private string artworkFormat = "JPEG";
     private int maxDimension = 1024, maxBytes = 256 * 1024, quality = 90;
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler? Changed;
 
-    public MediaPreferences(string profileDirectory)
+    public MediaPreferences(string profileDirectory) : this(profileDirectory, () => NativeWebP.IsAvailable) { }
+    internal MediaPreferences(string profileDirectory, Func<bool> webpAvailable)
     {
+        this.webpAvailable = webpAvailable;
         path = Path.Combine(profileDirectory, "windows-media-preferences.json");
         try
         {
@@ -23,7 +26,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
             var saved = JsonSerializer.Deserialize<Saved>(File.ReadAllText(path));
             if (saved is null) return;
             enabled = saved.Enabled;
-            artworkFormat = saved.ArtworkFormat is "JPEG" or "PNG" ? saved.ArtworkFormat : "JPEG";
+            artworkFormat = saved.ArtworkFormat is "JPEG" or "PNG" or "WebP" ? saved.ArtworkFormat : "JPEG";
             maxDimension = ClampDimension(saved.MaxDimension);
             maxBytes = Math.Clamp(saved.MaxBytes, 48 * 1024, 1024 * 1024);
             quality = Math.Clamp(saved.Quality, 1, 100);
@@ -32,10 +35,9 @@ public sealed class MediaPreferences : INotifyPropertyChanged
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
     }
 
-    // Windows' built-in encoder has no WebP output. Never offer a decoder as an encoder.
-    public string[] AvailableFormats { get; } = ["JPEG", "PNG"];
+    public string[] AvailableFormats => webpAvailable() ? ["JPEG", "PNG", "WebP"] : ["JPEG", "PNG"];
     public bool Enabled { get => enabled; set => Set(ref enabled, value); }
-    public string ArtworkFormat { get => artworkFormat; set => Set(ref artworkFormat, value is "PNG" ? "PNG" : "JPEG"); }
+    public string ArtworkFormat { get => artworkFormat; set => Set(ref artworkFormat, value is "PNG" or "WebP" ? value : "JPEG"); }
     public int MaxDimension { get => maxDimension; set => Set(ref maxDimension, ClampDimension(value)); }
     public int MaxBytes { get => maxBytes; set => Set(ref maxBytes, Math.Clamp(value, 48 * 1024, 1024 * 1024)); }
     public int Quality { get => quality; set => Set(ref quality, Math.Clamp(value, 1, 100)); }
