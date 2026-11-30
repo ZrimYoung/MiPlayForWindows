@@ -32,7 +32,6 @@ public sealed partial class MainWindow : Window
         ModeSelector.SelectedItem = OrdinaryMode;
         ModeSelector.SelectionChanged += (_, _) => UpdateModePanels();
         UpdateModePanels();
-        viewModel.LeaveCinema = LeaveCinemaAsync;
         Root.DataContext = viewModel;
         viewModel.PropertyChanged += OnViewModelPropertyChanged;
         Closed += (_, _) => viewModel.PropertyChanged -= OnViewModelPropertyChanged;
@@ -40,6 +39,7 @@ public sealed partial class MainWindow : Window
         SetTitleBar(TitleBar);
         SystemBackdrop = new MicaBackdrop();
         MediaCard.ViewModel = application.NowPlaying;
+        MediaSummary.DataContext = application.NowPlaying;
         appearance = new(this, Root, AlbumBackground, application.Appearance, application.NowPlaying);
         var handle = WindowNative.GetWindowHandle(this);
         var id = Win32Interop.GetWindowIdFromWindow(handle);

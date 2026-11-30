@@ -1,84 +1,53 @@
+using System.ComponentModel;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
+using MiPlay.Windows.Unified;
 
 namespace MiPlay.Windows;
 
 public sealed partial class MainWindow
 {
-    private bool switchingTheater;
-    private TheaterWindow? theaterEditor;
+    internal UnifiedOutputsViewModel? Outputs { get; private set; }
+    private bool updatingMode;
+
+    internal void BindOutputs(UnifiedOutputsViewModel outputs)
+    {
+        Outputs = outputs;
+        PlaybackStatus.DataContext = outputs;
+        OutputsHeading.DataContext = UnifiedOutputs.DataContext = outputs;
+        outputs.PropertyChanged += OnOutputsChanged;
+        Closed += (_, _) => outputs.PropertyChanged -= OnOutputsChanged;
+        UpdateModeFromState();
+    }
+
+    private void OnOutputsChanged(object? sender, PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName == nameof(UnifiedOutputsViewModel.Mode)) UpdateModeFromState();
+    }
+
+    private void UpdateModeFromState()
+    {
+        updatingMode = true;
+        try
+        {
+            ModeSelector.SelectedItem = Outputs?.Mode == UnifiedPlaybackMode.Cinema ? CinemaMode : OrdinaryMode;
+            UpdateModePanels();
+        }
+        finally { updatingMode = false; }
+    }
 
     private void UpdateModePanels()
     {
         var cinema = ModeSelector.SelectedItem == CinemaMode;
-        OrdinaryHeading.Visibility = OrdinaryOutputs.Visibility =
-            cinema ? Visibility.Collapsed : Visibility.Visible;
-        CinemaPane.Visibility = cinema ? Visibility.Visible : Visibility.Collapsed;
+        TheaterEdit.Visibility = cinema ? Visibility.Visible : Visibility.Collapsed;
+        ModeHint.Text = cinema
+            ? "影院模式按设备保存声道。未配置的设备播放立体声，多声道输入会下混。"
+            : "普通模式播放立体声。选择设备后，点开始投放。";
+        if (!updatingMode && Outputs is not null)
+            Outputs.Mode = cinema ? UnifiedPlaybackMode.Cinema : UnifiedPlaybackMode.Standard;
     }
 
     internal void UpdateTheaterMode(TheaterWindow editor)
     {
-        theaterEditor = editor;
-        if (editor.Casting && !viewModel.CinemaPlaying) ModeSelector.SelectedItem = CinemaMode;
-        if (!ReferenceEquals(TheaterOutputs.ItemsSource, editor.RoomOutputs)) TheaterOutputs.ItemsSource = editor.RoomOutputs;
-        EmptyLayout.Visibility = editor.HasOutputs ? Visibility.Collapsed : Visibility.Visible;
-        TheaterSource.Text = editor.SourceSummary;
-        TheaterNotice.Text = editor.DashboardNotice;
-        TheaterNotice.Visibility = TheaterNotice.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-        TheaterToggle.Content = editor.Casting ? "停止影院" : editor.OtherSession ? "试听或同步中" :
-            !editor.CanStart ? (editor.HasOutputs ? "检查布局" : "布置影院") : editor.HasOrdinaryCast ? "切换为影院投放" :
-            editor.HasDraft ? "应用并投放" : "开始投放";
-        TheaterToggle.IsEnabled = !switchingTheater && !editor.OtherSession;
-        TheaterEdit.Visibility = editor.CanStart || editor.Casting || editor.OtherSession ? Visibility.Visible : Visibility.Collapsed;
         viewModel.UpdateCinemaState(editor.Casting, editor.PlayingDevices);
-    }
-
-    private async void OnTheaterToggle(object sender, RoutedEventArgs args)
-    {
-        var editor = application.PrepareTheater();
-        if (editor is null || switchingTheater || editor.OtherSession) return;
-        switchingTheater = true;
-        try
-        {
-            UpdateTheaterMode(editor);
-            if (editor.Casting) await editor.StopAsync();
-            else if (!editor.CanStart) editor.ShowAndActivate();
-            else
-            {
-                if (editor.HasOrdinaryCast)
-                {
-                    if (!await ConfirmSwitchAsync("切换到家庭影院？", "当前普通投放会停止。", "切换到影院")) return;
-                    await viewModel.StopOrdinaryAsync();
-                }
-                await editor.StartConfiguredAsync();
-            }
-        }
-        catch (Exception ex) { ShowNotice(ex.Message); }
-        finally { switchingTheater = false; UpdateTheaterMode(editor); }
-    }
-
-    private async Task<bool> LeaveCinemaAsync()
-    {
-        if (theaterEditor is not { Casting: true } editor || switchingTheater) return false;
-        switchingTheater = true;
-        try
-        {
-            UpdateTheaterMode(editor);
-            if (!await ConfirmSwitchAsync("切换为单独投放？", "整组影院会停止，所选音响将播放普通投放音源。", "切换")) return false;
-            await editor.StopAsync();
-            ModeSelector.SelectedItem = OrdinaryMode;
-            return true;
-        }
-        finally { switchingTheater = false; UpdateTheaterMode(editor); }
-    }
-
-    private async Task<bool> ConfirmSwitchAsync(string title, string message, string accept)
-    {
-        // A speaker can also be selected from the tray while the main window
-        // is hidden. Bring the dialog's XamlRoot into view before confirming.
-        ShowAndActivate();
-        var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, Title = title, Content = message,
-            PrimaryButtonText = accept, CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 }

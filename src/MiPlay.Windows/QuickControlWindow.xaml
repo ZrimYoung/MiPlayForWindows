@@ -26,45 +26,14 @@
       <local:NowPlayingCard x:Name="MediaCard" Grid.Row="1" />
       <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Spacing="12">
-          <TextBlock Text="{Binding DiscoveryHint}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
-          <TextBlock Text="等待音箱出现" Visibility="{Binding IsEmpty, Converter={StaticResource VisibleWhenTrue}}" />
-          <ItemsControl ItemsSource="{Binding Items}">
-            <ItemsControl.ItemsPanel>
-              <ItemsPanelTemplate>
-                <StackPanel Spacing="10" />
-              </ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
-            <ItemsControl.ItemTemplate>
-              <DataTemplate>
-                <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="8" Padding="12">
-                  <StackPanel Spacing="8">
-                    <Grid ColumnSpacing="10">
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                      </Grid.ColumnDefinitions>
-                      <StackPanel>
-                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding StateText}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
-                      </StackPanel>
-                      <Button Grid.Column="1" Content="{Binding SelectionLabel}" Command="{Binding ToggleCommand}" IsEnabled="{Binding CanToggle}" VerticalAlignment="Center" />
-                    </Grid>
-                    <StackPanel Visibility="{Binding HasControls, Converter={StaticResource VisibleWhenTrue}}">
-                      <TextBlock Text="{Binding VolumeLabel}" Style="{StaticResource CaptionTextBlockStyle}" />
-                      <Slider Value="{Binding Volume, Mode=TwoWay}" Minimum="0" Maximum="100" StepFrequency="1" IsEnabled="{Binding CanAdjustVolume}" AutomationProperties.Name="音箱音量" />
-                    </StackPanel>
-                    <Button Content="连接缺失成员" Command="{Binding RecoverCommand}" Visibility="{Binding CanRecover, Converter={StaticResource VisibleWhenTrue}}" />
-                  </StackPanel>
-                </Border>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-          <InfoBar IsOpen="{Binding HasError}" Message="{Binding ErrorText}" Severity="Error" IsClosable="False" />
+          <TextBlock Text="{Binding Status}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+          <local:UnifiedOutputsControl x:Name="SharedOutputPicker" />
+          <InfoBar IsOpen="{Binding HasError}" Message="{Binding Error}" Severity="Error" IsClosable="False" />
         </StackPanel>
       </ScrollViewer>
       <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8">
         <Button Content="重新扫描" Command="{Binding RefreshCommand}" />
-        <Button Content="全部停止" Command="{Binding StopCommand}" />
+        <Button Content="{Binding ToggleLabel}" Command="{Binding ToggleCommand}" />
       </StackPanel>
     </Grid>
   </Grid>

@@ -30,9 +30,22 @@ public sealed partial class TheaterWindow
         RefreshRoutingPresentation();
     }
 
+    private void OnFollowMainSource(object sender, RoutedEventArgs args)
+    {
+        if (playback is not null || audition is not null || preview is not null) return;
+        preferredEndpointId = null;
+        Endpoint.SelectedItem = null;
+        lastReading = null;
+        InputFormat.Text = "等待输入信号";
+        ChannelLevels.Text = CaptureDetails.Text = "";
+        try { SaveProfile(); UpdateControls(); }
+        catch (Exception ex) { ShowError(ex.Message); }
+    }
+
     private void UpdateInputSummary()
     {
-        var sourceName = applicationSource?.DisplayName ?? SelectedEndpoint?.Name;
+        var sourceName = applicationSource?.DisplayName ?? SelectedEndpoint?.Name ??
+            (UnifiedEditorMode ? "跟随主窗口音频输入" : null);
         if (sourceName is null)
         {
             InputSummary.Text = "请选择音源";
@@ -85,6 +98,7 @@ public sealed partial class TheaterWindow
         Readiness.Text = !idle || preview is not null ? "" : !HasInput ? "先选择音源" :
             available == 0 ? "请添加可用音响并分配声道" : "";
         Readiness.Visibility = Readiness.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (UnifiedEditorMode) Readiness.Visibility = Visibility.Collapsed;
         UpdateChannelSignals();
         RefreshDraft();
     }

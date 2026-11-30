@@ -192,6 +192,7 @@ public sealed partial class TheaterWindow
         }
         Coverage.Text = string.Join(" · ", warnings);
         Coverage.Visibility = warnings.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (UnifiedEditorMode) Coverage.Visibility = Visibility.Collapsed;
         DashboardChanged?.Invoke();
     }
 }

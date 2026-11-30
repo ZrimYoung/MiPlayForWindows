@@ -349,6 +349,7 @@ public sealed partial class TheaterWindow
         private readonly Button presetRear = new() { Content = "后置预设" };
         private readonly ToggleButton settings = new() { Content = "自定义" };
         private bool editable = true;
+        private bool defaultDownmix;
 
         internal event Action? Changed;
         internal Func<OutputChoice, bool>? AcceptDeviceChange { get; set; }
@@ -427,8 +428,8 @@ public sealed partial class TheaterWindow
             };
 
             SetMix(previous.Mix ?? new([], []));
-            left.Changed += OnChanged;
-            right.Changed += OnChanged;
+            left.Changed += () => { defaultDownmix = false; OnChanged(); };
+            right.Changed += () => { defaultDownmix = false; OnChanged(); };
             presetFront.Click += (_, _) => SetMix(FrontMix());
             presetRear.Click += (_, _) => SetMix(RearMix());
             Device.SelectionChanged += (_, _) =>
@@ -449,10 +450,11 @@ public sealed partial class TheaterWindow
         {
             left.Set(mix.Left);
             right.Set(mix.Right);
+            defaultDownmix = mix.IsDownmix;
             OnChanged();
         }
 
-        internal TheaterStereoMix GetMix() => new(left.Get(), right.Get());
+        internal TheaterStereoMix GetMix() => defaultDownmix ? TheaterStereoMix.DefaultStereo : new(left.Get(), right.Get());
         internal OutputSettings ToSettings() => new(SavedDeviceKey, SavedName, GetMix(), DelayMilliseconds, VolumePercent, DelayTrim);
 
         internal bool CanAuditionSide(bool right)

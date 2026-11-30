@@ -15,7 +15,7 @@ using WinRT.Interop;
 
 namespace MiPlay.Windows;
 
-public sealed partial class TheaterWindow : Window
+public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBackend
 {
     private readonly DesktopController controller;
     private readonly IAudioSourceCatalog capturePlatform;
@@ -61,7 +61,7 @@ public sealed partial class TheaterWindow : Window
         };
         speakerLayout.EditChannel = EditChannel;
         Strength.ValueChanged += (_, _) => { preview?.Cancel(); RefreshDraft(); };
-        Title = "MiPlay — 家庭影院";
+        Title = "MiPlay — 影院音源与处理";
         SystemBackdrop = new MicaBackdrop();
         var handle = WindowNative.GetWindowHandle(this);
         var area = DisplayArea.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(handle), DisplayAreaFallback.Primary).WorkArea;
@@ -82,6 +82,7 @@ public sealed partial class TheaterWindow : Window
         RememberApplied(CurrentProfile());
         dashboardReady = true;
         controller.Changed += OnDiscoveryChanged;
+        InitializeUnifiedOutputs();
         UpdateControls();
     }
 
@@ -118,6 +119,7 @@ public sealed partial class TheaterWindow : Window
         closing = true;
         signalTimeout.Stop();
         controller.Changed -= OnDiscoveryChanged;
+        controller.Changed -= OnUnifiedDiscoveryChanged;
         group.MembersChanged -= OnMembersChanged;
         try { await StopAsync(); }
         finally
@@ -162,6 +164,7 @@ public sealed partial class TheaterWindow : Window
                 lease = null;
                 calibrating = allowLocalToggle = false;
                 activeCaptureId = null;
+                ClearUnifiedPlayback();
                 SetLocalOutput(null);
                 if (!closing) UpdateControls();
             }
@@ -237,8 +240,17 @@ public sealed partial class TheaterWindow : Window
         await RunAsync(async () =>
         {
             applicationSource = controller.Snapshot.AudioSource;
-            if (!HasInput) throw new InvalidOperationException("请选择虚拟声卡的录音端。");
-            await DetectInputAsync(DrainPreviewAsync);
+            if (UnifiedEditorMode)
+                await DetectInputAsync(async token =>
+                {
+                    await foreach (var block in SelectUnifiedSource(controller.Snapshot, Unified.UnifiedPlaybackMode.Cinema, out _)
+                        .WithCancellation(token).ConfigureAwait(false)) { }
+                });
+            else
+            {
+                if (!HasInput) throw new InvalidOperationException("请选择虚拟声卡的录音端。");
+                await DetectInputAsync(DrainPreviewAsync);
+            }
         });
     }
 
@@ -291,7 +303,7 @@ public sealed partial class TheaterWindow : Window
 
     private async Task StartAsync(IAsyncEnumerable<TheaterAudioBlock> audio, IReadOnlyList<TheaterSpeakerAssignment> assignments,
         Dictionary<OutputRow, string[]> rowIds, WindowsTheaterLocalOutput? startLocal, string? captureId,
-        bool localToggle, bool beat)
+        bool localToggle, bool beat, IReadOnlyList<TheaterStereoMix>? preparedMixes = null, bool suppressMedia = true)
     {
         await playbackGate.WaitAsync();
         var localTransferred = false;
@@ -299,10 +311,10 @@ public sealed partial class TheaterWindow : Window
         {
             if (closing || preview is not null) throw new InvalidOperationException("请先结束录音端检测。");
             if (playback is not null) throw new InvalidOperationException("家庭影院已在播放。");
-            if (assignments.Count == 0 && startLocal is null)
+            if (assignments.Count == 0 && startLocal is null && unifiedLocals?.ActiveEndpointIds.Count is not > 0)
                 throw new InvalidOperationException(networkRows.Any(row => row.HasDevice)
                     ? "所选音响均离线，刷新设备后重试。" : "请选择至少一个播放目标。");
-            lease = controller.BeginTheaterPlayback();
+            lease = controller.BeginTheaterPlayback(suppressMedia);
             playback = new();
             try
             {
@@ -328,7 +340,7 @@ public sealed partial class TheaterWindow : Window
                 else
                 {
                     await group.StartAsync(source, assignments, controller.GetOnlineTheaterSpeakers(),
-                        controller.Snapshot.AudioBitRate, token);
+                        controller.Snapshot.AudioBitRate, token, preparedMixes);
                 }
             }
             catch
@@ -369,6 +381,7 @@ public sealed partial class TheaterWindow : Window
             Exception? failure = null;
             if (Volatile.Read(ref feedLocal) != 0)
             {
+                unifiedLocals?.Push(block);
                 lock (localGate)
                 {
                     try { localOutput?.Push(block); }
@@ -581,9 +594,12 @@ public sealed partial class TheaterWindow : Window
     {
         var idle = playback is null && audition is null;
         if (idle && preview is null) signalTimeout.Stop();
-        EndpointHint.Text = applicationSource is null ? "把播放器输出到与此录音端配对的虚拟播放端。" :
+        EndpointHint.Text = applicationSource is null ? SelectedEndpoint is null && UnifiedEditorMode
+            ? "当前跟随主窗口音频输入。需要采集原生多声道时，可以选择与虚拟播放端配对的录音端。"
+            : "把播放器输出到与此录音端配对的虚拟播放端。" :
             $"当前只采集「{applicationSource.DisplayName}」的立体声。选择系统声音可使用下方配置的录音端。";
         Endpoint.IsEnabled = CaptureFormat.IsEnabled = idle && preview is null && applicationSource is null;
+        FollowMainSource.IsEnabled = idle && preview is null;
         Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
         Strength.IsEnabled = idle && SurroundMode != TheaterSurroundMode.Original;
         Meter.Content = preview is null ? "检测输入" : "停止检测";
@@ -602,6 +618,14 @@ public sealed partial class TheaterWindow : Window
         UpdateSynchronizationDelays();
         RefreshRoutingPresentation();
         if (idle) SetStatus("");
+        if (UnifiedEditorMode)
+        {
+            Start.Visibility = Stop.Visibility = LocalEnabled.Visibility = LocalRows.Visibility = Visibility.Collapsed;
+            Workspace.Visibility = Coverage.Visibility = Visibility.Collapsed;
+            AddOutput.Content = "添加声道配置";
+            EmptyOutputs.Text = "在主窗口选择播放设备；这里保存影院声道与处理配置。";
+            Readiness.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void SetStatus(string text)

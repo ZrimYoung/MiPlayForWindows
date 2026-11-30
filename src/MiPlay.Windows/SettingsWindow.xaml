@@ -68,7 +68,7 @@
           <StackPanel x:Name="SourcePage" Spacing="18" Visibility="Collapsed">
             <ComboBox x:Name="SettingsAudioSourceCombo" Header="捕获范围" HorizontalAlignment="Stretch" ItemsSource="{Binding AudioSources}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedAudioSource, Mode=TwoWay}" IsEnabled="{Binding CanChangeAudioSource}" DropDownOpened="OnSettingsAudioSourcesOpened" />
             <TextBlock Text="{Binding AudioSourceHint}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
-            <ComboBox x:Name="DirectOutputCombo" Header="播放设备" HorizontalAlignment="Stretch" ItemsSource="{Binding DirectOutputDevices}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDirectOutputDevice, Mode=TwoWay}" IsEnabled="{Binding CanChooseDirectOutput}" />
+            <ComboBox x:Name="DirectOutputCombo" Header="采集的播放设备" HorizontalAlignment="Stretch" ItemsSource="{Binding DirectOutputDevices}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedDirectOutputDevice, Mode=TwoWay}" IsEnabled="{Binding CanChooseDirectOutput}" />
             <Button Content="刷新播放设备" Click="OnRefreshDirectOutputs" IsEnabled="{Binding CanChangeAudioSource}" />
             <TextBlock Text="{Binding DirectOutputHint}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
             <Border x:Name="AudioRouteCard" Visibility="{Binding SupportsVirtualAudioRoute, Converter={StaticResource RouteVisibility}}" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
@@ -77,7 +77,7 @@
                 <StackPanel Visibility="{Binding ShowVirtualRouteOptions, Converter={StaticResource RouteVisibility}}" Spacing="12">
                   <TextBlock Text="从 Windows 输出设备列表选择已安装的虚拟播放端，例如 CABLE Input。虚拟声卡模式投放系统声音。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
                   <ComboBox x:Name="VirtualAudioRouteEndpointCombo" Header="虚拟音频设备（播放端）" PlaceholderText="选择已安装的虚拟音频设备" ItemsSource="{Binding VirtualRouteEndpoints}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedVirtualRouteEndpoint, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
-                  <ComboBox x:Name="MonitorAudioRouteEndpointCombo" Header="电脑播放设备" ItemsSource="{Binding MonitorRouteEndpoints}" DisplayMemberPath="DisplayName" SelectedItem="{Binding SelectedMonitorRouteEndpoint, Mode=TwoWay}" IsEnabled="{Binding CanEditAudioRoute}" HorizontalAlignment="Stretch" />
+                  <TextBlock Text="电脑声音由主窗口的电脑音频设备分组控制，可勾选多个输出。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
                   <Button Content="刷新设备" IsEnabled="{Binding CanRefreshAudioRoute}" Click="OnRefreshAudioRouteEndpoints" />
                 </StackPanel>
                 <TextBlock Text="{Binding AudioRouteHint}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" AutomationProperties.LiveSetting="Polite" />
@@ -86,8 +86,8 @@
             </Border>
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
               <StackPanel Spacing="10">
-                <ToggleSwitch x:Name="MuteToggle" Header="仅音箱播放（实验）" OnContent="投放时静音电脑" OffContent="电脑同时播放" IsEnabled="{Binding CanMuteLocalOutput}" IsOn="{Binding MuteLocalOutput, Mode=TwoWay}" AutomationProperties.Name="仅音箱播放" />
-                <TextBlock Text="{Binding LocalOutputHint}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
+                <ToggleSwitch x:Name="MuteToggle" Header="静音原播放设备（实验）" OnContent="捕获时静音原输出" OffContent="保留原输出声音" IsEnabled="{Binding CanMuteLocalOutput}" IsOn="{Binding MuteLocalOutput, Mode=TwoWay}" AutomationProperties.Name="静音原播放设备" />
+                <TextBlock Text="直接捕获系统声音时，停止后恢复原有静音状态。所选电脑输出仍会播放。单应用捕获会保留应用原声；电脑多输出请使用虚拟声卡采集。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
               </StackPanel>
             </Border>
             <Border x:Name="MuteRecoveryCard" Visibility="Collapsed" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
@@ -115,29 +115,21 @@
             </Border>
           </StackPanel>
           <StackPanel x:Name="PlaybackPage" Spacing="18" Visibility="Collapsed">
+            <StackPanel x:Name="UnifiedOutputSettings" Spacing="10">
+              <ToggleSwitch x:Name="ShowLocalOutputsToggle" Header="显示电脑音频设备" IsOn="{Binding ShowLocalOutputs, Mode=TwoWay}" OnContent="显示在播放列表" OffContent="隐藏未选设备" />
+              <TextBlock Text="主窗口中单独列出电脑输出，可同时选择多个并分别设置音量和延迟。已选设备仍保留显示，取消选择后才隐藏。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+            </StackPanel>
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
               <StackPanel Spacing="18">
                 <ComboBox x:Name="AudioQualityCombo" Header="AAC 音质" ItemsSource="{Binding AudioQualities}" SelectedIndex="{Binding AudioQualityIndex, Mode=TwoWay}" HorizontalAlignment="Stretch" AutomationProperties.Name="AAC 音质" />
-                <ToggleSwitch x:Name="SyncToggle" Header="多音箱同步" OnContent="同步投放" OffContent="独立兼容模式" IsOn="{Binding SynchronizedPlayback, Mode=TwoWay}" AutomationProperties.Name="多音箱同步投放" />
-                <TextBlock Text="切换音质或同步模式会停止当前投放，之后请重新选择音箱。512 kbps 为实验选项。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock Text="统一输出共用音频时间轴，每台设备可单独调整延迟。切换音质会停止当前投放，设备选择会保留。512 kbps 为实验选项。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
               </StackPanel>
             </Border>
           </StackPanel>
           <StackPanel x:Name="RoutingPage" Spacing="16" Visibility="Collapsed">
-            <TextBlock Text="为独立音箱选择声道。立体声组合由音箱管理左右声道。更改后需要重新开始投放。" TextWrapping="Wrap" />
-            <ItemsControl x:Name="ChannelRouteOptions" ItemsSource="{Binding IndependentChannelRoutes}">
-              <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <StackPanel Spacing="14" />
-                </ItemsPanelTemplate>
-              </ItemsControl.ItemsPanel>
-              <ItemsControl.ItemTemplate>
-                <DataTemplate>
-                  <ComboBox Header="{Binding Name}" ItemsSource="{Binding Choices}" SelectedIndex="{Binding ChannelRouteIndex, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" HorizontalAlignment="Stretch" />
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-            <TextBlock x:Name="NoRoutingDevices" Text="未分组的音箱显示在这里。" TextWrapping="Wrap" />
+            <TextBlock Text="普通投放统一播放立体声。影院模式可在同一份设备列表中配置声道，未配置时自动下混为立体声。" TextWrapping="Wrap" />
+            <Button Content="打开影院声道设置" Click="OnOpenOutputRouting" />
+            <TextBlock Text="左右组合仍作为一个输出，保持左右路由。声道设置按设备保存，切换模式不会清除。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
           </StackPanel>
           <StackPanel x:Name="ArtworkPage" Spacing="18" Visibility="Collapsed">
             <ComboBox x:Name="ArtworkFormatChoice" Header="格式" HorizontalAlignment="Stretch" SelectionChanged="OnArtworkFormatChanged" />

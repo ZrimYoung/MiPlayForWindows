@@ -5,7 +5,7 @@
     <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
       <StackPanel Margin="24,20" Spacing="16" MaxWidth="1140">
-        <TextBlock Text="影院布局" Style="{StaticResource TitleTextBlockStyle}" />
+        <TextBlock Text="影院音源与处理" Style="{StaticResource TitleTextBlockStyle}" />
         <Expander x:Name="CaptureOptions" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
           <Expander.Header>
             <StackPanel Spacing="3">
@@ -17,6 +17,8 @@
           <StackPanel Spacing="12">
             <ComboBox x:Name="Endpoint" Header="录音端点" HorizontalAlignment="Stretch" DisplayMemberPath="Name"
                       SelectionChanged="OnEndpointChanged" />
+            <Button x:Name="FollowMainSource" Content="跟随主窗口音频输入" Click="OnFollowMainSource"
+                    AutomationProperties.Name="跟随主窗口音频输入" />
             <TextBlock x:Name="EndpointHint" Text="把播放器输出到与此录音端配对的虚拟播放端。" TextWrapping="Wrap"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             <ComboBox x:Name="CaptureFormat" Header="采集格式" HorizontalAlignment="Stretch" SelectedIndex="0"

@@ -25,6 +25,7 @@ public sealed partial class SettingsWindow : Window
         this.application = application;
         InitializeComponent();
         Root.DataContext = viewModel;
+        UnifiedOutputSettings.DataContext = application.Outputs;
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
         appearance = new(this, Root, AlbumBackground, application.Appearance, application.NowPlaying);
@@ -72,6 +73,12 @@ public sealed partial class SettingsWindow : Window
 
     private async void OnRefreshAudioRouteEndpoints(object sender, RoutedEventArgs args) =>
         await viewModel.RefreshAudioRouteEndpointsAsync();
+
+    private void OnOpenOutputRouting(object sender, RoutedEventArgs args)
+    {
+        if (application.Outputs is { } outputs) outputs.Mode = Unified.UnifiedPlaybackMode.Cinema;
+        application.ShowMain();
+    }
 
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint handle);
 }

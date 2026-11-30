@@ -23,7 +23,7 @@ public sealed partial class QuickControlWindow : Window
     {
         this.application = application;
         InitializeComponent();
-        Root.DataContext = viewModel;
+        Root.DataContext = application.Outputs;
         MediaCard.ViewModel = media;
         Title = "MiPlay 快捷控制";
         handle = WindowNative.GetWindowHandle(this);

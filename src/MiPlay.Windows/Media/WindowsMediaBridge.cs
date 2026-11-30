@@ -58,7 +58,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             if (worker is not null) return Task.CompletedTask;
             var snapshot = controller.Snapshot;
             captureSource = EffectiveSource(snapshot);
-            ordinaryMediaSuspended = snapshot.TheaterActive;
+            ordinaryMediaSuspended = snapshot.SuppressOrdinaryMedia;
             controller.Changed += OnCaptureChanged; Preferences.Changed += OnPreferencesChanged;
             worker = Task.Run(ObserveAsync);
         }
@@ -72,8 +72,8 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         lock (stateGate)
         {
             var next = EffectiveSource(value);
-            if (disposed || (Equals(captureSource, next) && ordinaryMediaSuspended == value.TheaterActive)) return;
-            ordinaryMediaSuspended = value.TheaterActive;
+            if (disposed || (Equals(captureSource, next) && ordinaryMediaSuspended == value.SuppressOrdinaryMedia)) return;
+            ordinaryMediaSuspended = value.SuppressOrdinaryMedia;
             captureSource = next; contentRevision++; bindingRevision++; commandStatus = "";
             ClearCurrentLocked(ordinaryMediaSuspended ? "影院或同步测试期间暂停普通歌曲信息" : "正在读取所选音源的媒体信息…",
                 ordinaryMediaSuspended ? "" : next?.DisplayName ?? "");

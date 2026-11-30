@@ -4,6 +4,7 @@ using MiPlay.Desktop;
 using MiPlay.Desktop.Services;
 using MiPlay.Platform.Windows;
 using MiPlay.Windows.ViewModels;
+using MiPlay.Windows.Unified;
 using WinRT.Interop;
 
 namespace MiPlay.Windows;
@@ -21,6 +22,7 @@ public partial class App : Application
     private TrayIconService? tray;
     private TrayMenuWindow? trayMenu;
     private Task? exitTask;
+    internal UnifiedOutputsViewModel? Outputs { get; private set; }
     internal bool IsExiting { get; private set; }
     internal bool HasTray => tray is not null;
 
@@ -101,7 +103,13 @@ public partial class App : Application
             {
                 theaterWindow = new TheaterWindow(desktopController, store.DirectoryPath, platform);
                 theaterWindow.OpenSynchronization = () => ShowSynchronization();
+                theaterWindow.UnifiedDialogRoot = () => window?.RootElement.XamlRoot;
+                theaterWindow.ShowUnifiedOwner = () => window?.ShowAndActivate();
                 theaterWindow.DashboardChanged += () => window?.UpdateTheaterMode(theaterWindow);
+                var dispatcher = DispatcherQueue.GetForCurrentThread();
+                Outputs = new UnifiedOutputsViewModel(theaterWindow, store.DirectoryPath,
+                    action => { if (dispatcher.HasThreadAccess) action(); else dispatcher.TryEnqueue(() => action()); });
+                window?.BindOutputs(Outputs);
                 window?.UpdateTheaterMode(theaterWindow);
             }
             return theaterWindow;
@@ -152,6 +160,11 @@ public partial class App : Application
             catch (Exception e) { store?.Log("synchronization-shutdown", e.Message); }
             try { await DisposeBrowserBroadcastAsync(); }
             catch (Exception e) { store?.Log("browser-shutdown", e.Message); }
+            if (Outputs is { } outputs)
+            {
+                outputs.Dispose();
+                await outputs.WaitForIdleAsync();
+            }
             try { if (theaterWindow is not null) await theaterWindow.CloseAsync(); }
             catch (Exception e) { store?.Log("theater-shutdown", e.Message); }
             try { if (mediaBridge is not null) await mediaBridge.DisposeAsync(); }
