@@ -62,23 +62,28 @@
         <SelectorBarItem x:Name="OrdinaryMode" Text="普通投放" />
         <SelectorBarItem x:Name="CinemaMode" Text="家庭影院" />
       </SelectorBar>
-      <Grid x:Name="OutputsHeading" Grid.Row="4" ColumnSpacing="12">
+      <Grid x:Name="OutputsHeading" Grid.Row="4" ColumnSpacing="12" RowSpacing="4">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
         <StackPanel Spacing="4">
           <TextBlock Text="播放到" Style="{StaticResource SubtitleTextBlockStyle}" />
           <TextBlock Text="勾选设备后开始，选择和配置自动保存" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
         </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <StackPanel x:Name="OutputActions" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <Button x:Name="RefreshButton" Content="刷新" Command="{Binding RefreshCommand}" AutomationProperties.Name="重新扫描音箱与电脑输出" />
+          <Button x:Name="ApplyOutputsButton" Content="应用更改" Command="{Binding ApplyModeCommand}"
+                  Visibility="{Binding HasPendingMode, Converter={StaticResource BooleanVisibility}}"
+                  AutomationProperties.Name="应用待生效的投放配置" />
           <Button x:Name="StartOutputsButton" Content="{Binding ToggleLabel}" Command="{Binding ToggleCommand}" Style="{StaticResource AccentButtonStyle}" AutomationProperties.Name="开始或停止所选输出" />
         </StackPanel>
+        <TextBlock x:Name="PendingModeHint" Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding PendingModeHint}"
+                   Visibility="{Binding HasPendingMode, Converter={StaticResource BooleanVisibility}}"
+                   MaxLines="1" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding PendingModeHint}"
+                   Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
       </Grid>
       <ScrollViewer x:Name="UnifiedOutputs" Grid.Row="5" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Spacing="12">
           <TextBlock x:Name="ModeHint" Text="普通模式播放立体声。选择设备后，点开始投放。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-          <InfoBar IsOpen="{Binding HasPendingMode}" Title="播放配置尚未应用" Message="{Binding PendingModeHint}" Severity="Informational" IsClosable="False">
-            <InfoBar.ActionButton><Button Content="应用更改" Command="{Binding ApplyModeCommand}" /></InfoBar.ActionButton>
-          </InfoBar>
           <Button x:Name="TheaterEdit" Content="影院音源与音频处理" Click="OnTheaterClicked" Visibility="Collapsed" HorizontalAlignment="Left" />
           <TextBlock Text="未发现设备。确认音响与电脑在同一局域网，或在设置中显示电脑音频设备。" Visibility="{Binding IsEmpty, Converter={StaticResource BooleanVisibility}}" TextWrapping="Wrap" />
           <local:UnifiedOutputsControl x:Name="SharedOutputPicker" />

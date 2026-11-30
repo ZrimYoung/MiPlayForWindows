@@ -1,5 +1,6 @@
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
@@ -54,6 +55,9 @@ internal static class WindowsUiValidation
             await Until(() => window.Outputs is not null && vm.Items.Count == 2 && window.RootElement.IsLoaded);
             var outputs = window.Outputs!;
             await outputs.RefreshAsync();
+            var editor = window.OpenTheater()!;
+            editor.AppWindow.Hide();
+            var rawCapture = ConfigureSyntheticTheaterCapture(editor);
             window.RootElement.UpdateLayout();
             var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
             var picker = (UnifiedOutputsControl)window.RootElement.FindName("SharedOutputPicker");
@@ -97,8 +101,13 @@ internal static class WindowsUiValidation
             modes.SelectedItem = modes.Items[1];
             Check(outputs.HasPendingMode && initialSessions.All(session => !session.Disposed) && pair.IsSelected,
                 "播放中切换模式保留选择和原会话，应用前不中断");
+            await ValidateFixedModeActionsAsync(window, outputs, report);
             modes.SelectedItem = modes.Items[0];
-            Check(!outputs.HasPendingMode, "切回当前模式清除待应用提示");
+            await Task.Delay(80);
+            Check(!outputs.HasPendingMode && pair.IsSelected && Sessions.Count == initialSessions.Length && initialSessions.All(session => !session.Disposed) &&
+                ((Button)window.RootElement.FindName("ApplyOutputsButton")).Visibility == Visibility.Collapsed &&
+                ((Button)window.QuickControl.RootElement.FindName("QuickApplyOutputsButton")).Visibility == Visibility.Collapsed,
+                "切回当前模式隐藏主窗和浮窗应用按钮，保留选择与现有播放");
             Find<Expander>(picker).Single(expander => expander.Name == "OutputOptions" && ReferenceEquals(expander.DataContext, pair)).IsExpanded = true;
             window.RootElement.UpdateLayout();
             await Task.Delay(80);
@@ -116,15 +125,27 @@ internal static class WindowsUiValidation
             await Until(() => initialSessions.All(session => session.Delay == 1150));
             await outputs.RefreshAsync();
             Check(pair.Delay == 1150 && delay.Value == 1150 && delayInput.Text == "1150", "1150毫秒经真实控件、保存和刷新后保持精确值");
-            var earlier = Find<Button>(delay).Single(button => button.Content is "提前 50");
+            var delaySlider = (Slider)delay.FindName("DelaySlider");
+            Check(delaySlider.Minimum == 0 && delaySlider.Maximum == 2000 && delaySlider.StepFrequency == 10 && delaySlider.Value == 1150,
+                "延迟滑块覆盖0至2000毫秒，以10毫秒为一档");
+            var earlier = Find<Button>(delay).Single(button => button.Content is "−");
             ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(earlier)).Invoke();
-            await Until(() => initialSessions.All(session => session.Delay == 1100));
-            var later = Find<Button>(delay).Single(button => button.Content is "延后 10");
+            await Until(() => initialSessions.All(session => session.Delay == 1140));
+            var later = Find<Button>(delay).Single(button => button.Content is "+");
             ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(later)).Invoke();
-            await Until(() => initialSessions.All(session => session.Delay == 1110));
-            Check(delay.Value == 1110, "明确的提前50与延后10按钮可粗调，不需连续点击1毫秒");
+            await Until(() => initialSessions.All(session => session.Delay == 1150));
+            Check(delay.Value == 1150, "滑块左右减加按钮每次调整10毫秒");
+            delaySlider.Value = 1200;
+            await Until(() => pair.Delay == 1200 && initialSessions.All(session => session.Delay == 1200));
+            Check(delay.Value == 1200 && delayInput.Text == "1200", "滑块拖动同步到精确输入与现有会话");
+            delayInput.Text = "1151";
+            Check(delay.CommitDraft(), "精确输入允许非10倍数的整数延迟");
+            await Until(() => initialSessions.All(session => session.Delay == 1151));
+            await outputs.RefreshAsync();
+            Check(pair.Delay == 1151 && delay.Value == 1151 && delayInput.Text == "1151" && delaySlider.Value == 1150,
+                "手输1151毫秒保存后保留精度，滑块只显示最近一档而不反写取整");
             delayInput.Text = "2500";
-            Check(!delay.CommitDraft() && delay.Value == 1110 && delayInput.Text == "1110", "无效延迟不写入，恢复已应用数值");
+            Check(!delay.CommitDraft() && delay.Value == 1151 && delayInput.Text == "1151", "无效延迟不写入，恢复已应用数值");
             Check(initialSessions.All(session => !session.Disposed), "音量和延迟在真实控件中实时调整，组合成员无需重连");
             single.IsSelected = true;
             await Until(() => !outputs.IsBusy && Sessions.Count == 3);
@@ -153,15 +174,19 @@ internal static class WindowsUiValidation
             Check(single.IsOnline && single.Name == "书房音箱（更名）" &&
                 ReferenceEquals(single, outputs.Groups.SelectMany(group => group.Rows).Single(row => row.Key == single.Key)),
                 "历史设备重连和更名按ID恢复原行与选择");
+            Check(rawCapture.OpenCalls == 0 && audio.CaptureCalls == 0,
+                "普通网络模式不启动影院原始端点入口，模拟传输不访问真实音频");
             modes.SelectedItem = modes.Items[1];
             await outputs.StartStopAsync();
             Check(outputs.IsPlaying && controller.Snapshot.SuppressOrdinaryMedia && pair.IsSelected && single.IsSelected,
                 "影院使用同一份选择开始播放，单独控制媒体抑制状态");
             modes.SelectedItem = modes.Items[0];
             var beforeApply = Sessions.Count;
-            outputs.ApplyModeCommand.Execute(null);
+            var apply = (Button)window.RootElement.FindName("ApplyOutputsButton");
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(apply)).Invoke();
             await Until(() => outputs.IsPlaying && !outputs.IsBusy && !outputs.HasPendingMode && Sessions.Count == beforeApply + 3);
-            Check(!controller.Snapshot.SuppressOrdinaryMedia, "应用模式后用所选设备启动普通投放并恢复媒体信息");
+            Check(!controller.Snapshot.SuppressOrdinaryMedia && pair.IsSelected && single.IsSelected,
+                "固定工具栏应用模式后保留所选设备，启动普通投放并恢复媒体信息");
             await outputs.StartStopAsync();
             await Until(() => source.IsEnabled);
             await vm.RefreshAudioSourcesAsync();
@@ -177,7 +202,6 @@ internal static class WindowsUiValidation
             }
             source.SelectedIndex = 0;
             await Until(() => controller.Snapshot.AudioSource is null);
-            var editor = window.OpenTheater()!;
             editor.AppWindow.Hide();
             var localSinks = new Dictionary<string, PreviewLocalSink>();
             editor.UnifiedPlaybackEndpoints = () => [new("local-a", "电脑扬声器（模拟）"), new("local-b", "USB 音频（模拟）")];
@@ -187,9 +211,22 @@ internal static class WindowsUiValidation
             var localRows = outputs.Groups.Single(group => group.Key == "local").Rows.Where(row => row.Key is "local:local-a" or "local:local-b").ToArray();
             pair.IsSelected = single.IsSelected = false;
             foreach (var row in localRows) row.IsSelected = true;
+            var ordinaryCaptureCalls = audio.SyntheticCaptureCalls;
+            modes.SelectedItem = modes.Items[1];
             await outputs.StartStopAsync();
-            await Until(() => localSinks.Count == 2 && localSinks.Values.All(sink => sink.Blocks > 0));
-            Check(audio.ApplicationCapture?.Selection is CaptureSelection.SystemMix { EndpointId: "test" },
+            await Until(() => Volatile.Read(ref rawCapture.Blocks) > 0 && localSinks.Count == 2 && localSinks.Values.All(sink => sink.Blocks > 0));
+            Check(rawCapture.OpenCalls == 1 && rawCapture.EndpointId == "test" &&
+                rawCapture.FirstBlock is { Channels.Count: 8, FrameCount: 960 } firstRawBlock &&
+                firstRawBlock.InterleavedSamples.Take(8).SequenceEqual(Enumerable.Range(1, 8).Select(channel => .01f * channel)) &&
+                localSinks.Values.All(sink => sink.FirstBlock?.Channels.Count == 8) &&
+                audio.SyntheticCaptureCalls == ordinaryCaptureCalls && audio.CaptureCalls == 0,
+                "默认影院系统输入跟随所选播放端，以独立八声道原始PCM进入总线和本地输出，不经过立体声适配器");
+            await outputs.StartStopAsync();
+            Check(localSinks.Values.All(sink => sink.Disposed), "影院原始多声道验证停止后释放全部合成本地输出");
+            modes.SelectedItem = modes.Items[0];
+            await outputs.StartStopAsync();
+            await Until(() => localSinks.Count == 2 && localSinks.Values.All(sink => sink.Blocks > 0) && audio.SyntheticCaptureCalls > ordinaryCaptureCalls);
+            Check(audio.ApplicationCapture?.Selection is CaptureSelection.SystemMix { EndpointId: "test" } && rawCapture.OpenCalls == 1,
                 "本地多输出使用已选系统采集设备，不启用额外隐式监听");
             Check(localSinks.Values.Select(sink => sink.LastSample).Distinct().Count() == 1,
                 "两个本地输出同时收到同一PCM时间轴，分别保有播放缓冲");
@@ -251,6 +288,88 @@ internal static class WindowsUiValidation
                 screenshot = Path.ChangeExtension(report, ".png"), settingsScreenshot = SettingsScreenshot(report)
             }, new JsonSerializerOptions { WriteIndented = true }));
             await exit();
+        }
+    }
+
+    private static SyntheticTheaterCapture ConfigureSyntheticTheaterCapture(TheaterWindow editor)
+    {
+        var capture = new SyntheticTheaterCapture();
+        editor.UnifiedSystemCapture = capture.ReadAsync;
+        editor.ReadSource = (endpoint, strength, notify, mode, token, surround) =>
+            capture.ReadAsync(endpoint, strength, notify, mode, token, surround, false);
+        return capture;
+    }
+
+    private static async Task ValidateFixedModeActionsAsync(MainWindow window, UnifiedOutputsViewModel outputs, string report)
+    {
+        var selected = outputs.SelectedKeys.Order(StringComparer.Ordinal).ToArray();
+        var sessions = Sessions.ToArray();
+        await ValidateAsync(window.RootElement,
+            (ScrollViewer)window.RootElement.FindName("UnifiedOutputs"),
+            (FrameworkElement)window.RootElement.FindName("OutputsHeading"),
+            (Button)window.RootElement.FindName("ApplyOutputsButton"),
+            (FrameworkElement)window.RootElement.FindName("PendingModeHint"), "主窗口");
+        await SaveImageAsync(window.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "pending-mode-main.png"));
+
+        var quick = window.QuickControl;
+        quick.ShowAt(1000, 800);
+        await Until(() => quick.RootElement.IsLoaded);
+        try
+        {
+            await ValidateAsync(quick.RootElement,
+                (ScrollViewer)quick.RootElement.FindName("QuickOutputsScroll"),
+                (FrameworkElement)quick.RootElement.FindName("QuickOutputActions"),
+                (Button)quick.RootElement.FindName("QuickApplyOutputsButton"),
+                (FrameworkElement)quick.RootElement.FindName("QuickPendingModeHint"), "托盘浮窗");
+            await SaveImageAsync(quick.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "pending-mode-quick.png"));
+        }
+        finally { quick.AppWindow.Hide(); window.ShowAndActivate(); }
+        Check(selected.SequenceEqual(outputs.SelectedKeys.Order(StringComparer.Ordinal)) &&
+            Sessions.SequenceEqual(sessions) && sessions.All(session => !session.Disposed),
+            "滚动主窗和浮窗检查待应用配置不改变设备选择，也不新增采集或音响会话");
+
+        async Task ValidateAsync(FrameworkElement root, ScrollViewer scroll, FrameworkElement toolbar,
+            Button apply, FrameworkElement hint, string surface)
+        {
+            var maximumHeight = scroll.MaxHeight;
+            try
+            {
+                // Constrain only the device viewport so this exercises real
+                // scrolling even on a large validation monitor.
+                scroll.MaxHeight = 96;
+                root.UpdateLayout();
+                await Until(() => scroll.ScrollableHeight > 0 && apply.ActualWidth > 0);
+                var fixedBounds = Bounds(apply, root);
+                scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
+                await Until(() => scroll.VerticalOffset >= scroll.ScrollableHeight - 1);
+                root.UpdateLayout();
+                Check(apply.Visibility == Visibility.Visible && hint.Visibility == Visibility.Visible &&
+                    apply.Command is { } command && ReferenceEquals(command, outputs.ApplyModeCommand) && command.CanExecute(null) &&
+                    DescendsFrom(apply, toolbar) && DescendsFrom(hint, toolbar) &&
+                    !DescendsFrom(apply, scroll) && !DescendsFrom(hint, scroll) && FullyVisible(apply, root) && FullyVisible(hint, root),
+                    $"{surface}设备列表滚到底后，应用按钮和待应用提示仍在可见固定操作区");
+                scroll.ChangeView(null, 0, null, disableAnimation: true);
+                await Until(() => scroll.VerticalOffset < 1);
+                root.UpdateLayout();
+                Check(fixedBounds.Equals(Bounds(apply, root)) && FullyVisible(apply, root),
+                    $"{surface}列表滚回顶部不丢失应用按钮，固定操作区位置不变");
+            }
+            finally { scroll.MaxHeight = maximumHeight; root.UpdateLayout(); }
+        }
+
+        static bool DescendsFrom(DependencyObject element, DependencyObject ancestor)
+        {
+            for (var parent = VisualTreeHelper.GetParent(element); parent is not null; parent = VisualTreeHelper.GetParent(parent))
+                if (ReferenceEquals(parent, ancestor)) return true;
+            return false;
+        }
+        static global::Windows.Foundation.Rect Bounds(FrameworkElement element, FrameworkElement root) =>
+            element.TransformToVisual(root).TransformBounds(new(0, 0, element.ActualWidth, element.ActualHeight));
+        static bool FullyVisible(FrameworkElement element, FrameworkElement root)
+        {
+            var bounds = Bounds(element, root);
+            return bounds.Width > 0 && bounds.Height > 0 && bounds.X >= -1 && bounds.Y >= -1 &&
+                bounds.Right <= root.ActualWidth + 1 && bounds.Bottom <= root.ActualHeight + 1;
         }
     }
 
@@ -476,6 +595,45 @@ internal static class WindowsUiValidation
                 ..(SingleOnline ? new[] { Make("single", SingleName) } : [])]);
         }
     }
+    private sealed class SyntheticTheaterCapture
+    {
+        internal int OpenCalls;
+        internal int Blocks;
+        internal string? EndpointId;
+        internal TheaterAudioBlock? FirstBlock;
+
+        internal async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(string endpoint, float strength,
+            Action<MiPlay.Platform.Windows.TheaterCaptureReading>? notify, MiPlay.Platform.Windows.TheaterCaptureMode mode,
+            [EnumeratorCancellation] CancellationToken token, TheaterSurroundMode surround, bool redirectedPlayback)
+        {
+            EndpointId = endpoint;
+            Interlocked.Increment(ref OpenCalls);
+            var layout = TheaterAudioBlock.Surround71Layout;
+            var peaks = Enumerable.Range(1, 8).Select(channel => .01f * channel).ToArray();
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
+            long sample = 0;
+            var count = 0;
+            while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
+            {
+                var pcm = new float[960 * layout.Count];
+                for (var frame = 0; frame < 960; frame++) peaks.CopyTo(pcm, frame * layout.Count);
+                var block = new TheaterAudioBlock(sample, layout, pcm);
+                FirstBlock ??= block;
+                sample += block.FrameCount;
+                Interlocked.Increment(ref Blocks);
+                if (count++ % 10 == 0)
+                    notify?.Invoke(new(48_000, 32, 0x63F, layout, peaks, 0, 0, 0)
+                    {
+                        BusPeaks = peaks,
+                        SourceChannelMask = 0,
+                        LayoutAssumed = true,
+                        IsLoopback = true,
+                    });
+                yield return block;
+            }
+        }
+    }
+
     private sealed class NoAudioPlatform : IDesktopAudioPlatform
     {
         public int CaptureCalls;
@@ -530,8 +688,9 @@ internal static class WindowsUiValidation
         public int Blocks;
         public long LastSample;
         public bool Disposed;
+        public TheaterAudioBlock? FirstBlock;
         public int Volume = settings.Volume, Delay = settings.DelayMilliseconds;
-        public void Push(TheaterAudioBlock block) { LastSample = block.FirstSample; Interlocked.Increment(ref Blocks); }
+        public void Push(TheaterAudioBlock block) { FirstBlock ??= block; LastSample = block.FirstSample; Interlocked.Increment(ref Blocks); }
         public void SetDelay(int value) => Delay = value;
         public void SetVolume(int value) => Volume = value;
         public void Dispose() => Disposed = true;
