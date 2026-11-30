@@ -10,6 +10,11 @@
     <Compile Include="../../src/MiPlay.Windows/Media/MediaPreferences.cs" Link="MediaPreferences.cs" />
     <Compile Include="../../src/MiPlay.Windows/Media/WindowsArtworkEncoder.cs" Link="WindowsArtworkEncoder.cs" />
     <Compile Include="../../src/MiPlay.Windows/Media/NativeWebP.cs" Link="NativeWebP.cs" />
+    <Compile Include="../../src/MiPlay.Windows/Media/AppleMusicArtworkEnhancer.cs" Link="AppleMusicArtworkEnhancer.cs" />
+    <Compile Include="../../src/MiPlay.Windows/Media/AppleCdnArtworkDownloader.cs" Link="AppleCdnArtworkDownloader.cs" />
+    <Compile Include="../../src/MiPlay.Windows/Media/AppleMusicArtworkMatcher.cs" Link="AppleMusicArtworkMatcher.cs" />
+    <Compile Include="../../src/MiPlay.Windows/Media/AppleMusicCachedArtworkResolver.cs" Link="AppleMusicCachedArtworkResolver.cs" />
+    <Compile Include="../../src/MiPlay.Windows/Media/WindowsReadOnlySqlite.cs" Link="WindowsReadOnlySqlite.cs" />
     <Content Include="../../artifacts/dependencies/webp-windows/libMiPlayWebP.dll" Link="libMiPlayWebP.dll" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
