@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using global::Windows.System;
 
@@ -9,7 +10,7 @@ namespace MiPlay.Windows;
 /// <summary>Explicit edits only. The plain text editor has no wheel-to-number behavior.</summary>
 public sealed partial class DelayEditor : UserControl
 {
-    private bool editing;
+    private bool editing, updatingSlider;
     public static readonly DependencyProperty HeaderProperty = DependencyProperty.Register(nameof(Header), typeof(string),
         typeof(DelayEditor), new PropertyMetadata("播放延迟"));
     public string Header { get => (string)GetValue(HeaderProperty); set => SetValue(HeaderProperty, value); }
@@ -31,8 +32,10 @@ public sealed partial class DelayEditor : UserControl
     {
         if (DelayInput is null) return;
         if (!editing) DelayInput.Text = Value.ToString("0", CultureInfo.InvariantCulture);
-        foreach (var button in NudgeButtons.Children.OfType<Button>())
-            if (int.TryParse(button.Tag?.ToString(), out var delta)) button.IsEnabled = Value + delta is >= 0 and <= 2000;
+        updatingSlider = true;
+        try { DelaySlider.Value = Math.Round(Value / 10, MidpointRounding.AwayFromZero) * 10; }
+        finally { updatingSlider = false; }
+        Earlier.IsEnabled = Value > 0; Later.IsEnabled = Value < 2000;
     }
     private void OnInputFocused(object sender, RoutedEventArgs args)
     {
@@ -59,7 +62,7 @@ public sealed partial class DelayEditor : UserControl
     private void Restore()
     {
         DelayInput.Text = Value.ToString("0", CultureInfo.InvariantCulture);
-        InputHint.Text = "0–2000 ms · 输入后按回车或移出输入框应用；滚轮不改数值。";
+        InputHint.Text = "滑条每格 10 ms；输入可精确到 1 ms。回车或移出输入框应用，滚轮不改数值。";
         Refresh();
     }
     private void OnNudge(object sender, RoutedEventArgs args)
@@ -69,5 +72,11 @@ public sealed partial class DelayEditor : UserControl
             Value = Math.Clamp(Value + delta, 0, 2000);
             Restore();
         }
+    }
+    private void OnSliderChanged(object sender, RangeBaseValueChangedEventArgs args)
+    {
+        if (updatingSlider || DelayInput is null) return;
+        Value = Math.Clamp(Math.Round(args.NewValue / 10, MidpointRounding.AwayFromZero) * 10, 0, 2000);
+        Restore();
     }
 }
