@@ -216,10 +216,15 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private const int HeadroomFrames = 250 * FramesPerMillisecond;
     private const int StartupFrames = 35 * FramesPerMillisecond;
     private const int FadeFrames = 5 * FramesPerMillisecond;
+    private const int InterpolationTaps = 16;
+    private const int InterpolationHistory = InterpolationTaps / 2 - 1;
+    private const int InterpolationPhases = 1024;
+    private static readonly float[] InterpolationWeights = MakeInterpolationWeights();
     internal const int CapacityFrames = MaximumDelayMilliseconds * FramesPerMillisecond + HeadroomFrames;
 
     private readonly object gate = new();
     private readonly TheaterStereoFrame[] ring = new TheaterStereoFrame[CapacityFrames];
+    private readonly TheaterLocalClockRecovery clockRecovery = new();
     private int delayFrames;
     private int queuedFrames;
     private int head;
@@ -232,6 +237,10 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private int fadeFramesRemaining;
     private TheaterStereoFrame fadeFrom;
     private TheaterStereoFrame lastFrame;
+    private double readPhase;
+    private int historyFrames;
+    private long safetyDiscardedFrames;
+    private int underflows;
 
     public TheaterStereoDelay(int delayMilliseconds, int volume)
     {
@@ -240,6 +249,10 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     }
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(TheaterAudioBlock.SampleRate, 2);
+    internal int BufferedFrames { get { lock (gate) return queuedFrames; } }
+    internal double ClockCorrectionPpm { get { lock (gate) return clockRecovery.CorrectionPpm; } }
+    internal long SafetyDiscardedFrames { get { lock (gate) return safetyDiscardedFrames; } }
+    internal int Underflows { get { lock (gate) return underflows; } }
 
     public void SetDelay(int milliseconds)
     {
@@ -248,7 +261,9 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             var target = ToDelayFrames(milliseconds);
             var difference = target - delayFrames;
             delayFrames = target;
-            if (!primed || difference == 0) return;
+            if (difference == 0) return;
+            clockRecovery.ChangeDelay(difference);
+            if (!primed) return;
 
             if (difference > 0)
             {
@@ -259,7 +274,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
                 var reduction = -difference;
                 var canceledPause = Math.Min(pauseFrames, reduction);
                 pauseFrames -= canceledPause;
-                Trim(reduction - canceledPause);
+                Trim(reduction - canceledPause, resetClock: false);
             }
         }
     }
@@ -278,6 +293,8 @@ internal sealed class TheaterStereoDelay : IWaveProvider
                 queuedFrames = head = pauseFrames = 0;
                 primed = false;
                 splice = true;
+                readPhase = 0; historyFrames = 0;
+                clockRecovery.Reset();
             }
 
             nextSample = firstSample + frames.Length;
@@ -285,16 +302,20 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             var queueLimit = delayFrames + HeadroomFrames;
             if (frames.Length > queueLimit)
             {
+                safetyDiscardedFrames += queuedFrames + frames.Length - queueLimit;
                 Trim(queuedFrames);
                 frames = frames[^queueLimit..];
             }
-            Trim(queuedFrames + frames.Length - queueLimit);
+            var excess = Math.Max(0, queuedFrames + frames.Length - queueLimit);
+            safetyDiscardedFrames += excess;
+            Trim(excess);
 
             var tail = (head + queuedFrames) % ring.Length;
             var firstLength = Math.Min(frames.Length, ring.Length - tail);
             frames[..firstLength].CopyTo(ring.AsSpan(tail));
             frames[firstLength..].CopyTo(ring);
             queuedFrames += frames.Length;
+            historyFrames = Math.Min(historyFrames, ring.Length - queuedFrames);
         }
     }
 
@@ -310,19 +331,29 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             if (!primed && queuedFrames >= delayFrames + StartupFrames) primed = true;
             var quiet = primed ? Math.Min(pauseFrames, frames.Length) : frames.Length;
             pauseFrames -= Math.Min(quiet, pauseFrames);
-            var available = Math.Min(frames.Length - quiet, queuedFrames);
-            CopyWithFades(frames, quiet, available);
-            if (available < frames.Length - quiet) primed = false;
+            var available = CopyWithFades(frames, quiet);
+            if (available < frames.Length - quiet)
+            {
+                primed = false;
+                readPhase = 0; historyFrames = 0;
+                clockRecovery.Reset();
+                underflows++;
+            }
+            else if (quiet == 0) clockRecovery.Observe(queuedFrames, frames.Length);
+            else clockRecovery.RestartWindow();
         }
 
         return count;
     }
 
-    private void CopyWithFades(Span<TheaterStereoFrame> destination, int quiet, int available)
+    private int CopyWithFades(Span<TheaterStereoFrame> destination, int quiet)
     {
+        var available = 0;
+        var readRate = clockRecovery.ReadRate;
         for (var index = 0; index < destination.Length; index++)
         {
-            var readAudio = index >= quiet && index < quiet + available;
+            var readAudio = index >= quiet && queuedFrames > 0;
+            if (readAudio) available++;
             if (readAudio != wasReadingAudio || (readAudio && splice))
             {
                 fadeFrom = lastFrame;
@@ -331,7 +362,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
                 wasReadingAudio = readAudio;
             }
 
-            var frame = readAudio ? ReadFrame() : default;
+            var frame = readAudio ? ReadFrame(readRate) : default;
             if (fadeFramesRemaining > 0)
             {
                 var remaining = --fadeFramesRemaining / (float)FadeFrames;
@@ -342,23 +373,65 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             lastFrame = frame;
             destination[index] = new(frame.Left * volume, frame.Right * volume);
         }
+        return available;
     }
 
-    private TheaterStereoFrame ReadFrame()
+    private TheaterStereoFrame ReadFrame(double readRate)
     {
         var frame = ring[head];
-        head = (head + 1) % ring.Length;
-        queuedFrames--;
+        if (readPhase > 0 && queuedFrames > 1)
+        {
+            // Precomputed windowed-sinc interpolation keeps high frequencies
+            // intact during slow clock correction. Both channels share phase.
+            var weights = (int)(readPhase * InterpolationPhases) * InterpolationTaps;
+            double left = 0, right = 0;
+            for (var tap = 0; tap < InterpolationTaps; tap++)
+            {
+                var relative = Math.Clamp(tap - InterpolationHistory, -historyFrames, queuedFrames - 1);
+                var source = ring[(head + relative + ring.Length) % ring.Length];
+                var weight = InterpolationWeights[weights + tap];
+                left += source.Left * weight; right += source.Right * weight;
+            }
+            frame = new((float)left, (float)right);
+        }
+        readPhase += readRate;
+        var advance = Math.Min((int)readPhase, queuedFrames);
+        readPhase -= advance;
+        head = (head + advance) % ring.Length;
+        queuedFrames -= advance;
+        historyFrames = Math.Min(InterpolationHistory, historyFrames + advance);
         return frame;
     }
 
-    private void Trim(int count)
+    private void Trim(int count, bool resetClock = true)
     {
         var removed = Math.Clamp(count, 0, queuedFrames);
         if (removed == 0) return;
         head = (head + removed) % ring.Length;
         queuedFrames -= removed;
         splice = true;
+        readPhase = 0; historyFrames = 0;
+        if (resetClock) clockRecovery.Reset();
+    }
+
+    private static float[] MakeInterpolationWeights()
+    {
+        var result = new float[InterpolationPhases * InterpolationTaps];
+        for (var phase = 0; phase < InterpolationPhases; phase++)
+        {
+            var fraction = phase / (double)InterpolationPhases;
+            var sum = 0d;
+            for (var tap = 0; tap < InterpolationTaps; tap++)
+            {
+                var distance = tap - InterpolationHistory - fraction;
+                var weight = Sinc(distance) * Sinc(distance / (InterpolationTaps / 2));
+                result[phase * InterpolationTaps + tap] = (float)weight; sum += weight;
+            }
+            for (var tap = 0; tap < InterpolationTaps; tap++) result[phase * InterpolationTaps + tap] /= (float)sum;
+        }
+        return result;
+
+        static double Sinc(double value) => Math.Abs(value) < 1e-12 ? 1 : Math.Sin(Math.PI * value) / (Math.PI * value);
     }
 
     private static int ToDelayFrames(int ms) => Math.Clamp(ms, 0, MaximumDelayMilliseconds) * FramesPerMillisecond;

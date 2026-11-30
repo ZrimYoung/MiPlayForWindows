@@ -2,10 +2,11 @@ using System.Runtime.InteropServices;
 using MiPlay.Core.Audio;
 using MiPlay.Platform.Windows;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace MiPlay.Windows.Audio.Tests;
 
-public sealed class TheaterStereoDelayTests
+public sealed class TheaterStereoDelayTests(ITestOutputHelper output)
 {
     [Fact]
     public void WaitsForConfiguredDelayAndAppliesOwnVolume()
@@ -77,6 +78,167 @@ public sealed class TheaterStereoDelayTests
         var error = Assert.Throws<InvalidOperationException>(() =>
             new WindowsTheaterLocalOutput("same-id", new TheaterStereoMix([], []), 0, 100, "SAME-ID"));
         Assert.Contains("端点", error.Message);
+    }
+
+    [Theory]
+    [InlineData(-200)]
+    [InlineData(-100)]
+    [InlineData(100)]
+    [InlineData(200)]
+    [InlineData(0)]
+    [InlineData(-200, 0, 1440)]
+    [InlineData(200, 0, 1440)]
+    public void TwentyMinutesOfIndependentRenderClockAndCaptureJitterRemainBounded(int renderPpm, int manualDelay = 100, int renderFrames = 480)
+    {
+        var delay = new TheaterStereoDelay(manualDelay, 100);
+        var input = Enumerable.Repeat(new TheaterStereoFrame(.6f, -.3f), 480).ToArray();
+        var destination = new byte[renderFrames * 8];
+        var captureAt = 0d; var renderAt = 0d;
+        var captureIndex = 0;
+        var minimum = int.MaxValue; var maximum = 0;
+        var maximumCorrection = 0d;
+        while (Math.Min(captureAt, renderAt) < 20 * 60)
+        {
+            if (captureAt <= renderAt)
+            {
+                delay.Push(input, (long)captureIndex * input.Length, false);
+                captureIndex++;
+                // Bounded +/-1.6ms arrival jitter, independent of the render clock.
+                captureAt = captureIndex * .01 + ((captureIndex * 37 % 17) - 8) * .0002;
+            }
+            else
+            {
+                delay.Read(destination, 0, destination.Length);
+                if (renderAt > 5)
+                {
+                    var frames = MemoryMarshal.Cast<byte, TheaterStereoFrame>(destination);
+                    foreach (var frame in frames)
+                    {
+                        Assert.InRange(frame.Left, .59999f, .60001f);
+                        Assert.InRange(frame.Right, -.30001f, -.29999f);
+                    }
+                    minimum = Math.Min(minimum, delay.BufferedFrames);
+                    maximum = Math.Max(maximum, delay.BufferedFrames);
+                    maximumCorrection = Math.Max(maximumCorrection, Math.Abs(delay.ClockCorrectionPpm));
+                }
+                renderAt += renderFrames / 48_000d / (1 + renderPpm / 1_000_000d);
+            }
+        }
+        var detail = $"render={renderPpm}ppm manual={manualDelay}ms read={renderFrames}frames queue=[{minimum},{maximum}] correction={delay.ClockCorrectionPpm:F2}ppm max={maximumCorrection:F2}ppm";
+        output.WriteLine(detail);
+        Assert.True(delay.SafetyDiscardedFrames == 0 && delay.Underflows == 0, detail);
+        Assert.True(maximum - minimum <= Frames(40), detail);
+        Assert.True(minimum >= Frames(Math.Max(0, manualDelay - 25)) && maximum <= Frames(manualDelay + 70), detail);
+        Assert.True(maximumCorrection <= 1_000, detail);
+    }
+
+    [Theory]
+    [InlineData(400)]
+    [InlineData(20_000)]
+    public void FractionalClockCorrectionPreservesStereoContinuityAndHighFrequencyLevel(int frequency)
+    {
+        var delay = new TheaterStereoDelay(40, 100);
+        var input = new TheaterStereoFrame[480];
+        var destination = new byte[480 * 8];
+        var wave = Enumerable.Range(0, 4800).Select(i => (float)(.6 * Math.Sin(i * Math.Tau * frequency / 48_000))).ToArray();
+        long sourceFrame = 0;
+        var captureAt = 0d; var renderAt = 0d;
+        var blocks = 0; var last = 0f; var maximumStep = 0f;
+        var squares = 0d;
+        while (Math.Min(captureAt, renderAt) < 180)
+        {
+            if (captureAt <= renderAt)
+            {
+                for (var i = 0; i < input.Length; i++)
+                {
+                    var sample = wave[(int)((sourceFrame + i) % wave.Length)];
+                    input[i] = new(sample, -sample);
+                }
+                delay.Push(input, sourceFrame, false);
+                sourceFrame += input.Length;
+                captureAt += .01;
+            }
+            else
+            {
+                delay.Read(destination, 0, destination.Length);
+                if (renderAt > 5)
+                {
+                    foreach (var frame in MemoryMarshal.Cast<byte, TheaterStereoFrame>(destination))
+                    {
+                        Assert.Equal(-frame.Left, frame.Right);
+                        if (blocks > 0) maximumStep = Math.Max(maximumStep, Math.Abs(frame.Left - last));
+                        last = frame.Left; blocks++;
+                        squares += frame.Left * frame.Left;
+                    }
+                }
+                renderAt += .01 / 1.0002;
+            }
+        }
+        Assert.Equal(0, delay.SafetyDiscardedFrames);
+        Assert.Equal(0, delay.Underflows);
+        if (frequency == 400) Assert.InRange(maximumStep, .01f, .04f);
+        var gain = Math.Sqrt(squares / blocks) / (.6 / Math.Sqrt(2));
+        output.WriteLine($"{frequency}Hz gain={gain:F5}, maximum adjacent step={maximumStep:F5}");
+        Assert.InRange(gain, .98, 1.03);
+    }
+
+    [Fact]
+    public void DelayChangesAndSourceRecoveryKeepTheirManualMeaningWhileClocksDrift()
+    {
+        var delay = new TheaterStereoDelay(100, 100);
+        var input = Enumerable.Repeat(new TheaterStereoFrame(.6f, -.3f), 480).ToArray();
+        var destination = new byte[480 * 8];
+        var captureAt = 0d; var renderAt = 0d; var captureIndex = 0;
+        var setting = 100; var nextChange = 0;
+        int[] settings = [350, 50, 0, 2_000, 100];
+        var offsetMinimum = int.MaxValue; var offsetMaximum = int.MinValue;
+        var lastChange = 0d;
+        while (Math.Min(captureAt, renderAt) < 20 * 60)
+        {
+            if (captureAt <= renderAt)
+            {
+                delay.Push(input, (long)captureIndex * input.Length, false);
+                captureIndex++;
+                captureAt = captureIndex * .01;
+            }
+            else
+            {
+                if (nextChange < settings.Length && renderAt >= (nextChange + 1) * 180)
+                {
+                    setting = settings[nextChange++]; delay.SetDelay(setting); lastChange = renderAt;
+                }
+                delay.Read(destination, 0, destination.Length);
+                if (renderAt > lastChange + 5)
+                {
+                    var relative = delay.BufferedFrames - Frames(setting);
+                    offsetMinimum = Math.Min(offsetMinimum, relative); offsetMaximum = Math.Max(offsetMaximum, relative);
+                    foreach (var frame in MemoryMarshal.Cast<byte, TheaterStereoFrame>(destination))
+                        Assert.InRange(frame.Left, .59999f, .60001f);
+                }
+                renderAt += .01 / 1.0002;
+            }
+        }
+        output.WriteLine($"hot delays 100/350/50/0/2000/100ms, queue offsets=[{offsetMinimum},{offsetMaximum}], correction={delay.ClockCorrectionPpm:F2}ppm");
+        Assert.Equal(0, delay.SafetyDiscardedFrames);
+        Assert.Equal(0, delay.Underflows);
+        Assert.InRange(offsetMaximum - offsetMinimum, 0, Frames(40));
+        var beforeReset = delay.ClockCorrectionPpm;
+        Assert.NotEqual(0, beforeReset);
+        delay.Push(input, (long)captureIndex * input.Length, true);
+        Assert.Equal(0, delay.ClockCorrectionPpm);
+        Assert.Equal(input.Length, delay.BufferedFrames);
+    }
+
+    [Fact]
+    public void FractionalReadPreservesProviderByteAlignmentAndCallersOtherBytes()
+    {
+        var delay = new TheaterStereoDelay(0, 100);
+        delay.Push(Constant(50, .6f, -.3f), 0, false);
+        var destination = Enumerable.Repeat((byte)0xcc, 91).ToArray();
+        Assert.Equal(83, delay.Read(destination, 4, 83));
+        Assert.All(destination[..4], value => Assert.Equal(0xcc, value));
+        Assert.All(destination[84..87], value => Assert.Equal(0, value));
+        Assert.All(destination[87..], value => Assert.Equal(0xcc, value));
     }
 
     private static TheaterStereoFrame[] Read(TheaterStereoDelay delay, int milliseconds)
