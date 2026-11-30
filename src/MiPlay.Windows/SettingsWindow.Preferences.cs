@@ -21,15 +21,17 @@ public sealed partial class SettingsWindow
         SelectTag(ThemeChoice, application.Appearance.Theme);
         SelectTag(BackgroundChoice, application.Appearance.Background);
         ArtworkFormatChoice.ItemsSource = MediaOptions.AvailableFormats;
-        ArtworkFormatChoice.SelectedItem = MediaOptions.ArtworkFormat;
+        ArtworkFormatChoice.SelectedItem = MediaOptions.AvailableFormats.Contains(MediaOptions.ArtworkFormat)
+            ? MediaOptions.ArtworkFormat : "JPEG";
         ArtworkDimensionChoice.ItemsSource = new[] { 256, 512, 1024, 2048 };
         ArtworkDimensionChoice.SelectedItem = MediaOptions.MaxDimension;
         SelectTag(ArtworkBytesChoice, MediaOptions.MaxBytes.ToString());
         ArtworkQualityChoice.Value = MediaOptions.Quality;
-        ArtworkQualityChoice.IsEnabled = MediaOptions.ArtworkFormat == "JPEG";
+        ArtworkQualityChoice.IsEnabled = MediaOptions.ArtworkFormat != "PNG";
         ArtworkPreserveToggle.IsOn = MediaOptions.PreserveOriginal;
         MediaEnabledToggle.IsOn = MediaOptions.Enabled;
         ArtworkOutputSummary.DataContext = application.NowPlaying;
+        UpdateArtworkFormatHint();
         updatingPreferences = false;
     }
 
@@ -72,7 +74,23 @@ public sealed partial class SettingsWindow
     private void OnBackgroundChoiceChanged(object sender, SelectionChangedEventArgs args) => SavePreference(() =>
     { if (BackgroundChoice.SelectedItem is ComboBoxItem { Tag: string background }) application.Appearance.Background = background; });
     private void OnArtworkFormatChanged(object sender, SelectionChangedEventArgs args) => SavePreference(() =>
-    { if (ArtworkFormatChoice.SelectedItem is string format) { MediaOptions.ArtworkFormat = format; ArtworkQualityChoice.IsEnabled = format == "JPEG"; } });
+    {
+        if (ArtworkFormatChoice.SelectedItem is string format)
+        {
+            MediaOptions.ArtworkFormat = format;
+            ArtworkQualityChoice.IsEnabled = format != "PNG";
+            UpdateArtworkFormatHint();
+        }
+    });
+    private void UpdateArtworkFormatHint() => ArtworkFormatHint.Text =
+        MediaOptions.ArtworkFormat == "WebP" && !MediaOptions.AvailableFormats.Contains("WebP")
+        ? "WebP 编码器不可用，当前使用 JPEG。"
+        : MediaOptions.ArtworkFormat switch
+    {
+        "WebP" => "WebP 为实验格式。如果接收设备不显示封面，请改用 JPEG。",
+        "PNG" => "PNG 为无损编码，大小超限时会缩小尺寸。",
+        _ => "JPEG 兼容性较好。"
+    };
     private void OnArtworkDimensionChanged(object sender, SelectionChangedEventArgs args) => SavePreference(() =>
     { if (ArtworkDimensionChoice.SelectedItem is int dimension) MediaOptions.MaxDimension = dimension; });
     private void OnArtworkBytesChanged(object sender, SelectionChangedEventArgs args) => SavePreference(() =>

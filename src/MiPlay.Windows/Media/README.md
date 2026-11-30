@@ -6,18 +6,23 @@ it never opens an audio capture device, selects a speaker, launches a player, or
 sends a playback command. Dispose it before disposing `DesktopController`.
 
 The main window and tray can each host a `NowPlayingCard` with the same
-`bridge.ViewModel`. `ArtworkBytes` contains the bounded, prepared current cover for
-the appearance background. `NowPlayingViewModel.CreatePreview()` provides static
+`bridge.ViewModel`. `ArtworkBytes` contains a bounded display preview for
+the appearance background; the protocol keeps the prepared output bytes separately.
+WebP previews use the bundled decoder and PNG so local UI does not require a Windows
+WebP extension. `NowPlayingViewModel.CreatePreview()` provides static
 test data without requesting real media access.
 
 Preferences live separately in `windows-media-preferences.json` under the existing
 profile directory. This file contains the enable switch and artwork settings only;
 titles, artwork, progress and other media content are never saved or logged.
-Windows' built-in JPEG and PNG encoders are used. WebP is not offered because having
-a decoder is not evidence of an available encoder. Source images are limited to
+Windows' built-in JPEG and PNG encoders and bundled libwebp are used. Prepare
+the pinned native dependency with `python scripts/prepare-desktop-webp-windows.py`
+before building from source; Windows packaging runs this automatically. WebP is
+offered only when the bundled codec is available. A saved WebP preference falls
+back to JPEG with an explicit summary if that library is unavailable. Source images are limited to
 8 MiB and 64 million pixels; transmission is bounded by the selected 48 KiB–1 MiB
 limit and maximum edge. A malformed or unavailable image does not disable song
-metadata. JPEG quality 100 is not lossless; PNG ignores the quality setting.
+metadata. JPEG/WebP quality 100 is not lossless; PNG ignores the quality setting.
 
 Only sessions registered by the player with Windows are available. The capture
 application is matched using its OS AppUserModelId or exact executable identifier;

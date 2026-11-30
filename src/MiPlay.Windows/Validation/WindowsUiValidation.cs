@@ -439,8 +439,19 @@ internal static class WindowsUiValidation
         format.SelectedItem = "PNG";
         ((ComboBox)settings.RootElement.FindName("ArtworkDimensionChoice")).SelectedItem = 512;
         var saved = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
-        Check(saved.ArtworkFormat == "PNG" && saved.MaxDimension == 512 && !saved.AvailableFormats.Contains("WebP"),
-            "封面设置真实保存，仅列出已提供编码器的格式");
+        Check(saved.ArtworkFormat == "PNG" && saved.MaxDimension == 512 && saved.AvailableFormats.Contains("WebP"),
+            "封面设置真实保存，随包 WebP 编码器可用");
+        var qualityControl = (NumberBox)settings.RootElement.FindName("ArtworkQualityChoice");
+        Check(!qualityControl.IsEnabled, "PNG 不显示可调整的编码质量");
+        format.SelectedItem = "WebP";
+        Check(qualityControl.IsEnabled && ((TextBlock)settings.RootElement.FindName("ArtworkFormatHint")).Text.Contains("实验"),
+            "WebP 实验选项启用编码质量并说明接收端兼容性");
+        var webpPreference = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
+        Check(webpPreference.ArtworkFormat == "WebP", "WebP 选择保存后可重新读取");
+        await ValidateWebpPreviewAsync(media.ViewModel!);
+        await Task.Delay(100);
+        await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-webp.png"));
+        format.SelectedItem = "PNG";
         await Task.Delay(100);
         await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-artwork.png"));
         settings.SelectCategory("Source");
@@ -506,6 +517,38 @@ internal static class WindowsUiValidation
         await Task.Delay(350);
         window.RootElement.UpdateLayout();
         await SaveImageAsync(window.RootElement, Path.ChangeExtension(report, ".png"));
+    }
+
+    private static async Task ValidateWebpPreviewAsync(MiPlay.Windows.Media.NowPlayingViewModel model)
+    {
+        using var stream = new InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+        var pixels = new byte[320 * 160 * 4];
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i] = 40; pixels[i + 1] = (byte)(i / 4 % 320 * 255 / 319);
+            pixels[i + 2] = 190; pixels[i + 3] = 255;
+        }
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore, 320, 160, 96, 96, pixels);
+        await encoder.FlushAsync(); stream.Seek(0);
+        var source = new byte[(int)stream.Size];
+        using (var reader = stream.AsStreamForRead()) await reader.ReadExactlyAsync(source);
+        var encoded = await MiPlay.Windows.Media.WindowsArtworkEncoder.EncodeAsync(source,
+            new("WebP", 512, 256 * 1024, 90, false), CancellationToken.None);
+        Check(encoded is not null && System.Text.Encoding.ASCII.GetString(encoded.Bytes, 8, 4) == "WEBP",
+            "原生界面包实际编码出 WebP 数据");
+        MiPlay.Windows.Media.MediaPresentation WithArtwork(byte[]? bytes) => new(
+            new("preview", "示例歌曲", "示例歌手", "示例专辑", 240), "播放器预览", 80, true,
+            Artwork: bytes, ArtworkSummary: encoded!.Summary);
+        model.Apply(WithArtwork(encoded!.Bytes));
+        model.Apply(WithArtwork(null));
+        await Task.Delay(100);
+        Check(model.Artwork is null && model.ArtworkBytes is null, "清除封面后迟到的 WebP 预览不会恢复旧图");
+        model.Apply(WithArtwork(encoded.Bytes));
+        await Until(() => model.Artwork is not null && model.ArtworkBytes is { Length: > 8 });
+        Check(model.ArtworkBytes![0] == 137 && model.ArtworkBytes[1] == 80 &&
+            System.Text.Encoding.ASCII.GetString(encoded.Bytes, 8, 4) == "WEBP",
+            "WebP 通过独立 PNG 预览显示，投送字节保留 WebP");
     }
 
     private static async Task ValidateSurroundSettingsAsync(TheaterWindow theater, DesktopController controller)

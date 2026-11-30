@@ -141,6 +141,7 @@
           </StackPanel>
           <StackPanel x:Name="ArtworkPage" Spacing="18" Visibility="Collapsed">
             <ComboBox x:Name="ArtworkFormatChoice" Header="格式" HorizontalAlignment="Stretch" SelectionChanged="OnArtworkFormatChanged" />
+            <TextBlock x:Name="ArtworkFormatHint" Text="JPEG 兼容性较好。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
             <ComboBox x:Name="ArtworkDimensionChoice" Header="最长边（像素）" HorizontalAlignment="Stretch" SelectionChanged="OnArtworkDimensionChanged" />
             <ComboBox x:Name="ArtworkBytesChoice" Header="大小上限" HorizontalAlignment="Stretch" SelectionChanged="OnArtworkBytesChanged">
               <ComboBoxItem Content="48 KB" Tag="49152" />
