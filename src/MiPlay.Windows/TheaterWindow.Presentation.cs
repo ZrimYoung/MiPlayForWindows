@@ -27,7 +27,18 @@ public sealed partial class TheaterWindow
     {
         lastReading = null;
         if (dashboardReady && ReferenceEquals(sender, Endpoint) && SelectedEndpoint is { } selected) preferredEndpointId = selected.Id;
+        UpdateCaptureFormatLabels();
         RefreshRoutingPresentation();
+    }
+
+    private void UpdateCaptureFormatLabels()
+    {
+        var loopback = SelectedEndpoint?.IsLoopback ?? (UnifiedEditorMode && applicationSource is null);
+        string[] labels = loopback
+            ? ["跟随播放端实际格式", "播放端 5.1 布局（后环绕）", "播放端 5.1 布局（侧环绕）", "播放端 7.1 布局"]
+            : ["跟随录音端格式", "独占 5.1（后环绕）", "独占 5.1（侧环绕）", "独占 7.1"];
+        for (var index = 0; index < labels.Length && index < CaptureFormat.Items.Count; index++)
+            if (CaptureFormat.Items[index] is ComboBoxItem item) item.Content = labels[index];
     }
 
     private void OnFollowMainSource(object sender, RoutedEventArgs args)
@@ -57,7 +68,8 @@ public sealed partial class TheaterWindow
         {
             var hasSignal = reading.Peaks.Any(peak => peak > .0001f);
             var status = hasSignal ? "有信号" : "暂无信号";
-            InputSummary.Text = $"{sourceName} · {reading.Channels.Count} 声道 · {(observing ? status : $"上次检测{status}")}";
+            InputSummary.Text = $"{sourceName} · {reading.Channels.Count} 声道 · {(observing ? status : $"上次检测{status}")}" +
+                (reading.LayoutAssumed ? " · 设备未声明位置，按所选或标准7.1布局解释" : "");
         }
         else
         {

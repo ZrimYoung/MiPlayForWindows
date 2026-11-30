@@ -111,7 +111,8 @@ public sealed partial class TheaterWindow
     {
         var endpoints = WindowsTheaterCapture.GetEndpoints();
         Endpoint.ItemsSource = endpoints;
-        Endpoint.SelectedItem = endpoints.FirstOrDefault(endpoint => endpoint.Id == endpointId);
+        Endpoint.SelectedItem = endpoints.FirstOrDefault(endpoint => string.Equals(endpoint.Id, endpointId, StringComparison.OrdinalIgnoreCase));
+        UpdateCaptureFormatLabels();
         if (localRow is not null)
         {
             var localChoices = WindowsTheaterLocalOutput.GetPlaybackEndpoints()

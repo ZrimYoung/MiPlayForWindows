@@ -11,7 +11,14 @@ using NAudio.Wave;
 
 namespace MiPlay.Platform.Windows;
 
-public sealed record TheaterCaptureEndpoint(string Id, string Name);
+public sealed record TheaterCaptureEndpoint(string Id, string Name)
+{
+    public bool IsLoopback { get; init; }
+    public int Channels { get; init; }
+    public int SampleRate { get; init; }
+    public int BitDepth { get; init; }
+    public uint ChannelMask { get; init; }
+}
 public enum TheaterCaptureMode { EndpointFormat, Exclusive51, Exclusive51Side, Exclusive71 }
 public sealed record TheaterCaptureReading(
     int SampleRate, int BitDepth, uint ChannelMask, IReadOnlyList<TheaterChannel> Channels,
@@ -19,20 +26,68 @@ public sealed record TheaterCaptureReading(
 {
     // Peaks on the canonical 7.1 bus, after the selected surround processing and before speaker routing.
     public IReadOnlyList<float> BusPeaks { get; init; } = [];
+    public uint? SourceChannelMask { get; init; }
+    public bool LayoutAssumed { get; init; }
+    public bool IsLoopback { get; init; }
 }
 
-/// <summary>Reads a selected WASAPI recording endpoint without changing Windows audio routing.</summary>
+/// <summary>Reads recording PCM or a playback endpoint's raw loopback PCM without a stereo adapter.</summary>
 public static class WindowsTheaterCapture
 {
     public static IReadOnlyList<TheaterCaptureEndpoint> GetEndpoints()
     {
         using var enumerator = new MMDeviceEnumerator();
         var result = new List<TheaterCaptureEndpoint>();
-        foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
+        foreach (var flow in new[] { DataFlow.Capture, DataFlow.Render })
+        foreach (var device in enumerator.EnumerateAudioEndPoints(flow, DeviceState.Active))
         {
-            using (device) result.Add(new(device.ID, device.FriendlyName));
+            using (device)
+            {
+                var kind = flow == DataFlow.Render ? "播放端回环" : "录音端";
+                try
+                {
+                    using var client = device.AudioClient;
+                    var format = client.MixFormat;
+                    var mask = TheaterPcmDecoder.GetChannelMask(format);
+                    var layout = mask == 0 && format.Channels > 2 ? " · 未声明声道位置" : "";
+                    var unsupported = format.Channels > 8 ? " · 暂不支持超过8声道" : "";
+                    result.Add(new(device.ID, $"{device.FriendlyName} · {kind} · {format.Channels}声道 / {format.SampleRate} Hz{layout}{unsupported}")
+                    { IsLoopback = flow == DataFlow.Render, Channels = format.Channels, SampleRate = format.SampleRate,
+                        BitDepth = format.BitsPerSample, ChannelMask = mask });
+                }
+                catch (Exception ex) when (ex is COMException or InvalidOperationException)
+                { result.Add(new(device.ID, $"{device.FriendlyName} · {kind} · 格式暂不可用") { IsLoopback = flow == DataFlow.Render }); }
+            }
         }
         return result.OrderBy(endpoint => endpoint.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+    }
+
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadSystemAsync(string endpointId, float strength,
+        Action<TheaterCaptureReading>? reading = null, TheaterCaptureMode mode = TheaterCaptureMode.EndpointFormat,
+        CancellationToken token = default, TheaterSurroundMode surroundMode = TheaterSurroundMode.All,
+        bool routePlaybackEndpoint = false) => ReadWithRouteLeaseAsync(
+            ReadAsync(endpointId, strength, reading, mode, token, surroundMode),
+            routePlaybackEndpoint ? () => WindowsDefaultRouteCoordinator.Shared.Acquire(endpointId) : null, token);
+
+    internal static async IAsyncEnumerable<TheaterAudioBlock> ReadWithRouteLeaseAsync(
+        IAsyncEnumerable<TheaterAudioBlock> source, Func<IDisposable>? acquire,
+        [EnumeratorCancellation] CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        using var lease = acquire?.Invoke();
+        await foreach (var block in source.WithCancellation(token).ConfigureAwait(false))
+        {
+            if (lease is WindowsDefaultRouteLease route && !route.IsCurrent)
+                throw new InvalidOperationException("系统默认输出已改变，请停止投放并重新选择虚拟音频设备。");
+            yield return block;
+        }
+    }
+
+    internal static AudioClientStreamFlags GetStreamFlags(DataFlow flow, bool exclusive)
+    {
+        if (flow is not (DataFlow.Render or DataFlow.Capture)) throw new ArgumentOutOfRangeException(nameof(flow));
+        if (flow == DataFlow.Render && exclusive) throw new NotSupportedException("播放端回环使用共享模式，不能独占采集。");
+        return AudioClientStreamFlags.EventCallback | (flow == DataFlow.Render ? AudioClientStreamFlags.Loopback : 0);
     }
 
     public static async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(
@@ -42,6 +97,7 @@ public static class WindowsTheaterCapture
         TheaterSurroundMode surroundMode = TheaterSurroundMode.All)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
+        cancellationToken.ThrowIfCancellationRequested();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var queue = Channel.CreateBounded<TheaterAudioBlock>(new BoundedChannelOptions(16)
         {
@@ -82,6 +138,7 @@ public static class WindowsTheaterCapture
         var progress = new CaptureProgress();
         for (var retry = 0; ; retry++)
         {
+            token.ThrowIfCancellationRequested();
             var before = progress.NextSample;
             try
             {
@@ -110,10 +167,11 @@ public static class WindowsTheaterCapture
     {
         using var enumerator = new MMDeviceEnumerator();
         using var device = enumerator.GetDevice(endpointId);
-        if (device.DataFlow != DataFlow.Capture || device.State != DeviceState.Active)
-            throw new InvalidOperationException("所选录音端点不可用。");
+        if (device.DataFlow is not (DataFlow.Capture or DataFlow.Render) || device.State != DeviceState.Active)
+            throw new InvalidOperationException("所选音频输入端点不可用。");
+        var loopback = device.DataFlow == DataFlow.Render;
         using var ready = new AutoResetEvent(false);
-        var requested = mode switch
+        var requested = (loopback ? TheaterCaptureMode.EndpointFormat : mode) switch
         {
             TheaterCaptureMode.Exclusive51 => new WaveFormatExtensible(48_000, 16, 6, 0x3F),
             TheaterCaptureMode.Exclusive51Side => new WaveFormatExtensible(48_000, 16, 6, 0x60F),
@@ -121,7 +179,7 @@ public static class WindowsTheaterCapture
             _ => null
         };
         using var client = OpenClient(device, requested, out var format);
-        var decoder = new TheaterPcmDecoder(format);
+        var decoder = new TheaterPcmDecoder(format, ReadPhysicalSpeakers(device), loopback ? GetExplicitLoopbackLayout(format.Channels, mode) : 0);
         client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
         var capture = client.AudioCaptureClient;
         var wake = new[] { ready, token.WaitHandle };
@@ -189,7 +247,8 @@ public static class WindowsTheaterCapture
                     {
                         onReading(new(format.SampleRate, format.BitsPerSample, decoder.Mask, decoder.Channels,
                             peaks.ToArray(), progress.Discontinuities, clippedSamples, maximumProcessing)
-                            { BusPeaks = busPeaks.ToArray() });
+                            { BusPeaks = busPeaks.ToArray(), SourceChannelMask = decoder.SourceMask,
+                                LayoutAssumed = decoder.LayoutAssumed, IsLoopback = loopback });
                         Array.Clear(peaks);
                         Array.Clear(busPeaks);
                         meter.Restart();
@@ -212,7 +271,7 @@ public static class WindowsTheaterCapture
             format = requested ?? client.MixFormat;
             if (requested is null)
             {
-                client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.EventCallback,
+                client.Initialize(AudioClientShareMode.Shared, GetStreamFlags(device.DataFlow, false),
                     0, 0, format, Guid.Empty);
             }
             else
@@ -240,6 +299,25 @@ public static class WindowsTheaterCapture
     private static void InitializeExclusive(AudioClient client, WaveFormat format, long period) =>
         client.Initialize(AudioClientShareMode.Exclusive, AudioClientStreamFlags.EventCallback, period, period, format, Guid.Empty);
 
+    internal static uint GetExplicitLoopbackLayout(int channels, TheaterCaptureMode mode)
+    {
+        var mask = mode switch { TheaterCaptureMode.Exclusive51 => 0x3Fu,
+            TheaterCaptureMode.Exclusive51Side => 0x60Fu, TheaterCaptureMode.Exclusive71 => 0x63Fu, _ => 0u };
+        if (mask != 0 && BitOperations.PopCount(mask) != channels)
+            throw new NotSupportedException($"播放端当前实际为{channels}声道，所选布局声道数不匹配；请选择跟随播放端格式。");
+        return mask;
+    }
+
+    private static uint ReadPhysicalSpeakers(MMDevice device)
+    {
+        try
+        {
+            var property = device.Properties[new PropertyKey(new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"), 3)];
+            return property.Value is { } value ? Convert.ToUInt32(value) : 0;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or OverflowException or FormatException) { return 0; }
+    }
+
     private sealed class CaptureProgress
     {
         internal long NextSample;
@@ -264,25 +342,29 @@ internal sealed class TheaterPcmDecoder
     private byte[] bytes = [];
     public IReadOnlyList<TheaterChannel> Channels { get; }
     public uint Mask { get; }
+    public uint SourceMask { get; }
+    public bool LayoutAssumed { get; }
 
-    internal TheaterPcmDecoder(WaveFormat format)
+    internal TheaterPcmDecoder(WaveFormat format, uint endpointSpeakers = 0, uint explicitLayout = 0)
     {
         this.format = format;
         if (format.Channels is < 1 or > 8 || format.SampleRate is < 8_000 or > 384_000)
             throw new NotSupportedException("家庭影院支持最多八个 PCM 声道。");
         var standard = format;
+        Mask = SourceMask = GetChannelMask(format);
         if (format is WaveFormatExtensible extensible)
         {
-            var ptr = WaveFormat.MarshalToPtr(format);
-            try { Mask = unchecked((uint)Marshal.ReadInt32(ptr, 20)); }
-            finally { Marshal.FreeHGlobal(ptr); }
             standard = extensible.ToStandardWaveFormat();
         }
         if (Mask == 0 && format.Channels <= 2) Mask = format.Channels == 2 ? 3u : 4u;
+        if (Mask == 0 && BitOperations.PopCount(endpointSpeakers) == format.Channels) Mask = endpointSpeakers;
+        if (Mask == 0 && explicitLayout != 0 && BitOperations.PopCount(explicitLayout) == format.Channels)
+        { Mask = explicitLayout; LayoutAssumed = true; }
+        if (Mask == 0 && format.Channels == 8) { Mask = 0x63F; LayoutAssumed = true; }
         Channels = Array.AsReadOnly(WindowsLayout.Where(pair => (Mask & pair.Mask) != 0)
             .Select(pair => pair.Channel).ToArray());
         if (BitOperations.PopCount(Mask) != format.Channels || Channels.Count != format.Channels)
-            throw new NotSupportedException($"录音端的声道布局不可识别（0x{Mask:X}）。");
+            throw new NotSupportedException($"输入的{format.Channels}声道布局不可识别（0x{Mask:X}），请指定相同声道数的5.1/7.1布局。");
         floatSamples = standard.Encoding == WaveFormatEncoding.IeeeFloat;
         if (!(floatSamples && format.BitsPerSample == 32) &&
             !(standard.Encoding == WaveFormatEncoding.Pcm && format.BitsPerSample is 16 or 24 or 32))
@@ -296,6 +378,14 @@ internal sealed class TheaterPcmDecoder
             resampler.SetFeedMode(true);
             resampler.SetRates(format.SampleRate, TheaterAudioBlock.SampleRate);
         }
+    }
+
+    internal static uint GetChannelMask(WaveFormat format)
+    {
+        if (format is not WaveFormatExtensible) return 0;
+        var pointer = WaveFormat.MarshalToPtr(format);
+        try { return unchecked((uint)Marshal.ReadInt32(pointer, 20)); }
+        finally { Marshal.FreeHGlobal(pointer); }
     }
 
     internal void Reset() => resampler?.Reset();

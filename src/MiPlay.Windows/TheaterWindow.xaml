@@ -15,7 +15,7 @@
             </StackPanel>
           </Expander.Header>
           <StackPanel Spacing="12">
-            <ComboBox x:Name="Endpoint" Header="录音端点" HorizontalAlignment="Stretch" DisplayMemberPath="Name"
+            <ComboBox x:Name="Endpoint" Header="音频输入端点（播放端回环 / 录音端）" HorizontalAlignment="Stretch" DisplayMemberPath="Name"
                       SelectionChanged="OnEndpointChanged" />
             <Button x:Name="FollowMainSource" Content="跟随主窗口音频输入" Click="OnFollowMainSource"
                     AutomationProperties.Name="跟随主窗口音频输入" />

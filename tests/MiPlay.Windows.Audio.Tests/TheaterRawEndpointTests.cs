@@ -1,0 +1,126 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using MiPlay.Core.Audio;
+using MiPlay.Platform.Windows;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
+
+namespace MiPlay.Windows.Audio.Tests;
+
+public sealed class TheaterRawEndpointTests
+{
+    [Fact]
+    public void RenderUsesSharedLoopbackAndRecordingKeepsItsCaptureFlags()
+    {
+        Assert.Equal(AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.Loopback,
+            WindowsTheaterCapture.GetStreamFlags(DataFlow.Render, false));
+        Assert.Equal(AudioClientStreamFlags.EventCallback, WindowsTheaterCapture.GetStreamFlags(DataFlow.Capture, false));
+        Assert.Equal(AudioClientStreamFlags.EventCallback, WindowsTheaterCapture.GetStreamFlags(DataFlow.Capture, true));
+        Assert.Throws<NotSupportedException>(() => WindowsTheaterCapture.GetStreamFlags(DataFlow.Render, true));
+    }
+
+    [Fact]
+    public void RawEightChannelFloatPreservesIndependentSignalsAndReportsItsUnspecifiedMask()
+    {
+        var decoder = new TheaterPcmDecoder(WaveFormat.CreateIeeeFloatWaveFormat(48000, 8));
+        Assert.Equal(0u, decoder.SourceMask); Assert.Equal(0x63Fu, decoder.Mask); Assert.True(decoder.LayoutAssumed);
+        Assert.Equal(TheaterAudioBlock.Surround71Layout, decoder.Channels);
+        var expected = Enumerable.Range(0, 32).SelectMany(frame => Enumerable.Range(1, 8)
+            .Select(channel => (frame % 2 == 0 ? 1 : -1) * channel / 16f)).ToArray();
+        var pointer = Marshal.AllocHGlobal(expected.Length * sizeof(float));
+        try
+        {
+            Marshal.Copy(expected, 0, pointer, expected.Length);
+            var decoded = decoder.Normalize(decoder.Decode(pointer, 32, false));
+            var block = new TheaterSurroundProcessor(0, TheaterSurroundMode.Original)
+                .Process(new(1234, decoder.Channels, decoded, true));
+            Assert.Equal(32, block.FrameCount); Assert.Equal(1234, block.FirstSample); Assert.True(block.Discontinuity);
+            Assert.Equal(expected, block.InterleavedSamples); Assert.Equal(8, block.Channels.Count);
+            Assert.Equal(new float[32 * 8], decoder.Decode(0, 32, true));
+        }
+        finally { Marshal.FreeHGlobal(pointer); }
+    }
+
+    [Fact]
+    public void PhysicalSpeakerMaskAndExplicitSameCountLayoutArePreserved()
+    {
+        var unspecified = WaveFormat.CreateIeeeFloatWaveFormat(48000, 6);
+        var physical = new TheaterPcmDecoder(unspecified, endpointSpeakers: 0x60F);
+        Assert.Equal(0x60Fu, physical.Mask); Assert.False(physical.LayoutAssumed);
+        Assert.Equal(TheaterChannel.SideLeft, physical.Channels[4]);
+        var manual = new TheaterPcmDecoder(unspecified, explicitLayout: 0x3F);
+        Assert.Equal(0x3Fu, manual.Mask); Assert.True(manual.LayoutAssumed);
+        Assert.Throws<NotSupportedException>(() => new TheaterPcmDecoder(unspecified));
+        Assert.Equal(0x63Fu, WindowsTheaterCapture.GetExplicitLoopbackLayout(8, TheaterCaptureMode.Exclusive71));
+        Assert.Throws<NotSupportedException>(() => WindowsTheaterCapture.GetExplicitLoopbackLayout(2, TheaterCaptureMode.Exclusive71));
+        Assert.Throws<NotSupportedException>(() => WindowsTheaterCapture.GetExplicitLoopbackLayout(8, TheaterCaptureMode.Exclusive51));
+        Assert.Throws<NotSupportedException>(() => new TheaterPcmDecoder(WaveFormat.CreateIeeeFloatWaveFormat(48000, 16)));
+    }
+
+    [Fact]
+    public void EightChannel24BitPcmKeepsAllSlotsAndPolarity()
+    {
+        var decoder = new TheaterPcmDecoder(new WaveFormatExtensible(48000, 24, 8, 0x63F));
+        var expected = Enumerable.Range(1, 8).Select(value => value / 16f).ToArray();
+        var bytes = new byte[8 * 3];
+        for (var index = 0; index < 8; index++)
+        {
+            var value = (int)(expected[index] * 8388608);
+            bytes[index * 3] = (byte)value; bytes[index * 3 + 1] = (byte)(value >> 8); bytes[index * 3 + 2] = (byte)(value >> 16);
+        }
+        var pointer = Marshal.AllocHGlobal(bytes.Length);
+        try { Marshal.Copy(bytes, 0, pointer, bytes.Length); Assert.Equal(expected, decoder.Decode(pointer, 1, false)); }
+        finally { Marshal.FreeHGlobal(pointer); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VirtualRouteLeaseIsLazyAndReleasedOnStopOrCaptureFailure(bool fail)
+    {
+        var acquired = 0; var restored = 0;
+        var block = new TheaterAudioBlock(0, TheaterAudioBlock.Surround71Layout, new float[16], true);
+        async IAsyncEnumerable<TheaterAudioBlock> Source([EnumeratorCancellation] CancellationToken token = default)
+        {
+            yield return block;
+            await Task.Yield(); token.ThrowIfCancellationRequested();
+            if (fail) throw new IOException("synthetic capture failure");
+        }
+        var input = WindowsTheaterCapture.ReadWithRouteLeaseAsync(Source(), () =>
+        { acquired++; return new Lease(() => restored++); });
+        Assert.Equal(0, acquired);
+        await using (var iterator = input.GetAsyncEnumerator())
+        {
+            Assert.True(await iterator.MoveNextAsync()); Assert.Same(block, iterator.Current); Assert.Equal(1, acquired);
+            if (fail) await Assert.ThrowsAsync<IOException>(async () => await iterator.MoveNextAsync());
+        }
+        Assert.Equal(1, restored);
+    }
+
+    private sealed class Lease(Action dispose) : IDisposable
+    { public void Dispose() => dispose(); }
+
+    [Fact]
+    public async Task CanceledStartDoesNotAcquireRouteAndAnExternalRouteChangeStopsTheCapture()
+    {
+        var acquired = 0; var restored = 0; var current = true;
+        async IAsyncEnumerable<TheaterAudioBlock> Source()
+        {
+            yield return new(0, TheaterAudioBlock.Surround71Layout, new float[8]);
+            await Task.Yield();
+            current = false;
+            yield return new(1, TheaterAudioBlock.Surround71Layout, new float[8]);
+        }
+        IDisposable Acquire() { acquired++; return new WindowsDefaultRouteLease(null, () => current, () => restored++); }
+        using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
+        await using (var canceled = WindowsTheaterCapture.ReadWithRouteLeaseAsync(Source(), Acquire, cancellation.Token).GetAsyncEnumerator())
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await canceled.MoveNextAsync());
+        Assert.Equal(0, acquired);
+        await using (var running = WindowsTheaterCapture.ReadWithRouteLeaseAsync(Source(), Acquire).GetAsyncEnumerator())
+        {
+            Assert.True(await running.MoveNextAsync());
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await running.MoveNextAsync());
+        }
+        Assert.Equal(1, acquired); Assert.Equal(1, restored);
+    }
+}

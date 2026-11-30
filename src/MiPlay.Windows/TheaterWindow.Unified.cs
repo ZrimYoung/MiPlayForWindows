@@ -24,6 +24,8 @@ public sealed partial class TheaterWindow
 
     internal Func<IReadOnlyList<TheaterCaptureEndpoint>> UnifiedPlaybackEndpoints { get; set; } = WindowsTheaterLocalOutput.GetPlaybackEndpoints;
     internal Func<WindowsTheaterLocalOutputSettings, IWindowsTheaterLocalOutput>? UnifiedLocalFactory { get; set; }
+    internal Func<string, float, Action<TheaterCaptureReading>?, TheaterCaptureMode, CancellationToken,
+        TheaterSurroundMode, bool, IAsyncEnumerable<TheaterAudioBlock>> UnifiedSystemCapture { get; set; } = WindowsTheaterCapture.ReadSystemAsync;
     internal Func<XamlRoot?>? UnifiedDialogRoot { get; set; }
     internal Action? ShowUnifiedOwner { get; set; }
     internal bool UnifiedEditorMode { get; set; } = true;
@@ -156,6 +158,17 @@ public sealed partial class TheaterWindow
             captureId = endpoint.Id;
             unifiedLocalBlocked = null;
             return ReadSource(endpoint.Id, SurroundStrength, Notify, (TheaterCaptureMode)CaptureFormat.SelectedIndex, default, surround);
+        }
+        if (mode == UnifiedPlaybackMode.Cinema)
+        {
+            var routed = snapshot.AudioRoute is { Mode: DesktopAudioRouteMode.Virtual, VirtualEndpointId: not null };
+            var outputId = routed ? snapshot.AudioRoute.VirtualEndpointId!
+                : snapshot.FixedOutputDevice?.Id ?? (capturePlatform as IDesktopAudioPlatform)?.GetDefaultOutputDevice().Id
+                    ?? throw new InvalidOperationException("无法确定播放端，请在设置中选择播放设备。");
+            captureId = outputId;
+            unifiedLocalBlocked = null;
+            return UnifiedSystemCapture(outputId, SurroundStrength, Notify,
+                (TheaterCaptureMode)CaptureFormat.SelectedIndex, default, surround, routed);
         }
         CaptureSelection selection;
         unifiedLocalBlocked = null;

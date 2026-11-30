@@ -556,7 +556,9 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         lastReading = reading;
         UpdateInputSummary();
         UpdateChannelSignals();
-        InputFormat.Text = $"{reading.Channels.Count} 声道 · {reading.SampleRate:N0} Hz · {reading.BitDepth} 位 · 0x{reading.ChannelMask:X}";
+        InputFormat.Text = $"{reading.Channels.Count} 声道 · {reading.SampleRate:N0} Hz · {reading.BitDepth} 位 · " +
+            $"原掩码 0x{(reading.SourceChannelMask ?? reading.ChannelMask):X}" +
+            (reading.LayoutAssumed ? $" · 按 0x{reading.ChannelMask:X} 布局解释（设备未声明）" : "");
         ChannelLevels.Text = string.Join("    ", reading.Channels.Zip(reading.Peaks,
             (channel, peak) => $"{ChannelName(channel)} {(peak > .0001f ? $"{20 * Math.Log10(peak):F0} dBFS" : "—")}"));
         CaptureDetails.Text = $"采集断续 {reading.Discontinuities} · 超满幅样本 {reading.ClippedSamples} · 处理峰值 {reading.MaximumProcessingMilliseconds:F2} ms";
