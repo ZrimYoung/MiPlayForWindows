@@ -77,10 +77,10 @@ public sealed class UnifiedOutputsViewModel : UnifiedObservable, IDisposable
     public bool HasPendingMode => IsPlaying && (mode != activeMode || backend.RequiresApply);
     public string PendingModeHint => HasPendingMode
         ? mode != activeMode
-            ? $"当前仍按{ModeName(activeMode)}播放。应用后将重新开始，设备选择会保留。"
+            ? $"应用后将切换到{ModeName(mode)}并重新投放，设备选择会保留。"
             : "声道或输出配置已更改。应用后将重新开始，其他设备选择会保留。" : "";
     public string ToggleLabel => IsPlaying ? "停止播放" : "开始播放";
-    public string Status => IsBusy ? "正在更新输出…" : HasPendingMode ? PendingModeHint :
+    public string Status => IsBusy ? "正在更新输出…" : HasPendingMode ? $"正在按{ModeName(activeMode)}播放" :
         !string.IsNullOrWhiteSpace(backend.Status) ? backend.Status :
         IsPlaying ? $"正在按{ModeName(activeMode)}播放" : "选择输出设备后开始播放";
     public string Error { get => error; private set { if (Set(ref error, value)) Notify(nameof(HasError)); } }
@@ -313,8 +313,10 @@ public sealed class UnifiedOutputRow : UnifiedObservable
     }
     public string Key => descriptor.Key;
     public string Name => descriptor.Name;
+    public string OptionsLabel => $"调整 {Name} 的音量、延迟与声道";
     public string Detail => descriptor.StereoPair ? "立体声组合 · 左右声道" +
         (descriptor.Detail.Length == 0 ? "" : "\n" + descriptor.Detail) : descriptor.Detail;
+    public bool HasDetail => descriptor.StereoPair || descriptor.Detail.Length != 0;
     public bool Local => descriptor.Local;
     public bool IsOnline => descriptor.Online;
     public bool IsSelected { get => selected; set => owner.Select(this, value); }
@@ -330,7 +332,11 @@ public sealed class UnifiedOutputRow : UnifiedObservable
         {
             if (!double.IsFinite(value)) return;
             var clamped = Math.Clamp((int)Math.Round(value), 0, 100);
-            if (Set(ref volume, clamped)) owner.SetVolume(this, clamped);
+            if (Set(ref volume, clamped))
+            {
+                Notify(nameof(OutputSummary));
+                owner.SetVolume(this, clamped);
+            }
         }
     }
     public double Delay
@@ -340,12 +346,19 @@ public sealed class UnifiedOutputRow : UnifiedObservable
         {
             if (!double.IsFinite(value)) return;
             var clamped = Math.Clamp((int)Math.Round(value), 0, 2000);
-            if (Set(ref delay, clamped)) { Notify(nameof(DelayText)); owner.SetDelay(this, clamped); }
+            if (Set(ref delay, clamped))
+            {
+                Notify(nameof(DelayText));
+                Notify(nameof(OutputSummary));
+                owner.SetDelay(this, clamped);
+            }
         }
     }
     public string DelayText => $"{delay:0} ms";
+    public string OutputSummary => $"音量 {volume:0}% · 延迟 {DelayText}";
     public string ChannelSummary => channelSummary;
-    public bool CanEditChannels => owner.Mode == UnifiedPlaybackMode.Cinema && !owner.IsBusy;
+    public bool IsCinemaMode => owner.Mode == UnifiedPlaybackMode.Cinema;
+    public bool CanEditChannels => IsCinemaMode && !owner.IsBusy;
     public ICommand EditChannelsCommand => editChannelsCommand;
     internal long VolumeRevision { get; private set; }
     internal long DelayRevision { get; private set; }
@@ -362,13 +375,13 @@ public sealed class UnifiedOutputRow : UnifiedObservable
         // Discovery cannot overwrite a value the user is in the process of applying.
         if (!pendingVolume) volume = Math.Clamp(newVolume, 0, 100);
         if (!pendingDelay) delay = Math.Clamp(newDelay, 0, 2000);
-        foreach (var name in new[] { nameof(Name), nameof(Detail), nameof(Local), nameof(IsOnline), nameof(IsSelected),
-                     nameof(Volume), nameof(Delay), nameof(DelayText) }) Notify(name);
+        foreach (var name in new[] { nameof(Name), nameof(OptionsLabel), nameof(Detail), nameof(HasDetail),
+                     nameof(Local), nameof(IsOnline), nameof(IsSelected), nameof(Volume), nameof(Delay), nameof(DelayText), nameof(OutputSummary) }) Notify(name);
     }
     internal void Refresh(string summary)
     {
         channelSummary = summary;
-        foreach (var name in new[] { nameof(CanSelect), nameof(CanAdjust), nameof(CanEditChannels), nameof(StateText), nameof(ChannelSummary) }) Notify(name);
+        foreach (var name in new[] { nameof(CanSelect), nameof(CanAdjust), nameof(IsCinemaMode), nameof(CanEditChannels), nameof(StateText), nameof(ChannelSummary) }) Notify(name);
         editChannelsCommand.Refresh();
     }
 }

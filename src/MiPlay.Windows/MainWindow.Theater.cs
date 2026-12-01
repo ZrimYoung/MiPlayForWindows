@@ -39,9 +39,6 @@ public sealed partial class MainWindow
     {
         var cinema = ModeSelector.SelectedItem == CinemaMode;
         TheaterEdit.Visibility = cinema ? Visibility.Visible : Visibility.Collapsed;
-        ModeHint.Text = cinema
-            ? "影院模式按设备保存声道。未配置的设备播放立体声，多声道输入会下混。"
-            : "普通模式播放立体声。选择设备后，点开始投放。";
         if (!updatingMode && Outputs is not null)
             Outputs.Mode = cinema ? UnifiedPlaybackMode.Cinema : UnifiedPlaybackMode.Standard;
     }

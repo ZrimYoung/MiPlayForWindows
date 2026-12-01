@@ -19,6 +19,7 @@ public sealed partial class TheaterWindow
     private NowPlayingViewModel? loudnessMedia;
     private bool updatingLoudness, loudnessReady;
     private bool loudnessMetadataMissing;
+    private bool invalidLoudnessDraft;
     private int loudnessCaptureActive;
     private string? displayedLoudnessKey;
     private double displayedLoudnessGain = double.NaN;
@@ -150,6 +151,29 @@ public sealed partial class TheaterWindow
     private void OnLoudnessApply(object sender, RoutedEventArgs args) => CommitLoudnessGain();
     private void OnLoudnessGainEarlier(object sender, RoutedEventArgs args) => AdjustLoudnessGain(-1);
     private void OnLoudnessGainLater(object sender, RoutedEventArgs args) => AdjustLoudnessGain(1);
+
+    private void OnLoudnessGainControlsSizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        var compact = args.NewSize.Width < 280;
+        Grid.SetRow(LoudnessApply, compact ? 1 : 0);
+        Grid.SetColumn(LoudnessApply, compact ? 0 : 3);
+        Grid.SetColumnSpan(LoudnessApply, compact ? 4 : 1);
+        LoudnessApply.Margin = compact ? new(0, 8, 0, 0) : new(0);
+    }
+
+    private void OnLoudnessDefaultsSizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        var wide = args.NewSize.Width >= 600;
+        LoudnessDefaults.RowSpacing = wide ? 0 : 8;
+        Grid.SetColumnSpan(LoudnessTarget, wide ? 1 : 3);
+        Grid.SetColumnSpan(StereoPreset, wide ? 1 : 3);
+        Grid.SetColumnSpan(MultichannelPreset, wide ? 1 : 3);
+        Grid.SetRow(StereoPreset, wide ? 0 : 1);
+        Grid.SetRow(MultichannelPreset, wide ? 0 : 2);
+        Grid.SetColumn(StereoPreset, wide ? 1 : 0);
+        Grid.SetColumn(MultichannelPreset, wide ? 2 : 0);
+    }
+
     private void AdjustLoudnessGain(double amount)
     {
         if (trackLoudness.Current.TrackKey is null) return;
@@ -164,7 +188,11 @@ public sealed partial class TheaterWindow
         if (trackLoudness.Current.TrackKey is null) return false;
         if (!double.TryParse(LoudnessGain.Text, NumberStyles.Float, CultureInfo.CurrentCulture, out var value) ||
             !double.IsFinite(value) || value is < -18 or > 18)
-        { LoudnessWarning.Text = "请输入 −18 至 +18 dB，例如 6.0。"; return false; }
+        {
+            invalidLoudnessDraft = true;
+            RefreshLoudnessPresentation();
+            return false;
+        }
         trackLoudness.SetManualGain(Math.Round(value, 1));
         RefreshLoudnessPresentation(true); QueueLoudnessSave();
         return true;
@@ -187,7 +215,7 @@ public sealed partial class TheaterWindow
         var current = trackLoudness.Current;
         var identified = current.TrackKey is not null;
         var label = current.GainSource switch { "manual" => "本曲手动", "learned" => "整曲学习", "preset" => "首次预设", _ => "原始音量" };
-        LoudnessSummary.Text = !current.Enabled ? "关闭 · 保留原始响度" :
+        LoudnessSummary.Text = !current.Enabled ? "使用原始响度" :
             $"{label} · {current.GainDb:+0.0;-0.0;0.0} dB · 整首固定";
         LoudnessTrackTitle.Text = loudnessMetadataMissing && identified ? "媒体信息暂不可用 · 保持上次固定增益" :
             identified ? current.Title : "暂无曲目信息 · 仅使用固定格式预设";
@@ -195,22 +223,33 @@ public sealed partial class TheaterWindow
         LoudnessKind.IsEnabled = LoudnessGain.IsEnabled = LoudnessApply.IsEnabled = LoudnessEarlier.IsEnabled =
             LoudnessLater.IsEnabled = LoudnessAutomatic.IsEnabled = editable;
         LoudnessForget.IsEnabled = editable && current.HasLearned;
+        LoudnessAutomatic.Visibility = editable && current.GainSource == "manual" ? Visibility.Visible : Visibility.Collapsed;
+        LoudnessForget.Visibility = LoudnessForget.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
         updatingLoudness = true;
         try { LoudnessKind.SelectedIndex = (int)current.Kind; }
         finally { updatingLoudness = false; }
         var keyChanged = displayedLoudnessKey != current.TrackKey;
         if (replaceDraft || keyChanged || displayedLoudnessGain != current.GainDb && LoudnessGain.FocusState == FocusState.Unfocused)
+        {
             LoudnessGain.Text = current.GainDb.ToString("0.0", CultureInfo.CurrentCulture);
+            invalidLoudnessDraft = false;
+        }
         displayedLoudnessKey = current.TrackKey;
         displayedLoudnessGain = current.GainDb;
-        var measurement = current.MeasuredLufs is { } measured ? $" · 本次测量 {measured:F1} LUFS" : "";
-        var learned = current.LearnedLufs is { } previous ? $" · 已学习 {previous:F1} LUFS" : "";
-        var learning = !identified ? "不能记忆单曲" : current.CanLearn ? $"正在学习 {current.LearningSeconds:F0} 秒，增益保持固定" :
-            Volatile.Read(ref loudnessCaptureActive) != 0 ? "本次不是完整连续播放，不会覆盖整曲记录" : "完整连续播放一遍后，下一次自动均衡";
-        LoudnessDetails.Text = $"输入 {current.RawChannelCount} 声道 · {label}{measurement}{learned}\n{learning}";
-        LoudnessWarning.Text = current.ClippedSamples > 0 ? $"增益后有 {current.ClippedSamples:N0} 个样本超出满幅，请降低本曲增益。" :
-            loudnessStore.Status.Length > 0 ? loudnessStore.Status :
-            "首次预设与手动增益可能超出峰值余量；学习增益会按上次整曲采样峰值保留余量。";
+        var learning = identified && !loudnessMetadataMissing && Volatile.Read(ref loudnessCaptureActive) != 0;
+        var status = current.CanLearn && learning
+            ? $"正在学习 {current.LearningSeconds:F0} 秒" : learning ? "本次播放不计入整曲学习" : "";
+        if (current.CanLearn && learning && current.MeasuredLufs is { } measured)
+            status += $" · {measured:F1} LUFS";
+        if (current.LearnedLufs is { } previous)
+            status = status.Length == 0 ? $"已学习 {previous:F1} LUFS" : $"{status} · 已学习 {previous:F1} LUFS";
+        LoudnessDetails.Text = status;
+        LoudnessDetails.Visibility = status.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var warning = editable && invalidLoudnessDraft ? "请输入 −18 至 +18 dB，例如 6.0。" :
+            current.Enabled && current.ClippedSamples > 0 ? $"增益后有 {current.ClippedSamples:N0} 个样本超出满幅，请降低本曲增益。" :
+            loudnessStore.Status;
+        LoudnessWarning.Text = warning;
+        LoudnessWarning.Visibility = warning.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void QueueLoudnessSave()

@@ -61,6 +61,7 @@ internal static class WindowsUiValidation
             var rawCapture = ConfigureSyntheticTheaterCapture(editor);
             window.RootElement.UpdateLayout();
             var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
+            var theaterEdit = (Button)window.RootElement.FindName("TheaterEdit");
             var picker = (UnifiedOutputsControl)window.RootElement.FindName("SharedOutputPicker");
             var shared = new[] { "PlaybackHeader", "MediaDetails", "SharedInput", "AudioSourceCombo", "ModeSelector", "SharedOutputPicker" }
                 .Select(name => (FrameworkElement)window.RootElement.FindName(name)).ToArray();
@@ -80,8 +81,13 @@ internal static class WindowsUiValidation
             modes.SelectedItem = modes.Items[1];
             Check(ReferenceEquals(shared.Last(), picker) && idleBounds.SequenceEqual(SharedBounds()) &&
                 outputs.Mode == UnifiedPlaybackMode.Cinema && Sessions.Count == 0, "两种模式共用同一选择器，切换不采集、不投放且公共区域保持位置");
+            var modeRow = window.RootElement.FindName("ModeActions");
+            Check(ReferenceEquals(VisualTreeHelper.GetParent(modes), modeRow) &&
+                ReferenceEquals(VisualTreeHelper.GetParent(theaterEdit), modeRow) && theaterEdit.Visibility == Visibility.Visible,
+                "影院音源入口与模式选择并排，位于设备列表上方");
             Check(rows.All(row => row.ChannelSummary.Contains("立体声")), "未配置影院声道的设备默认立体声");
             modes.SelectedItem = modes.Items[0];
+            Check(theaterEdit.Visibility == Visibility.Collapsed, "普通模式隐藏影院专用入口");
             await Until(() => Find<CheckBox>(picker).Any(box => ReferenceEquals(box.DataContext, pair)));
             var pairBox = Find<CheckBox>(picker).Single(box => ReferenceEquals(box.DataContext, pair));
             pairBox.IsChecked = true;
@@ -109,7 +115,9 @@ internal static class WindowsUiValidation
                 ((Button)window.RootElement.FindName("ApplyOutputsButton")).Visibility == Visibility.Collapsed &&
                 ((Button)window.QuickControl.RootElement.FindName("QuickApplyOutputsButton")).Visibility == Visibility.Collapsed,
                 "切回当前模式隐藏主窗和浮窗应用按钮，保留选择与现有播放");
-            Find<Expander>(picker).Single(expander => expander.Name == "OutputOptions" && ReferenceEquals(expander.DataContext, pair)).IsExpanded = true;
+            var pairOptions = Find<ToggleButton>(picker).Single(button => button.Name == "OutputOptions" && ReferenceEquals(button.DataContext, pair));
+            ((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)new Microsoft.UI.Xaml.Automation.Peers.ToggleButtonAutomationPeer(pairOptions)).Toggle();
+            await Until(() => pairOptions.IsChecked == true);
             window.RootElement.UpdateLayout();
             await Task.Delay(80);
             var volume = Find<Slider>(picker).Single(slider => slider.Name == "OutputVolume" && ReferenceEquals(slider.DataContext, pair));
@@ -145,6 +153,9 @@ internal static class WindowsUiValidation
             await outputs.RefreshAsync();
             Check(pair.Delay == 1151 && delay.Value == 1151 && delayInput.Text == "1151" && delaySlider.Value == 1150,
                 "手输1151毫秒保存后保留精度，滑块只显示最近一档而不反写取整");
+            var pairSummary = Find<TextBlock>(picker).Single(text => text.Name == "OutputSummary" && ReferenceEquals(text.DataContext, pair));
+            Check(pairSummary.Text.Contains("41%") && pairSummary.Text.Contains("1151 ms"),
+                "平铺设备行实时显示百分比音量和毫秒延迟");
             delayInput.Text = "2500";
             Check(!delay.CommitDraft() && delay.Value == 1151 && delayInput.Text == "1151", "无效延迟不写入，恢复已应用数值");
             Check(initialSessions.All(session => !session.Disposed), "音量和延迟在真实控件中实时调整，组合成员无需重连");
@@ -169,6 +180,10 @@ internal static class WindowsUiValidation
             var history = outputs.Groups.Last();
             Check(history.Rows.Any(row => row.Key == single.Key) && !history.IsExpanded && single.IsSelected && !single.IsOnline,
                 "离线历史置于末组并默认折叠，原选择继续保留");
+            window.RootElement.UpdateLayout();
+            var historyPanel = Find<Expander>(picker).Single(control => control.Name == "HistoryGroup");
+            Check(!historyPanel.IsExpanded && !Find<Expander>(picker).Any(control => control.Visibility == Visibility.Visible &&
+                control.Name != "HistoryGroup"), "在线设备采用平铺行，仅历史设备保留折叠");
             previewDiscovery.SingleOnline = true;
             previewDiscovery.SingleName = "书房音箱（更名）";
             await outputs.RefreshAsync();
@@ -300,7 +315,9 @@ internal static class WindowsUiValidation
         var kind = (ComboBox)editor.RootElement.FindName("LoudnessKind");
         var multi = (ComboBox)editor.RootElement.FindName("MultichannelPreset");
         var input = (TextBox)editor.RootElement.FindName("LoudnessGain");
-        var panel = (Expander)editor.RootElement.FindName("LoudnessOptions");
+        var editorRoot = editor.RootElement;
+        var apply = (Button)editorRoot.FindName("LoudnessApply");
+        var originalSize = editor.AppWindow.Size;
         try
         {
             Check(!toggle.IsOn && processor.ExportState().Options is { StereoPresetDb: 0, MultichannelPresetDb: 6 },
@@ -328,11 +345,24 @@ internal static class WindowsUiValidation
             Check(processor.Current.GainDb == 6 && processor.ExportState().Options.MultichannelPresetDb == 9,
                 "修改首次多声道预设只改变后续曲目，当前曲目继续固定6dB");
             input.Text = "6.0";
-            panel.IsExpanded = true;
             editor.ShowAndActivate();
-            editor.RootElement.UpdateLayout();
             await Task.Delay(100);
-            await SaveImageAsync(editor.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "track-loudness.png"));
+            var scroll = (ScrollViewer)editorRoot.FindName("TheaterScroll");
+            scroll.ChangeView(null, 0, null, disableAnimation: true);
+            editorRoot.UpdateLayout();
+            await Until(() => scroll.VerticalOffset < 1 && apply.ActualWidth > 0);
+            Check(Bounds(toggle, editorRoot).Y < Bounds(input, editorRoot).Y &&
+                Bounds(apply, editorRoot).Bottom <= Bounds(multi, editorRoot).Y,
+                "进入影院设置即看到响度开关和本曲操作，预设排在本曲下方");
+            await SaveImageAsync(editorRoot, Path.Combine(Path.GetDirectoryName(report)!, "track-loudness.png"));
+            var scale = editorRoot.XamlRoot.RasterizationScale;
+            editor.AppWindow.Resize(new((int)Math.Round(400 * scale), originalSize.Height));
+            await Until(() => editorRoot.ActualWidth is > 0 and <= 410);
+            editorRoot.UpdateLayout();
+            Check(Bounds(apply, editorRoot).Right <= editorRoot.ActualWidth &&
+                Bounds(input, editorRoot).Right <= editorRoot.ActualWidth && apply.ActualHeight >= 32,
+                "影院窄窗仍完整显示本曲增益、应用按钮，保留点击高度");
+            await SaveImageAsync(editorRoot, Path.Combine(Path.GetDirectoryName(report)!, "track-loudness-narrow.png"));
             Check(input is TextBox && processor.Current.GainDb == 6, "增益使用普通文本框，滚轮没有数字微调行为");
         }
         finally
@@ -342,7 +372,7 @@ internal static class WindowsUiValidation
             processor.SetOptions(original);
             processor.EndSession();
             editor.BindLoudnessMedia(((NowPlayingCard)window.RootElement.FindName("MediaCard")).ViewModel!);
-            panel.IsExpanded = false;
+            editor.AppWindow.Resize(originalSize);
             editor.AppWindow.Hide();
         }
     }
@@ -360,6 +390,10 @@ internal static class WindowsUiValidation
     {
         var selected = outputs.SelectedKeys.Order(StringComparer.Ordinal).ToArray();
         var sessions = Sessions.ToArray();
+        var status = (TextBlock)window.RootElement.FindName("PlaybackStatus");
+        var pendingHint = (TextBlock)window.RootElement.FindName("PendingModeHint");
+        Check(status.Text.Length > 0 && pendingHint.Text.Length > 0 && status.Text != pendingHint.Text,
+            "主窗口区域分别显示播放状态和一条待应用提示");
         await ValidateAsync(window.RootElement,
             (ScrollViewer)window.RootElement.FindName("UnifiedOutputs"),
             (FrameworkElement)window.RootElement.FindName("OutputsHeading"),
@@ -372,12 +406,29 @@ internal static class WindowsUiValidation
         await Until(() => quick.RootElement.IsLoaded);
         try
         {
+            var quickStatus = (TextBlock)quick.RootElement.FindName("QuickPlaybackStatus");
+            var quickHint = (TextBlock)quick.RootElement.FindName("QuickPendingModeHint");
+            Check(quickStatus.Text == status.Text && quickHint.Text == pendingHint.Text && quickStatus.Text != quickHint.Text,
+                "托盘浮窗只在固定操作区显示待应用提示");
             await ValidateAsync(quick.RootElement,
                 (ScrollViewer)quick.RootElement.FindName("QuickOutputsScroll"),
                 (FrameworkElement)quick.RootElement.FindName("QuickOutputActions"),
                 (Button)quick.RootElement.FindName("QuickApplyOutputsButton"),
                 (FrameworkElement)quick.RootElement.FindName("QuickPendingModeHint"), "托盘浮窗");
             await SaveImageAsync(quick.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "pending-mode-quick.png"));
+            var picker = (UnifiedOutputsControl)quick.RootElement.FindName("SharedOutputPicker");
+            var options = Find<ToggleButton>(picker).First(control => control.Name == "OutputOptions");
+            var details = Find<FrameworkElement>(picker).Single(control => control.Name == "OutputDetails" &&
+                ReferenceEquals(control.DataContext, options.DataContext));
+            options.IsChecked = true;
+            quick.RootElement.UpdateLayout();
+            await Until(() => details.Visibility == Visibility.Visible && details.ActualWidth > 0);
+            var delay = Find<DelayEditor>(details).Single();
+            Check(FitsWidth(options, quick.RootElement) && FitsWidth(delay, quick.RootElement) &&
+                FitsWidth((TextBox)delay.FindName("DelayInput"), quick.RootElement),
+                "托盘窄窗的设备详情和精确延迟输入完整显示");
+            await SaveImageAsync(quick.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "quick-expanded.png"));
+            options.IsChecked = false;
         }
         finally { quick.AppWindow.Hide(); window.ShowAndActivate(); }
         Check(selected.SequenceEqual(outputs.SelectedKeys.Order(StringComparer.Ordinal)) &&
@@ -419,14 +470,21 @@ internal static class WindowsUiValidation
                 if (ReferenceEquals(parent, ancestor)) return true;
             return false;
         }
-        static global::Windows.Foundation.Rect Bounds(FrameworkElement element, FrameworkElement root) =>
-            element.TransformToVisual(root).TransformBounds(new(0, 0, element.ActualWidth, element.ActualHeight));
         static bool FullyVisible(FrameworkElement element, FrameworkElement root)
         {
             var bounds = Bounds(element, root);
             return bounds.Width > 0 && bounds.Height > 0 && bounds.X >= -1 && bounds.Y >= -1 &&
                 bounds.Right <= root.ActualWidth + 1 && bounds.Bottom <= root.ActualHeight + 1;
         }
+    }
+
+    private static global::Windows.Foundation.Rect Bounds(FrameworkElement element, FrameworkElement root) =>
+        element.TransformToVisual(root).TransformBounds(new(0, 0, element.ActualWidth, element.ActualHeight));
+
+    private static bool FitsWidth(FrameworkElement element, FrameworkElement root)
+    {
+        var bounds = Bounds(element, root);
+        return bounds.Width > 0 && bounds.X >= -1 && bounds.Right <= root.ActualWidth + 1;
     }
 
     private static async Task ValidateDesktopParityAsync(MainWindow window, WindowsViewModel vm,

@@ -2,47 +2,74 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:MiPlay.Windows">
-  <ItemsControl x:Name="OutputGroups" ItemsSource="{Binding Groups}">
-    <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="12" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
-    <ItemsControl.ItemTemplate>
-      <DataTemplate>
-        <Expander Header="{Binding Title}" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
-                  HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-          <StackPanel Spacing="10">
-            <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
-            <ItemsControl ItemsSource="{Binding Rows}">
-              <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="8" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
-              <ItemsControl.ItemTemplate>
-                <DataTemplate>
-                  <Border Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" CornerRadius="8" Padding="14">
-                    <StackPanel Spacing="10">
-                      <Grid ColumnSpacing="12">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                        <CheckBox x:Name="OutputSelected" MinWidth="0" Width="32" IsChecked="{Binding IsSelected, Mode=TwoWay}" IsEnabled="{Binding CanSelect}"
-                                  VerticalAlignment="Top" AutomationProperties.Name="{Binding Name}" />
-                        <StackPanel Grid.Column="1" Spacing="3">
-                          <TextBlock Text="{Binding Name}" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                          <TextBlock Text="{Binding StateText}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.LiveSetting="Polite" />
-                        </StackPanel>
-                      </Grid>
-                      <Expander x:Name="OutputOptions" Header="音量、延迟与声道" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                        <StackPanel Spacing="12">
-                          <Slider x:Name="OutputVolume" Header="音量" Value="{Binding Volume, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}" Minimum="0" Maximum="100" StepFrequency="1" AutomationProperties.Name="输出音量" />
-                          <local:DelayEditor x:Name="OutputDelay" Value="{Binding Delay, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}" />
-                          <TextBlock Text="{Binding ChannelSummary}" TextWrapping="Wrap" />
-                          <Button Content="配置影院声道" Command="{Binding EditChannelsCommand}" IsEnabled="{Binding CanEditChannels}" />
-                          <TextBlock Text="延迟为播放预留时间，实际出声还取决于设备和驱动。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        </StackPanel>
-                      </Expander>
-                    </StackPanel>
-                  </Border>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
+  <UserControl.Resources>
+    <local:BooleanVisibilityConverter x:Key="VisibleWhenTrue" />
+    <DataTemplate x:Key="OutputRowTemplate">
+      <Border BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
+        <StackPanel>
+          <Grid ColumnSpacing="6" Padding="0,4">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="36" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="36" />
+            </Grid.ColumnDefinitions>
+            <CheckBox x:Name="OutputSelected" Width="36" MinWidth="0" VerticalAlignment="Center"
+                      IsChecked="{Binding IsSelected, Mode=TwoWay}" IsEnabled="{Binding CanSelect}"
+                      AutomationProperties.Name="{Binding Name}" />
+            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+              <TextBlock Text="{Binding Name}" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"
+                         MaxLines="2" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Name}" />
+              <TextBlock Text="{Binding StateText}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+                         Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.LiveSetting="Polite" />
+            </StackPanel>
+            <TextBlock x:Name="OutputSummary" Grid.Column="2" Text="{Binding OutputSummary}" VerticalAlignment="Center"
+                       MaxWidth="145" TextAlignment="Right" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <ToggleButton x:Name="OutputOptions" Grid.Column="3" Width="36" Height="36" Padding="0" BorderThickness="0"
+                          Background="Transparent" VerticalAlignment="Center" Checked="OnOutputOptionsChanged" Unchecked="OnOutputOptionsChanged"
+                          AutomationProperties.Name="{Binding OptionsLabel}" ToolTipService.ToolTip="音量、延迟与声道">
+              <FontIcon Glyph="&#xE70D;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+            </ToggleButton>
+          </Grid>
+          <StackPanel x:Name="OutputDetails" Margin="42,2,0,12" Spacing="8"
+                      Visibility="{Binding IsChecked, ElementName=OutputOptions, Converter={StaticResource VisibleWhenTrue}}">
+            <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       Visibility="{Binding HasDetail, Converter={StaticResource VisibleWhenTrue}}" />
+            <Slider x:Name="OutputVolume" Header="音量" Value="{Binding Volume, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}"
+                    Minimum="0" Maximum="100" StepFrequency="1" AutomationProperties.Name="输出音量" />
+            <local:DelayEditor x:Name="OutputDelay" Value="{Binding Delay, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}"
+                               ToolTipService.ToolTip="延迟为播放预留时间，实际出声还取决于设备和驱动。" />
+            <StackPanel Spacing="6" Visibility="{Binding IsCinemaMode, Converter={StaticResource VisibleWhenTrue}}">
+              <TextBlock Text="{Binding ChannelSummary}" TextWrapping="Wrap" />
+              <Button Content="配置影院声道" Command="{Binding EditChannelsCommand}" IsEnabled="{Binding CanEditChannels}" />
+            </StackPanel>
           </StackPanel>
-        </Expander>
-      </DataTemplate>
-    </ItemsControl.ItemTemplate>
+        </StackPanel>
+      </Border>
+    </DataTemplate>
+    <DataTemplate x:Key="LiveOutputGroupTemplate">
+      <StackPanel Spacing="4">
+        <TextBlock x:Name="OutputGroupHeading" Text="{Binding Title}" Style="{StaticResource BodyStrongTextBlockStyle}"
+                   AutomationProperties.HeadingLevel="Level2" ToolTipService.ToolTip="{Binding Detail}" />
+        <ItemsControl ItemsSource="{Binding Rows}" ItemTemplate="{StaticResource OutputRowTemplate}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate x:Key="HistoryOutputGroupTemplate">
+      <Expander x:Name="HistoryGroup" Header="{Binding Title}" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
+                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+        <StackPanel Spacing="6">
+          <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          <ItemsControl ItemsSource="{Binding Rows}" ItemTemplate="{StaticResource OutputRowTemplate}" />
+        </StackPanel>
+      </Expander>
+    </DataTemplate>
+    <local:OutputGroupTemplateSelector x:Key="GroupTemplateSelector" LiveTemplate="{StaticResource LiveOutputGroupTemplate}"
+                                       HistoryTemplate="{StaticResource HistoryOutputGroupTemplate}" />
+  </UserControl.Resources>
+  <ItemsControl x:Name="OutputGroups" ItemsSource="{Binding Groups}" ItemTemplateSelector="{StaticResource GroupTemplateSelector}">
+    <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Spacing="14" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
   </ItemsControl>
 </UserControl>

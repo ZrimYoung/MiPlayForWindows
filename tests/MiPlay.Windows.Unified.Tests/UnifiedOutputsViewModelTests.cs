@@ -131,7 +131,9 @@ public sealed class UnifiedOutputsViewModelTests : IDisposable
         await vm.StartStopAsync();
         vm.Mode = UnifiedPlaybackMode.Cinema;
         Assert.True(vm.HasPendingMode);
-        Assert.Contains("普通模式", vm.PendingModeHint);
+        Assert.Equal("正在按普通模式播放", vm.Status);
+        Assert.Contains("切换到影院模式", vm.PendingModeHint);
+        Assert.DoesNotContain(vm.Status, vm.PendingModeHint);
         Assert.True(Find(vm, "a").IsSelected);
         Assert.Equal("影院配置", Find(vm, "a").ChannelSummary);
         Assert.Single(backend.Starts);

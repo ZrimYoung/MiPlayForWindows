@@ -3,7 +3,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
     <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+    <ScrollViewer x:Name="TheaterScroll" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
       <StackPanel Margin="24,20" Spacing="16" MaxWidth="1140">
         <TextBlock Text="影院音源与处理" Style="{StaticResource TitleTextBlockStyle}" />
         <Expander x:Name="CaptureOptions" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
@@ -36,63 +36,78 @@
               <ComboBoxItem Content="均处理" />
             </ComboBox>
             <Slider x:Name="Strength" Header="环绕强度" Minimum="1" Maximum="100" Value="50" StepFrequency="1" />
-            <Border Padding="14" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
-              <StackPanel Spacing="6">
-                <TextBlock x:Name="InputFormat" Text="等待录音端信号" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                <TextBlock x:Name="ChannelLevels" TextWrapping="Wrap" />
-                <TextBlock x:Name="CaptureDetails" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <Button x:Name="Meter" Content="检测录音端" Click="OnMeter" />
-              </StackPanel>
-            </Border>
+            <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+            <Grid ColumnSpacing="12">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+              <TextBlock x:Name="InputFormat" Text="等待输入信号" Style="{StaticResource BodyStrongTextBlockStyle}"
+                         TextWrapping="Wrap" VerticalAlignment="Center" />
+              <Button x:Name="Meter" Grid.Column="1" Content="检测输入" Click="OnMeter" />
+            </Grid>
+            <TextBlock x:Name="ChannelLevels" TextWrapping="Wrap" />
+            <TextBlock x:Name="CaptureDetails" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
           </StackPanel>
         </Expander>
-        <Expander x:Name="LoudnessOptions" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-          <Expander.Header>
+        <StackPanel x:Name="LoudnessOptions" Spacing="12">
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
             <StackPanel Spacing="3">
-              <TextBlock Text="曲目响度" Style="{StaticResource BodyStrongTextBlockStyle}" />
-              <TextBlock x:Name="LoudnessSummary" Text="关闭 · 保留原始响度" TextWrapping="Wrap"
+              <TextBlock Text="曲目响度" Style="{StaticResource SubtitleTextBlockStyle}" />
+              <TextBlock x:Name="LoudnessSummary" Text="使用原始响度" TextWrapping="Wrap"
                          Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             </StackPanel>
-          </Expander.Header>
-          <StackPanel Spacing="12">
-            <ToggleSwitch x:Name="LoudnessEnabled" Header="按曲目均衡响度" OnContent="开启" OffContent="关闭" Toggled="OnLoudnessEnabled" />
-            <TextBlock Text="每首歌使用固定增益，不随段落改变。首次按下方预设播放并学习；完整采集后，下次播放再按测量结果均衡。学习时请正常速度从头播放，确认系统曲目信息对应当前输入，避免其他应用声音混入。" TextWrapping="Wrap" />
-            <ComboBox x:Name="LoudnessTarget" Header="目标响度（下首歌起生效）" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
-              <ComboBoxItem Content="−20 LUFS · 更大动态余量" Tag="-20" />
+            <ToggleSwitch x:Name="LoudnessEnabled" Grid.Column="1" MinWidth="0" VerticalAlignment="Top"
+                          OnContent="开启" OffContent="关闭" AutomationProperties.Name="按曲目均衡响度" Toggled="OnLoudnessEnabled" />
+          </Grid>
+          <TextBlock x:Name="LoudnessTrackTitle" Text="等待曲目信息" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
+          <ComboBox x:Name="LoudnessKind" Header="本曲素材类型" HorizontalAlignment="Left" MaxWidth="400" SelectionChanged="OnLoudnessKindChanged"
+                    ToolTipService.ToolTip="自动按输入声道数取预设。立体声经多声道端点播放，或杜比已转为双声道时，可手动指定。"
+                    AutomationProperties.HelpText="自动按输入声道数取预设，也可以手动指定本曲类型。">
+            <ComboBoxItem Content="自动（按输入声道数）" /><ComboBoxItem Content="立体声" /><ComboBoxItem Content="杜比／多声道" />
+          </ComboBox>
+          <StackPanel Spacing="4">
+            <TextBlock Text="本曲固定增益（dB）" />
+            <Grid x:Name="LoudnessGainControls" ColumnSpacing="8" SizeChanged="OnLoudnessGainControlsSizeChanged">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+              <Button x:Name="LoudnessEarlier" Content="−" MinWidth="36" Click="OnLoudnessGainEarlier" AutomationProperties.Name="本曲增益减 1 dB" />
+              <TextBox x:Name="LoudnessGain" Grid.Column="1" Width="80" MaxLength="6" InputScope="Number" KeyDown="OnLoudnessGainKeyDown"
+                       AutomationProperties.Name="本曲固定增益，dB" />
+              <Button x:Name="LoudnessLater" Grid.Column="2" Content="+" MinWidth="36" Click="OnLoudnessGainLater" AutomationProperties.Name="本曲增益加 1 dB" />
+              <Button x:Name="LoudnessApply" Grid.Column="3" Content="应用本曲" Click="OnLoudnessApply" />
+            </Grid>
+          </StackPanel>
+          <TextBlock x:Name="LoudnessWarning" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                     AutomationProperties.LiveSetting="Polite" />
+          <TextBlock x:Name="LoudnessDetails" Visibility="Collapsed" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          <Button x:Name="LoudnessAutomatic" Content="恢复自动增益" Visibility="Collapsed" Click="OnLoudnessAutomatic"
+                  Background="Transparent" BorderBrush="Transparent" HorizontalAlignment="Left" AutomationProperties.Name="本曲恢复自动增益" />
+          <Button x:Name="LoudnessForget" Content="忘记本曲学习结果" Visibility="Collapsed" Click="OnLoudnessForget"
+                  Background="Transparent" BorderBrush="Transparent" HorizontalAlignment="Left" />
+          <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+          <StackPanel Spacing="3">
+            <TextBlock Text="默认值" Style="{StaticResource BodyStrongTextBlockStyle}" />
+            <TextBlock Text="下首起生效。完整播放一遍后，下次按实测响度均衡。" TextWrapping="Wrap"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          </StackPanel>
+          <Grid x:Name="LoudnessDefaults" ColumnSpacing="12" SizeChanged="OnLoudnessDefaultsSizeChanged">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+            <ComboBox x:Name="LoudnessTarget" Grid.ColumnSpan="3" Header="目标响度" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
+              <ComboBoxItem Content="−20 LUFS" Tag="-20" />
               <ComboBoxItem Content="−18 LUFS · 推荐" Tag="-18" />
               <ComboBoxItem Content="−16 LUFS" Tag="-16" />
               <ComboBoxItem Content="−14 LUFS" Tag="-14" />
             </ComboBox>
-            <ComboBox x:Name="StereoPreset" Header="首次播放：立体声增益（下首歌起生效）" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
+            <ComboBox x:Name="StereoPreset" Grid.Row="1" Grid.ColumnSpan="3" Header="首次立体声增益" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
               <ComboBoxItem Content="0 dB · 原始音量" Tag="0" /><ComboBoxItem Content="+3 dB" Tag="3" />
               <ComboBoxItem Content="+6 dB" Tag="6" /><ComboBoxItem Content="+9 dB" Tag="9" /><ComboBoxItem Content="+12 dB" Tag="12" />
             </ComboBox>
-            <ComboBox x:Name="MultichannelPreset" Header="首次播放：杜比／多声道增益（下首歌起生效）" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
+            <ComboBox x:Name="MultichannelPreset" Grid.Row="2" Grid.ColumnSpan="3" Header="首次多声道增益" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
               <ComboBoxItem Content="0 dB · 原始音量" Tag="0" /><ComboBoxItem Content="+3 dB" Tag="3" />
               <ComboBoxItem Content="+6 dB · 默认" Tag="6" /><ComboBoxItem Content="+9 dB" Tag="9" /><ComboBoxItem Content="+12 dB" Tag="12" />
             </ComboBox>
-            <Border Padding="14" CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
-              <StackPanel Spacing="10">
-                <TextBlock x:Name="LoudnessTrackTitle" Text="等待曲目信息" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
-                <ComboBox x:Name="LoudnessKind" Header="本曲素材类型" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessKindChanged">
-                  <ComboBoxItem Content="自动：按捕获的输入声道数" /><ComboBoxItem Content="立体声" /><ComboBoxItem Content="杜比／多声道" />
-                </ComboBox>
-                <TextBlock Text="自动只区分输入格式，不识别杜比编码。固定 7.1 端点播放立体声，或杜比已下混为双声道时，请手动指定本曲类型。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <TextBlock Text="本曲固定增益（dB，可精确到 0.1）" />
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <Button x:Name="LoudnessEarlier" Content="−" Click="OnLoudnessGainEarlier" AutomationProperties.Name="本曲增益减 1 dB" />
-                  <TextBox x:Name="LoudnessGain" Width="94" MaxLength="6" InputScope="Number" KeyDown="OnLoudnessGainKeyDown" AutomationProperties.Name="本曲固定增益，dB" />
-                  <Button x:Name="LoudnessLater" Content="+" Click="OnLoudnessGainLater" AutomationProperties.Name="本曲增益加 1 dB" />
-                  <Button x:Name="LoudnessApply" Content="应用本曲" Click="OnLoudnessApply" />
-                </StackPanel>
-                <Button x:Name="LoudnessAutomatic" Content="本曲恢复自动增益" Click="OnLoudnessAutomatic" HorizontalAlignment="Left" />
-                <Button x:Name="LoudnessForget" Content="忘记本曲学习结果" Click="OnLoudnessForget" HorizontalAlignment="Left" />
-                <TextBlock x:Name="LoudnessDetails" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.LiveSetting="Polite" />
-                <TextBlock x:Name="LoudnessWarning" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCautionBrush}" />
-              </StackPanel>
-            </Border>
-          </StackPanel>
-        </Expander>
+          </Grid>
+        </StackPanel>
         <Grid x:Name="Workspace" RowSpacing="16" SizeChanged="OnWorkspaceSizeChanged">
           <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition x:Name="LayoutColumn" Width="0" /></Grid.ColumnDefinitions>
           <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
