@@ -12,6 +12,7 @@ public static class MiPlayNotifyPayloadCodec
 {
     public const byte ByteValueType = 0x03;
     public const byte UnsignedInt32ValueType = 0x06;
+    public const byte SignedInt32ValueType = 0x07;
     public const byte StringValueType = 0x14;
     public const byte ObjectValueType = 0x16;
 
@@ -30,6 +31,16 @@ public static class MiPlayNotifyPayloadCodec
         }
 
         var valueType = payload[offset++];
+        // FusionPlay/MiPCAudio publish the applied receiver volume as a
+        // standalone type-7 signed big-endian scalar, independently of ACKs.
+        if (label == "volume" && valueType == SignedInt32ValueType)
+        {
+            if (payload.Length != offset + sizeof(int)) return false;
+            notify = new MiPlayNotifyPayload(label, valueType,
+                BinaryPrimitives.ReadInt32BigEndian(payload[offset..]), sizeof(int), []);
+            bytesConsumed = payload.Length;
+            return true;
+        }
         if (valueType == ByteValueType)
         {
             if (payload.Length <= offset)

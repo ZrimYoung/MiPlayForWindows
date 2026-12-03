@@ -207,12 +207,15 @@ public sealed class MiPlayRuntimeControlLoopTests
         public MiPlayLegacySystemAudioSessionRunner Runner { get; }
         public Task Loop { get; }
         private readonly object volume;
+        private readonly MiPlayControlConnection connection;
 
         private Harness(TcpClient source, TcpClient peer, bool tabletHeartbeat, bool observe, MiPlayMediaState? media)
         {
             Runner = new(new UnusedAudioCatalog(), observeReceiverState: observe, mediaState: media);
             Source = source;
             Peer = peer;
+            connection = new(source.GetStream(), (IPEndPoint)source.Client.LocalEndPoint!,
+                (IPEndPoint)source.Client.RemoteEndPoint!);
             var runnerType = typeof(MiPlayLegacySystemAudioSessionRunner);
             object CreateNested(string name) => Activator.CreateInstance(
                 runnerType.GetNestedType(name, BindingFlags.NonPublic)!, nonPublic: true)!;
@@ -221,7 +224,7 @@ public sealed class MiPlayRuntimeControlLoopTests
             var timeline = CreateNested("ActiveMediaTimeline");
             var run = runnerType.GetMethod("RunRuntimeControlsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Loop = (Task)run.Invoke(Runner,
-                [source.GetStream(), Stopwatch.GetTimestamp() - 5 * Stopwatch.Frequency, volume, playback,
+                [connection, Stopwatch.GetTimestamp() - 5 * Stopwatch.Frequency, volume, playback,
                     new MiPlayRuntimeTimeOffsetControl(), timeline, Token, tabletHeartbeat,
                     (Action<string>)(_ => { }), null, null, null, null, null])!;
         }
@@ -262,6 +265,7 @@ public sealed class MiPlayRuntimeControlLoopTests
             Lifetime.Cancel();
             try { await Loop; }
             catch { /* Assertions above own the expected failure. Always drain the loop before closing sockets. */ }
+            await connection.DisposeAsync();
             Source.Dispose();
             Peer.Dispose();
             Lifetime.Dispose();

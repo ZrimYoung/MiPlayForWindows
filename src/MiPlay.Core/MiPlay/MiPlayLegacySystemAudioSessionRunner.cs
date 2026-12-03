@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -65,6 +64,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
     private MiPlaySharedAudioSession? activeSharedAudioSession;
     private CaptureSelection? desiredSelection;
     private int? receiverVolume;
+
+    internal Func<RendererDevice, CancellationToken, Task<TcpClient>> ControlConnector { get; init; } =
+        ConnectControlAsync;
 
     public int? ReceiverVolume
     {
@@ -281,8 +283,11 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 $"正在连接 {request.Renderer.FriendlyName}（{targetAddress}）…",
                 $"Connecting to {request.Renderer.FriendlyName} ({targetAddress})…"),
             ProtocolEvidence: $"controlPort={controlPort};timeOffsetLeadUs={request.PlaybackDelayMicroseconds}"));
-        using var controlClient = await ConnectControlAsync(request.Renderer, cancellationToken).ConfigureAwait(false);
-        await using var controlStream = controlClient.GetStream();
+        using var controlClient = await ControlConnector(request.Renderer, cancellationToken).ConfigureAwait(false);
+        await using var controlStream = new MiPlayControlConnection(
+            controlClient.GetStream(),
+            (IPEndPoint)controlClient.Client.LocalEndPoint!,
+            (IPEndPoint)controlClient.Client.RemoteEndPoint!);
 
         report(new MiPlayCastDiagnostics(
             MiPlayCastState.Bootstrapping,
@@ -296,7 +301,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             try
             {
                 inboundBytes = await WaitForStartupPhaseAsync(
-                        ReadCommandFrameAsync(controlStream, cancellationToken),
+                        controlStream.ReadAsync(cancellationToken),
                         TimeSpan.FromSeconds(10),
                         "The receiver did not advance the legacy bootstrap within ten seconds. " +
                         FormatBootstrapProgress(progress), cancellationToken).ConfigureAwait(false);
@@ -324,7 +329,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 {
                     throw new InvalidOperationException($"Bootstrap guard refused a write: {decision.Reason}");
                 }
-                await WriteAsync(controlStream, write.ToArray(), cancellationToken).ConfigureAwait(false);
+                await controlStream.WriteAsync(write.ToArray(), cancellationToken).ConfigureAwait(false);
             }
         }
         if (bootstrap.CurrentVolume is not uint initialVolume)
@@ -377,7 +382,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         while (playback.Phase != MiPlayLegacyPlaybackControlPhase.AwaitingOpenPrerequisites)
         {
             var inboundBytes = await WaitForStartupPhaseAsync(
-                    ReadCommandFrameAsync(controlStream, cancellationToken),
+                    controlStream.ReadAsync(cancellationToken),
                     TimeSpan.FromSeconds(10),
                     $"The receiver did not advance playback control from {playback.Phase} within ten seconds.",
                     cancellationToken)
@@ -611,7 +616,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             runtimeTimeOffsetControl,
             receiverLatencyTelemetry,
             sharedSubscription,
-            run.Token);
+            run.Token,
+            useFusionPlayProfile: controlStream.IsEncrypted);
 
         report(new MiPlayCastDiagnostics(
             MiPlayCastState.AwaitingReceiver,
@@ -676,7 +682,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         var postOpen = new MiPlayLegacyPostOpenPlaybackSession(
             MiPlaySetMediaInfoPayloadCodec.CreateWindowsSystemAudio(
                 OpenEndedMediaDurationMilliseconds,
-                sourceName));
+                sourceName), useControlAcknowledgements: controlStream.IsEncrypted);
         var postOpenStart = postOpen.Start();
         if (!postOpenStart.Accepted)
         {
@@ -774,13 +780,17 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             receiverReady,
             evidence => report(new MiPlayCastDiagnostics(
                 MiPlayCastState.AwaitingReceiver,
-                SystemLanguage.Select(
-                    "已收到音箱播放状态，正在准备音频流…",
-                    "Speaker playback status received. Preparing the audio stream…"),
+                controlStream.IsEncrypted
+                    ? SystemLanguage.Select("接收端已确认播放请求，音频正在发送…",
+                        "The receiver accepted playback. Sending audio…")
+                    : SystemLanguage.Select("已收到音箱播放状态，正在准备音频流…",
+                        "Speaker playback status received. Preparing the audio stream…"),
                 pcmBuffer.BufferedMilliseconds,
                 pcmBuffer.Overruns,
                 pcmBuffer.Underruns,
-                ProtocolEvidence: evidence)),
+                ProtocolEvidence: $"controlProfile={controlStream.Profile};readinessBasis=" +
+                    (controlStream.IsEncrypted ? "openAndMediaContextAcknowledged" : "receiverFirstPcmAndPlaying") +
+                    $";{evidence}")),
             run.Token,
             useTabletHeartbeat: sharedSubscription is not null,
             reportRuntimeEvidence: evidence => runtimeEvidence.Writer.TryWrite(evidence),
@@ -1400,7 +1410,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
     }
 
     private static async Task SendPlaybackWritesAsync(
-        NetworkStream stream,
+        MiPlayControlConnection stream,
         IReadOnlyList<MiPlayLegacyAudioSourceWrite> writes,
         Queue<(ushort Command, ushort Sequence)> expected,
         CancellationToken cancellationToken)
@@ -1419,7 +1429,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             {
                 throw new InvalidOperationException("The MiPlay playback-control ledger changed.");
             }
-            await WriteAsync(stream, write.Frames[0], cancellationToken).ConfigureAwait(false);
+            await stream.WriteAsync(write.Frames[0], cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1433,7 +1443,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             frame.Command == command && frame.Sequence == sequence);
 
     private static async Task SendPostOpenWritesAsync(
-        NetworkStream stream,
+        MiPlayControlConnection stream,
         IReadOnlyList<MiPlayLegacyAudioSourceWrite> writes,
         CancellationToken cancellationToken)
     {
@@ -1449,12 +1459,12 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             {
                 throw new InvalidOperationException("Post-Open startup attempted a frame other than the validated SetMediaInfo.");
             }
-            await WriteAsync(stream, write.Frames[0], cancellationToken).ConfigureAwait(false);
+            await stream.WriteAsync(write.Frames[0], cancellationToken).ConfigureAwait(false);
         }
     }
 
     private async Task RunPostOpenControlAsync(
-        NetworkStream controlStream,
+        MiPlayControlConnection controlStream,
         MiPlayLegacyPostOpenPlaybackSession session,
         long preOpenHeartbeatSentAt,
         Task firstMediaSent,
@@ -1480,7 +1490,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             {
                 while (session.Phase == MiPlayLegacyPostOpenPlaybackPhase.AwaitingReceiverPlaybackReadiness)
                 {
-                    var inbound = await ReadCommandFrameAsync(controlStream, readinessToken).ConfigureAwait(false);
+                    var inbound = await controlStream.ReadAsync(readinessToken).ConfigureAwait(false);
                     var transition = session.ProcessInbound(inbound);
                     if (!transition.Accepted)
                     {
@@ -1493,7 +1503,10 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 }
             },
             TimeSpan.FromSeconds(5),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            timeoutMessage: controlStream.IsEncrypted
+                ? "The encrypted receiver did not acknowledge Open and media context within five seconds of the first media batch."
+                : null).ConfigureAwait(false);
         if (session.Phase != MiPlayLegacyPostOpenPlaybackPhase.Playing)
         {
             throw new InvalidOperationException("The receiver did not enter the automatic playing state.");
@@ -1568,7 +1581,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         Task firstMediaSent,
         Func<CancellationToken, Task> readUntilReady,
         TimeSpan readinessTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? timeoutMessage = null)
     {
         ArgumentNullException.ThrowIfNull(firstMediaSent);
         ArgumentNullException.ThrowIfNull(readUntilReady);
@@ -1590,12 +1604,12 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException(
-                "The receiver did not report first-audiopcm=1 and state=2 within five seconds of the first media batch.");
+                timeoutMessage ?? "The receiver did not report first-audiopcm=1 and state=2 within five seconds of the first media batch.");
         }
     }
 
     private async Task RunRuntimeControlsAsync(
-        NetworkStream stream,
+        MiPlayControlConnection stream,
         long preOpenHeartbeatSentAt,
         ActiveVolumeControl volumeControl,
         ActiveSourcePlaybackControl sourcePlaybackControl,
@@ -1617,10 +1631,10 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         var nextMediaUpdate = Stopwatch.GetTimestamp();
         MiPlaySetMediaInfoPayload? lastMedia = null;
         bool? lastPlaying = null;
-        await using var sharedControl = useTabletHeartbeat || mediaState is not null
+        await using var sharedControl = stream.IsEncrypted || useTabletHeartbeat || mediaState is not null
             ? new MiPlaySharedRuntimeControlChannel(
-                token => ReadCommandFrameAsync(stream, token),
-                (bytes, token) => WriteAsync(stream, bytes, token),
+                stream.ReadAsync,
+                stream.WriteAsync,
                 reportEvidence ?? (_ => { }),
                 cancellationToken,
                 notificationReceived: notification =>
@@ -1630,7 +1644,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                     {
                         sourcePlaybackControl.SetReceiverPaused(notification.IntegerValue == 3);
                     }
-                }, responseReceived: observer.Receive)
+                }, responseReceived: observer.Receive,
+                allowStatusOnlyVolumeAcknowledgement: stream.IsEncrypted)
             : null;
         Task ExecuteAsync(MiPlayLegacyRuntimeControlCommand command) => sharedControl is null
             ? ExecuteRuntimeControlAsync(stream, command, cancellationToken)
@@ -1691,6 +1706,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                             goto case SourcePlaybackCommand.PauseReceiver;
                         case SourcePlaybackCommand.PauseReceiver:
                             await ExecuteAsync(sequence.PreparePause()).ConfigureAwait(false);
+                            sourcePlaybackControl.SetExplicitReceiverPauseRequested(true);
                             sourcePlaybackControl.SetReceiverPaused(true);
                             break;
                         case SourcePlaybackCommand.Resume:
@@ -1739,15 +1755,18 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                                     resumedTimeOffset);
                             }
                             await SendResumePairAsync().ConfigureAwait(false);
+                            sourcePlaybackControl.SetExplicitReceiverPauseRequested(false);
                             sourcePlaybackControl.SetReceiverPaused(false);
                             explicitMediaPlaybackGate?.Resume();
                             break;
                         case SourcePlaybackCommand.ResumeReceiver:
                             await SendResumePairAsync().ConfigureAwait(false);
+                            sourcePlaybackControl.SetExplicitReceiverPauseRequested(false);
                             sourcePlaybackControl.SetReceiverPaused(false);
                             break;
                         case SourcePlaybackCommand.Close:
                             await ExecuteAsync(sequence.PrepareClose()).ConfigureAwait(false);
+                            sourcePlaybackControl.SetExplicitReceiverPauseRequested(false);
                             sourcePlaybackControl.SetReceiverPaused(false);
                             break;
                         default:
@@ -1778,7 +1797,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 {
                     observer.InvalidateVolume();
                     await ExecuteAsync(sequence.PrepareSetVolume(request.Volume)).ConfigureAwait(false);
-                    UpdateReceiverVolume(request.Volume);
+                    // Encrypted status-only ACKs confirm acceptance, not the
+                    // applied level. Use the receiver's volume NOTIFY/query.
+                    if (!stream.IsEncrypted) UpdateReceiverVolume(request.Volume);
                     request.Succeed();
                 }
                 catch (MiPlayVolumeAcknowledgementTimeoutException exception) when (sharedControl is not null)
@@ -1797,16 +1818,22 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
             if (mediaState is not null && Stopwatch.GetTimestamp() >= nextMediaUpdate)
             {
                 var media = mediaState.Read();
+                // Receiver-only pause leaves the source player and media timeline running.
+                // Overlay the explicit local intent on both metadata state fields so a
+                // track change, player resume or expired snapshot cannot undo the pause.
+                // ReceiverPaused also includes inbound state notifications; using it here
+                // would latch an ordinary source-player pause after its state=3 reply.
+                var playing = !sourcePlaybackControl.ExplicitReceiverPauseRequested && (media?.Playing ?? true);
                 var payload = media?.ToPayload(ReceiverVolume ?? 24) ??
                     MiPlaySetMediaInfoPayloadCodec.CreateWindowsSystemAudio(0, "MiPlay Desktop", ReceiverVolume ?? 24)
                         with { Artist = "", PositionMilliseconds = 0, Lyrics = "" };
+                payload = payload with { DeviceState = playing ? 2 : 3 };
                 var signature = payload with { Volume = 0, PositionMilliseconds = null };
                 if (signature != lastMedia)
                 {
                     await ExecuteAsync(sequence.PrepareMediaInfo(payload)).ConfigureAwait(false);
                     lastMedia = signature;
                 }
-                var playing = media?.Playing ?? true;
                 if (lastPlaying != playing)
                 {
                     await ExecuteAsync(sequence.PrepareMediaState(playing)).ConfigureAwait(false);
@@ -1876,11 +1903,11 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
     }
 
     private static async Task ExecuteRuntimeControlAsync(
-        NetworkStream stream,
+        MiPlayControlConnection stream,
         MiPlayLegacyRuntimeControlCommand command,
         CancellationToken cancellationToken)
     {
-        await WriteAsync(stream, command.CommandFrame, cancellationToken).ConfigureAwait(false);
+        await stream.WriteAsync(command.CommandFrame, cancellationToken).ConfigureAwait(false);
         if (!command.WaitForAcknowledgement)
         {
             return;
@@ -1892,7 +1919,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         {
             for (var index = 0; index < 8; index++)
             {
-                var inboundBytes = await ReadCommandFrameAsync(stream, timeout.Token).ConfigureAwait(false);
+                var inboundBytes = await stream.ReadAsync(timeout.Token).ConfigureAwait(false);
                 if (!MiPlayCommandFrameCodec.TryDecode(inboundBytes, out var inbound, out var consumed) ||
                     inbound is null || consumed != inboundBytes.Length)
                 {
@@ -2068,7 +2095,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         MiPlayRuntimeTimeOffsetControl runtimeTimeOffsetControl,
         MiPlayReceiverLatencyTelemetry receiverLatencyTelemetry,
         MiPlaySharedAudioSession.MiPlaySharedAudioSubscription? sharedSubscription,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool useFusionPlayProfile = false)
     {
         MiPlayRuntimeTimeOffsetRequest? inFlightRuntimeTimeOffset = null;
         try
@@ -2080,7 +2108,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 timerPort,
                 sessionId,
                 waitForInitialTimeOffsetAcknowledgement: sharedSubscription is null,
-                waitForRuntimeTimeOffsetAcknowledgement: runtimeTimeOffsetControl.WaitForAcknowledgement);
+                waitForRuntimeTimeOffsetAcknowledgement: runtimeTimeOffsetControl.WaitForAcknowledgement,
+                useFusionPlayProfile: useFusionPlayProfile);
             await SendRtspMessagesAsync(
                 stream,
                 session.Start(DateTimeOffset.UtcNow).OutboundMessages,
@@ -2285,29 +2314,6 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         }
     }
 
-    private static async Task<byte[]> ReadCommandFrameAsync(
-        NetworkStream stream,
-        CancellationToken cancellationToken)
-    {
-        var header = new byte[MiPlayProtocolConstants.CommandHeaderLength];
-        await stream.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
-        if (header[0] != MiPlayProtocolConstants.CommandFrameMagic)
-        {
-            throw new InvalidDataException("Unexpected MiPlay command-frame magic.");
-        }
-        var payloadLength = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(5, 4));
-        if (payloadLength > MiPlayCommandFrameCodec.MaximumPayloadLength)
-        {
-            throw new InvalidDataException("MiPlay command payload exceeds the safety limit.");
-        }
-        var frame = new byte[header.Length + checked((int)payloadLength)];
-        header.CopyTo(frame, 0);
-        await stream.ReadExactlyAsync(
-            frame.AsMemory(header.Length, checked((int)payloadLength)),
-            cancellationToken).ConfigureAwait(false);
-        return frame;
-    }
-
     private static async Task WriteAsync(
         Stream stream,
         ReadOnlyMemory<byte> bytes,
@@ -2481,7 +2487,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 AllowSynchronousContinuations = false,
             });
         private int receiverPaused;
+        private int explicitReceiverPauseRequested;
         public bool ReceiverPaused => Volatile.Read(ref receiverPaused) != 0;
+        public bool ExplicitReceiverPauseRequested => Volatile.Read(ref explicitReceiverPauseRequested) != 0;
 
         public async Task EnsureResumedAsync(CancellationToken cancellationToken)
         {
@@ -2529,6 +2537,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
 
         public void SetReceiverPaused(bool value) =>
             Volatile.Write(ref receiverPaused, value ? 1 : 0);
+
+        public void SetExplicitReceiverPauseRequested(bool value) =>
+            Volatile.Write(ref explicitReceiverPauseRequested, value ? 1 : 0);
     }
 
     private enum SourcePlaybackCommand

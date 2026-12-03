@@ -91,9 +91,10 @@ public static class MiPlayWfdSourceRtspMessages
         return MiPlayRtspWireMessageCodec.Encode("RTSP/1.0 200 OK", headers, []);
     }
 
-    public static byte[] EncodeCapabilityQuery(DateTimeOffset timestamp)
+    public static byte[] EncodeCapabilityQuery(DateTimeOffset timestamp, bool includeAudioCodecsV2 = false)
     {
-        var body = Encoding.ASCII.GetBytes(CapabilityQueryBody);
+        var body = Encoding.ASCII.GetBytes(CapabilityQueryBody +
+            (includeAudioCodecsV2 ? "wfd_audio_codecs_v2\r\n" : ""));
         return EncodeParametersRequest("GET_PARAMETER", 2, timestamp, body);
     }
 

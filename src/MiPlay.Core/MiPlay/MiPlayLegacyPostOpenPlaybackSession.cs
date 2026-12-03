@@ -19,11 +19,14 @@ public sealed record MiPlayLegacyPostOpenPlaybackTransition(
 /// Pure post-Open control state recovered from the rooted-phone capture. It
 /// emits the playing SetMediaInfo recovered from a clean receiver-selection
 /// capture, then waits for the receiver's first-audiopcm=1 and state=2
-/// notifications. Pause, Resume, and a special startup heartbeat are
+/// notifications. Verified encrypted receivers instead acknowledge Open and
+/// SetMediaInfo; their readiness does not claim decoded PCM was observed.
+/// Pause, Resume, and a special startup heartbeat are
 /// deliberately excluded: they were artifacts of user playback actions in an
 /// earlier capture, not part of automatic receiver selection.
 /// </summary>
-public sealed class MiPlayLegacyPostOpenPlaybackSession(MiPlaySetMediaInfoPayload mediaInfo)
+public sealed class MiPlayLegacyPostOpenPlaybackSession(MiPlaySetMediaInfoPayload mediaInfo,
+    bool useControlAcknowledgements = false)
 {
     public const ushort SetMediaInfoSequence = 15;
     public const ushort FirstPeriodicHeartbeatSequence = 16;
@@ -35,6 +38,7 @@ public sealed class MiPlayLegacyPostOpenPlaybackSession(MiPlaySetMediaInfoPayloa
     public int? ReceiverState { get; private set; }
     public bool FirstAudioPcmObserved { get; private set; }
     public int UnsupportedNotificationCount { get; private set; }
+    private bool openAcknowledged, mediaInfoAcknowledged;
 
     public MiPlayLegacyPostOpenPlaybackTransition Start()
     {
@@ -47,7 +51,9 @@ public sealed class MiPlayLegacyPostOpenPlaybackSession(MiPlaySetMediaInfoPayloa
         return Accept(
             [Write(MiPlayProtocolConstants.SetMediaInfoCommand, SetMediaInfoSequence, mediaInfoPayload)],
             null,
-            "Prepared SetMediaInfo without the user-triggered Pause; awaiting first-audiopcm=1.");
+            useControlAcknowledgements
+                ? "Prepared SetMediaInfo; awaiting Open and media-context acknowledgements."
+                : "Prepared SetMediaInfo without the user-triggered Pause; awaiting first-audiopcm=1.");
     }
 
     public MiPlayLegacyPostOpenPlaybackTransition ProcessInbound(ReadOnlySpan<byte> frameBytes)
@@ -82,7 +88,7 @@ public sealed class MiPlayLegacyPostOpenPlaybackSession(MiPlaySetMediaInfoPayloa
             {
                 ReceiverState = state;
             }
-            if (phase == MiPlayLegacyPostOpenPlaybackPhase.AwaitingReceiverPlaybackReadiness &&
+            if (!useControlAcknowledgements && phase == MiPlayLegacyPostOpenPlaybackPhase.AwaitingReceiverPlaybackReadiness &&
                 FirstAudioPcmObserved && ReceiverState == 2)
             {
                 phase = MiPlayLegacyPostOpenPlaybackPhase.Playing;
@@ -90,12 +96,31 @@ public sealed class MiPlayLegacyPostOpenPlaybackSession(MiPlaySetMediaInfoPayloa
             return Accept([], notify, $"Observed receiver notification {notify.Label}.");
         }
 
+        if (useControlAcknowledgements && frame.Command == MiPlayProtocolConstants.OpenDeviceAcknowledgementCommand)
+        {
+            if (openAcknowledged || frame.Sequence != MiPlayLegacyPlaybackControlSession.OpenSequence ||
+                frame.Payload.Length != 5 || frame.Payload.Any(value => value != 0))
+                return Stop("The encrypted receiver returned an invalid or duplicate Open acknowledgement.");
+            openAcknowledged = true;
+            UpdateAcknowledgedReadiness();
+            return Accept([], null, "Receiver accepted Open; this does not confirm audible playback.");
+        }
         if (IsOptionalEmptyAcknowledgement(frame))
         {
+            if (useControlAcknowledgements && mediaInfoAcknowledged)
+                return Stop("The encrypted receiver repeated its startup media-context acknowledgement.");
+            mediaInfoAcknowledged = true;
+            UpdateAcknowledgedReadiness();
             return Accept([], null, "Observed an optional same-sequence control acknowledgement.");
         }
 
         return Stop($"Unexpected post-Open command 0x{frame.Command:X4} sequence {frame.Sequence}.");
+    }
+
+    private void UpdateAcknowledgedReadiness()
+    {
+        if (useControlAcknowledgements && openAcknowledged && mediaInfoAcknowledged)
+            phase = MiPlayLegacyPostOpenPlaybackPhase.Playing;
     }
 
     private static bool IsOptionalEmptyAcknowledgement(MiPlayCommandFrame frame) =>

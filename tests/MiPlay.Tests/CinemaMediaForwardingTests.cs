@@ -88,6 +88,7 @@ public sealed class CinemaMediaForwardingTests
     {
         private readonly ICastSession native;
         private readonly TcpClient source, receiver;
+        private readonly MiPlayControlConnection control;
         private readonly CancellationTokenSource lifetime = new(TimeSpan.FromSeconds(15));
         private readonly Task loop;
         private NetworkStream Stream => receiver.GetStream();
@@ -103,8 +104,10 @@ public sealed class CinemaMediaForwardingTests
                 .GetValue(transmitter)!;
             var type = typeof(MiPlayLegacySystemAudioSessionRunner);
             object Nested(string name) => Activator.CreateInstance(type.GetNestedType(name, BindingFlags.NonPublic)!, true)!;
+            control = new(source.GetStream(), (IPEndPoint)source.Client.LocalEndPoint!,
+                (IPEndPoint)source.Client.RemoteEndPoint!);
             loop = (Task)type.GetMethod("RunRuntimeControlsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(runner, [source.GetStream(), Stopwatch.GetTimestamp() - 5 * Stopwatch.Frequency,
+                .Invoke(runner, [control, Stopwatch.GetTimestamp() - 5 * Stopwatch.Frequency,
                     Nested("ActiveVolumeControl"), Nested("ActiveSourcePlaybackControl"), new MiPlayRuntimeTimeOffsetControl(),
                     Nested("ActiveMediaTimeline"), lifetime.Token, true, (Action<string>)(_ => { }), null, null, null, null, null])!;
         }
@@ -176,7 +179,14 @@ public sealed class CinemaMediaForwardingTests
             lifetime.Cancel();
             try { await loop; }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-            finally { source.Dispose(); receiver.Dispose(); lifetime.Dispose(); await native.DisposeAsync(); }
+            finally
+            {
+                await control.DisposeAsync();
+                source.Dispose();
+                receiver.Dispose();
+                lifetime.Dispose();
+                await native.DisposeAsync();
+            }
         }
     }
 
