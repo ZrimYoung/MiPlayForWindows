@@ -3,19 +3,24 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:MiPlay.Windows">
   <StackPanel Spacing="8">
-    <TextBlock Text="{Binding Header, ElementName=EditorRoot}" />
-    <Grid ColumnSpacing="8">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="32" /><ColumnDefinition Width="*" /><ColumnDefinition Width="32" /><ColumnDefinition Width="78" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-      <Button x:Name="Earlier" Content="−" Tag="-10" Click="OnNudge" Width="32" MinWidth="0" Padding="0" VerticalAlignment="Center" AutomationProperties.Name="提前 10 毫秒" />
-      <local:PassiveWheelSlider x:Name="DelaySlider" Grid.Column="1" Minimum="0" Maximum="2000" StepFrequency="10" SmallChange="10" LargeChange="100"
-              ValueChanged="OnSliderChanged" VerticalAlignment="Center" MinWidth="40" AutomationProperties.Name="输出延迟滑条，每格 10 毫秒" />
-      <Button x:Name="Later" Grid.Column="2" Content="+" Tag="10" Click="OnNudge" Width="32" MinWidth="0" Padding="0" VerticalAlignment="Center" AutomationProperties.Name="延后 10 毫秒" />
-      <TextBox x:Name="DelayInput" Grid.Column="3" TextAlignment="Right" MaxLength="4" InputScope="Number"
-               GotFocus="OnInputFocused" LostFocus="OnInputLostFocus" KeyDown="OnInputKeyDown"
-               AutomationProperties.Name="输出延迟，毫秒，回车应用" />
-      <TextBlock Grid.Column="4" Text="ms" VerticalAlignment="Center" />
+    <Grid x:Name="EditorLayout" RowSpacing="8">
+      <Grid.ColumnDefinitions><ColumnDefinition x:Name="LabelColumn" Width="0" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+      <TextBlock x:Name="DelayLabel" Grid.ColumnSpan="2" Text="{Binding Header, ElementName=EditorRoot}" VerticalAlignment="Center" />
+      <Grid x:Name="DelayControls" Grid.Row="1" Grid.ColumnSpan="2" ColumnSpacing="8">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="32" /><ColumnDefinition Width="*" /><ColumnDefinition Width="32" /><ColumnDefinition Width="78" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+        <Button x:Name="Earlier" Content="−" Tag="-10" Click="OnNudge" Width="32" MinWidth="0" Padding="0" VerticalAlignment="Center" AutomationProperties.Name="提前 10 毫秒" />
+        <local:PassiveWheelSlider x:Name="DelaySlider" Grid.Column="1" Minimum="0" Maximum="2000" StepFrequency="10" SmallChange="10" LargeChange="100"
+                ValueChanged="OnSliderChanged" VerticalAlignment="Center" MinWidth="40" AutomationProperties.Name="输出延迟滑条，每格 10 毫秒" />
+        <Button x:Name="Later" Grid.Column="2" Content="+" Tag="10" Click="OnNudge" Width="32" MinWidth="0" Padding="0" VerticalAlignment="Center" AutomationProperties.Name="延后 10 毫秒" />
+        <TextBox x:Name="DelayInput" Grid.Column="3" TextAlignment="Right" MaxLength="4" InputScope="Number"
+                 GotFocus="OnInputFocused" LostFocus="OnInputLostFocus" KeyDown="OnInputKeyDown"
+                 AutomationProperties.Name="输出延迟，毫秒，回车应用"
+                 ToolTipService.ToolTip="输入 0–2000 ms 的整数，按回车或移出输入框应用。" />
+        <TextBlock Grid.Column="4" Text="ms" VerticalAlignment="Center" />
+      </Grid>
     </Grid>
-    <TextBlock x:Name="InputHint" Text="滑条每格 10 ms；输入可精确到 1 ms。回车或移出输入框应用，滚轮不改数值。"
-               TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+    <TextBlock x:Name="InputHint" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+               Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.LiveSetting="Polite" />
   </StackPanel>
 </UserControl>

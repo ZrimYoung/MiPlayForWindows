@@ -25,7 +25,8 @@
       </Grid>
       <local:NowPlayingCard x:Name="MediaCard" Grid.Row="1" />
       <ScrollViewer x:Name="QuickOutputsScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Spacing="12">
+        <!-- Keep device controls clear of the overlay scroll bar. -->
+        <StackPanel Spacing="12" Margin="0,0,16,0">
           <TextBlock x:Name="QuickPlaybackStatus" Text="{Binding Status}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
           <local:UnifiedOutputsControl x:Name="SharedOutputPicker" />
           <InfoBar IsOpen="{Binding HasError}" Message="{Binding Error}" Severity="Error" IsClosable="False" />
@@ -38,7 +39,9 @@
                    AutomationProperties.LiveSetting="Polite"
                    Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         <StackPanel Orientation="Horizontal" Spacing="8">
-          <Button Content="重新扫描" Command="{Binding RefreshCommand}" />
+          <Button Command="{Binding RefreshCommand}" MinWidth="36" Padding="8,5" AutomationProperties.Name="刷新设备" ToolTipService.ToolTip="刷新设备">
+            <FontIcon Glyph="&#xE72C;" FontSize="16" />
+          </Button>
           <Button x:Name="QuickApplyOutputsButton" Content="应用更改" Command="{Binding ApplyModeCommand}"
                   Visibility="{Binding HasPendingMode, Converter={StaticResource VisibleWhenTrue}}"
                   AutomationProperties.Name="应用待生效的投放配置" />

@@ -314,9 +314,9 @@ public sealed class UnifiedOutputRow : UnifiedObservable
     public string Key => descriptor.Key;
     public string Name => descriptor.Name;
     public string OptionsLabel => $"调整 {Name} 的音量、延迟与声道";
-    public string Detail => descriptor.StereoPair ? "立体声组合 · 左右声道" +
-        (descriptor.Detail.Length == 0 ? "" : "\n" + descriptor.Detail) : descriptor.Detail;
-    public bool HasDetail => descriptor.StereoPair || descriptor.Detail.Length != 0;
+    public string Detail => descriptor.Local ? "" : descriptor.Detail.Length != 0 ? descriptor.Detail :
+        descriptor.StereoPair ? "立体声组合" : "";
+    public bool HasDetail => Detail.Length != 0;
     public bool Local => descriptor.Local;
     public bool IsOnline => descriptor.Online;
     public bool IsSelected { get => selected; set => owner.Select(this, value); }
@@ -325,6 +325,7 @@ public sealed class UnifiedOutputRow : UnifiedObservable
     public string StateText => descriptor.Status.Length != 0 ? descriptor.Status :
         !IsOnline ? IsSelected ? "等待上线 · 已保留选择" : "离线 · 保留上次设置" :
         descriptor.Playing ? "正在播放" : IsSelected ? "已选择" : "在线";
+    public bool ShowState => !IsOnline || descriptor.Playing || descriptor.Status.Length != 0;
     public double Volume
     {
         get => volume;
@@ -334,6 +335,7 @@ public sealed class UnifiedOutputRow : UnifiedObservable
             var clamped = Math.Clamp((int)Math.Round(value), 0, 100);
             if (Set(ref volume, clamped))
             {
+                Notify(nameof(VolumeText));
                 Notify(nameof(OutputSummary));
                 owner.SetVolume(this, clamped);
             }
@@ -355,7 +357,8 @@ public sealed class UnifiedOutputRow : UnifiedObservable
         }
     }
     public string DelayText => $"{delay:0} ms";
-    public string OutputSummary => $"音量 {volume:0}% · 延迟 {DelayText}";
+    public string VolumeText => $"{volume:0}%";
+    public string OutputSummary => $"音量 {VolumeText} · 延迟 {DelayText}";
     public string ChannelSummary => channelSummary;
     public bool IsCinemaMode => owner.Mode == UnifiedPlaybackMode.Cinema;
     public bool CanEditChannels => IsCinemaMode && !owner.IsBusy;
@@ -376,12 +379,12 @@ public sealed class UnifiedOutputRow : UnifiedObservable
         if (!pendingVolume) volume = Math.Clamp(newVolume, 0, 100);
         if (!pendingDelay) delay = Math.Clamp(newDelay, 0, 2000);
         foreach (var name in new[] { nameof(Name), nameof(OptionsLabel), nameof(Detail), nameof(HasDetail),
-                     nameof(Local), nameof(IsOnline), nameof(IsSelected), nameof(Volume), nameof(Delay), nameof(DelayText), nameof(OutputSummary) }) Notify(name);
+                     nameof(Local), nameof(IsOnline), nameof(IsSelected), nameof(Volume), nameof(VolumeText), nameof(Delay), nameof(DelayText), nameof(OutputSummary) }) Notify(name);
     }
     internal void Refresh(string summary)
     {
         channelSummary = summary;
-        foreach (var name in new[] { nameof(CanSelect), nameof(CanAdjust), nameof(IsCinemaMode), nameof(CanEditChannels), nameof(StateText), nameof(ChannelSummary) }) Notify(name);
+        foreach (var name in new[] { nameof(CanSelect), nameof(CanAdjust), nameof(IsCinemaMode), nameof(CanEditChannels), nameof(StateText), nameof(ShowState), nameof(ChannelSummary) }) Notify(name);
         editChannelsCommand.Refresh();
     }
 }

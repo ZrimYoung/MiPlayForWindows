@@ -89,6 +89,8 @@ internal static class WindowsUiValidation
             modes.SelectedItem = modes.Items[0];
             Check(theaterEdit.Visibility == Visibility.Collapsed, "普通模式隐藏影院专用入口");
             await Until(() => Find<CheckBox>(picker).Any(box => ReferenceEquals(box.DataContext, pair)));
+            var idleState = Find<TextBlock>(picker).Single(text => text.Name == "OutputState" && ReferenceEquals(text.DataContext, single));
+            Check(idleState.Visibility == Visibility.Collapsed, "设备列表省略空闲设备的重复在线文案");
             var pairBox = Find<CheckBox>(picker).Single(box => ReferenceEquals(box.DataContext, pair));
             pairBox.IsChecked = true;
             Check(pair.IsSelected && Sessions.Count == 0 && !controller.Snapshot.TheaterActive, "真实复选框只保存选择，开始前不打开采集或连接音响");
@@ -124,6 +126,7 @@ internal static class WindowsUiValidation
             volume.Value = 41;
             await Until(() => initialSessions.All(session => session.ReceiverVolume == 41));
             var delay = Find<DelayEditor>(picker).Single(box => box.Name == "OutputDelay" && ReferenceEquals(box.DataContext, pair));
+            ValidateCompactOutput(pairOptions, delay, window.RootElement, "主窗口");
             delay.Value = 500;
             await Until(() => initialSessions.All(session => session.Delay == 500));
             var delayInput = (TextBox)delay.FindName("DelayInput");
@@ -153,11 +156,16 @@ internal static class WindowsUiValidation
             await outputs.RefreshAsync();
             Check(pair.Delay == 1151 && delay.Value == 1151 && delayInput.Text == "1151" && delaySlider.Value == 1150,
                 "手输1151毫秒保存后保留精度，滑块只显示最近一档而不反写取整");
-            var pairSummary = Find<TextBlock>(picker).Single(text => text.Name == "OutputSummary" && ReferenceEquals(text.DataContext, pair));
-            Check(pairSummary.Text.Contains("41%") && pairSummary.Text.Contains("1151 ms"),
+            var pairSummary = Find<StackPanel>(picker).Single(panel => panel.Name == "OutputSummary" && ReferenceEquals(panel.DataContext, pair));
+            var summaryLabels = Find<TextBlock>(pairSummary).Where(text => text.Name is "OutputVolumeValue" or "OutputDelayValue")
+                .Select(text => text.Text).ToArray();
+            Check(summaryLabels.SequenceEqual(new[] { "41%", "1151 ms" }) && Find<FontIcon>(pairSummary).Count() == 2,
                 "平铺设备行实时显示百分比音量和毫秒延迟");
             delayInput.Text = "2500";
             Check(!delay.CommitDraft() && delay.Value == 1151 && delayInput.Text == "1151", "无效延迟不写入，恢复已应用数值");
+            var hint = (TextBlock)delay.FindName("InputHint");
+            Check(hint.Visibility == Visibility.Visible && hint.Text.Contains("0–2000") && delay.CommitDraft() &&
+                hint.Visibility == Visibility.Collapsed, "紧凑延迟栏只在输入不合法时显示提示");
             Check(initialSessions.All(session => !session.Disposed), "音量和延迟在真实控件中实时调整，组合成员无需重连");
             single.IsSelected = true;
             await Until(() => !outputs.IsBusy && Sessions.Count == 3);
@@ -237,6 +245,10 @@ internal static class WindowsUiValidation
                 localSinks.Values.All(sink => sink.FirstBlock?.Channels.Count == 8) &&
                 audio.SyntheticCaptureCalls == ordinaryCaptureCalls && audio.CaptureCalls == 0,
                 "默认影院系统输入跟随所选播放端，以独立八声道原始PCM进入总线和本地输出，不经过立体声适配器");
+            var captureDetails = (TextBlock)editor.RootElement.FindName("CaptureDetails");
+            await Until(() => captureDetails.Text.Contains("采集断续 6"));
+            Check(captureDetails.Text.Contains("输入标记 1") && captureDetails.Text.Contains("缓冲丢包 2") &&
+                captureDetails.Text.Contains("采集重开 3"), "音源诊断区分输入断续标记、缓冲丢包和采集重开");
             await outputs.StartStopAsync();
             Check(localSinks.Values.All(sink => sink.Disposed), "影院原始多声道验证停止后释放全部合成本地输出");
             modes.SelectedItem = modes.Items[0];
@@ -321,7 +333,7 @@ internal static class WindowsUiValidation
         try
         {
             Check(!toggle.IsOn && processor.ExportState().Options is { StereoPresetDb: 0, MultichannelPresetDb: 6 },
-                "曲目响度默认关闭，首次立体声0dB、多声道6dB");
+                "曲目响度默认关闭，基础增益0dB，手选多声道预设6dB");
             processor.UpdateTrack(new("ui-track-loudness", "曲目响度测试", 0, 180, true));
             toggle.IsOn = true;
             kind.SelectedIndex = 2;
@@ -424,6 +436,7 @@ internal static class WindowsUiValidation
             quick.RootElement.UpdateLayout();
             await Until(() => details.Visibility == Visibility.Visible && details.ActualWidth > 0);
             var delay = Find<DelayEditor>(details).Single();
+            ValidateCompactOutput(options, delay, quick.RootElement, "托盘浮窗");
             Check(FitsWidth(options, quick.RootElement) && FitsWidth(delay, quick.RootElement) &&
                 FitsWidth((TextBox)delay.FindName("DelayInput"), quick.RootElement),
                 "托盘窄窗的设备详情和精确延迟输入完整显示");
@@ -446,6 +459,11 @@ internal static class WindowsUiValidation
                 scroll.MaxHeight = 96;
                 root.UpdateLayout();
                 await Until(() => scroll.ScrollableHeight > 0 && apply.ActualWidth > 0);
+                var picker = (FrameworkElement)root.FindName("SharedOutputPicker");
+                var bar = Find<ScrollBar>(scroll).Single(control => control.Orientation == Orientation.Vertical && control.ActualWidth > 0);
+                Check(Bounds(scroll, root).Right - Bounds(picker, root).Right >= 15 &&
+                    Bounds(bar, root).Left + 1 >= Bounds(picker, root).Right,
+                    $"{surface}滚动条位于设备列表的留白区，不覆盖设备操作");
                 var fixedBounds = Bounds(apply, root);
                 scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
                 await Until(() => scroll.VerticalOffset >= scroll.ScrollableHeight - 1);
@@ -480,6 +498,29 @@ internal static class WindowsUiValidation
 
     private static global::Windows.Foundation.Rect Bounds(FrameworkElement element, FrameworkElement root) =>
         element.TransformToVisual(root).TransformBounds(new(0, 0, element.ActualWidth, element.ActualHeight));
+
+    private static void ValidateCompactOutput(ToggleButton options, DelayEditor delay, FrameworkElement root, string surface)
+    {
+        var details = (FrameworkElement)VisualTreeHelper.GetParent(delay);
+        var label = Find<TextBlock>(details).Single(control => control.Name == "OutputVolumeLabel");
+        var volume = Find<Slider>(details).Single(control => control.Name == "OutputVolume");
+        var delayLabel = (TextBlock)delay.FindName("DelayLabel");
+        var delaySlider = (Slider)delay.FindName("DelaySlider");
+        var presenter = Find<ContentPresenter>(options).Single(control => control.Name == "ContentPresenter");
+        Check(OnSameRow(label, volume) && OnSameRow(delayLabel, delaySlider) && Math.Abs(Bounds(label, root).X - Bounds(delayLabel, root).X) < 1,
+            $"{surface}音量和延迟标签与各自滑条同一行，并沿左侧对齐");
+        Check(options.IsChecked == true && options.Content is FontIcon { Glyph: "\uE70E" } &&
+            presenter.Background is SolidColorBrush { Color.A: 0 } && ((TextBlock)delay.FindName("InputHint")).Visibility == Visibility.Collapsed,
+            $"{surface}展开箭头保持无底色，延迟的重复说明不占行");
+
+        bool OnSameRow(FrameworkElement first, FrameworkElement second)
+        {
+            var left = Bounds(first, root);
+            var right = Bounds(second, root);
+            return left.Width > 0 && right.Width > 0 && left.Right < right.Left &&
+                Math.Abs(left.Y + left.Height * .5 - right.Y - right.Height * .5) <= 2;
+        }
+    }
 
     private static bool FitsWidth(FrameworkElement element, FrameworkElement root)
     {
@@ -736,12 +777,15 @@ internal static class WindowsUiValidation
                 sample += block.FrameCount;
                 Interlocked.Increment(ref Blocks);
                 if (count++ % 10 == 0)
-                    notify?.Invoke(new(48_000, 32, 0x63F, layout, peaks, 0, 0, 0)
+                    notify?.Invoke(new(48_000, 32, 0x63F, layout, peaks, 6, 0, 0)
                     {
                         BusPeaks = peaks,
                         SourceChannelMask = 0,
                         LayoutAssumed = true,
                         IsLoopback = true,
+                        InputDiscontinuityFlags = 1,
+                        DroppedCaptureBlocks = 2,
+                        CaptureReopenAttempts = 3,
                     });
                 yield return block;
             }
