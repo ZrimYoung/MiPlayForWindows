@@ -10,6 +10,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
     private readonly string path;
     private readonly Func<bool> webpAvailable;
     private bool enabled = true, preserveOriginal = true, appleMusicHighResolution;
+    private bool qqLyricsEnabled, qqStrictLocalLyrics = true;
     private string artworkFormat = "JPEG";
     private int maxDimension = 1024, maxBytes = 256 * 1024, quality = 90;
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -32,6 +33,8 @@ public sealed class MediaPreferences : INotifyPropertyChanged
             quality = Math.Clamp(saved.Quality, 1, 100);
             preserveOriginal = saved.PreserveOriginal;
             appleMusicHighResolution = saved.AppleMusicHighResolution;
+            qqLyricsEnabled = saved.QqLyricsEnabled;
+            qqStrictLocalLyrics = saved.QqStrictLocalLyrics;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
     }
@@ -44,6 +47,8 @@ public sealed class MediaPreferences : INotifyPropertyChanged
     public int Quality { get => quality; set => Set(ref quality, Math.Clamp(value, 1, 100)); }
     public bool PreserveOriginal { get => preserveOriginal; set => Set(ref preserveOriginal, value); }
     public bool AppleMusicHighResolution { get => appleMusicHighResolution; set => Set(ref appleMusicHighResolution, value); }
+    public bool QqLyricsEnabled { get => qqLyricsEnabled; set => Set(ref qqLyricsEnabled, value); }
+    public bool QqStrictLocalLyrics { get => qqStrictLocalLyrics; set => Set(ref qqStrictLocalLyrics, value); }
     public string SaveStatus { get; private set; } = "";
     internal ArtworkOptions Artwork => new(artworkFormat, maxDimension, maxBytes, quality, preserveOriginal);
 
@@ -68,14 +73,15 @@ public sealed class MediaPreferences : INotifyPropertyChanged
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(temporary, JsonSerializer.Serialize(new Saved(enabled, artworkFormat, maxDimension, maxBytes, quality, preserveOriginal, appleMusicHighResolution)));
+            File.WriteAllText(temporary, JsonSerializer.Serialize(new Saved(enabled, artworkFormat, maxDimension, maxBytes, quality, preserveOriginal, appleMusicHighResolution, qqLyricsEnabled, qqStrictLocalLyrics)));
             File.Move(temporary, path, true); SaveStatus = "";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { SaveStatus = "媒体设置未能保存，请检查配置目录。"; }
         PropertyChanged?.Invoke(this, new(nameof(SaveStatus)));
     }
     private sealed record Saved(bool Enabled = true, string ArtworkFormat = "JPEG", int MaxDimension = 1024,
-        int MaxBytes = 256 * 1024, int Quality = 90, bool PreserveOriginal = true, bool AppleMusicHighResolution = false);
+        int MaxBytes = 256 * 1024, int Quality = 90, bool PreserveOriginal = true, bool AppleMusicHighResolution = false,
+        bool QqLyricsEnabled = false, bool QqStrictLocalLyrics = true);
 }
 
 internal sealed record ArtworkOptions(string Format, int MaxDimension, int MaxBytes, int Quality, bool PreserveOriginal);

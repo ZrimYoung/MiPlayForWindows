@@ -1,0 +1,21 @@
+MiPlay QQ lyric decoder third-party sources
+
+1. QqDesHelper.cs: adapted from WXRIW/Lyricify-Lyrics-Helper
+   https://github.com/WXRIW/Lyricify-Lyrics-Helper/blob/3fc579b029c24a1f54ebb2fd002ee3624c85c7e7/Lyricify.Lyrics.Helper/Decrypter/Qrc/DESHelper.cs
+   Upstream revision: 3fc579b029c24a1f54ebb2fd002ee3624c85c7e7
+   License: Apache-2.0; original license in Lyricify-LICENSE.txt.
+   Modifications: namespace and helper visibility only. The fixed QQ-format key is
+   a lyric-format constant, not a user credential or an audio decryption key.
+
+2. QqQmcMask in QqLyricsDecoder.cs: C# adaptation of the PC lyric-cache masking
+   routine from valenbine/LRC-GET src/qrc2lrc.js, revision
+   2cc0e67dcfc567a122ebb953ef696783a6760d17.
+   https://github.com/valenbine/LRC-GET/blob/2cc0e67dcfc567a122ebb953ef696783a6760d17/src/qrc2lrc.js
+   Copyright (c) 2026 valenbine; MIT license in LRC-GET-LICENSE.txt.
+   Modifications: C# port, bounded caller, iterative period-skip state.
+
+MiPlay's decoder wrapper, bounded zlib/UTF8 processing, timing validation,
+immutable model, offset handling and protocol conversion are project code.
+QQ's PC QMC wrapper is handled separately from its custom DES/zlib payload.
+Only the supported lyric formats are read; no account, audio or process-memory
+access is implemented by these files.

@@ -15,6 +15,9 @@ public partial class App
     internal AppearancePreferences Appearance => appearancePreferences!;
     internal NowPlayingViewModel NowPlaying => nowPlaying!;
     internal MediaPreferences MediaPreferences => mediaBridge!.Preferences;
+    internal Task<string> ConfirmQqLyricsReferenceAsync(string reference, CancellationToken token = default) =>
+        mediaBridge!.ConfirmQqLyricsReferenceAsync(reference, token);
+    internal string ForgetCurrentQqLyricsReference() => mediaBridge!.ForgetCurrentQqLyricsReference();
 
     private void InitializePresentation(DesktopController controller)
     {

@@ -1,6 +1,10 @@
 <UserControl x:Class="MiPlay.Windows.NowPlayingCard"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:MiPlay.Windows">
+  <UserControl.Resources>
+    <local:BooleanVisibilityConverter x:Key="LyricsVisibility" />
+  </UserControl.Resources>
   <Border Padding="16" CornerRadius="12" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
           BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
     <Grid ColumnSpacing="16" RowSpacing="8">
@@ -32,6 +36,7 @@
           <TextBlock Text="{Binding DurationLabel}" FontSize="11" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </Grid>
         <TextBlock Text="{Binding Status}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
+        <TextBlock Text="{Binding LyricsStatus}" Visibility="{Binding HasLyricsStatus, Converter={StaticResource LyricsVisibility}}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
       </StackPanel>
     </Grid>
   </Border>

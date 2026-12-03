@@ -31,6 +31,10 @@ public sealed partial class SettingsWindow
         ArtworkPreserveToggle.IsOn = MediaOptions.PreserveOriginal;
         AppleMusicHighResolutionToggle.IsOn = MediaOptions.AppleMusicHighResolution;
         MediaEnabledToggle.IsOn = MediaOptions.Enabled;
+        QqLyricsEnabledToggle.IsOn = MediaOptions.QqLyricsEnabled;
+        QqStrictLocalLyricsToggle.IsOn = MediaOptions.QqStrictLocalLyrics;
+        QqLyricsStatus.DataContext = QqLyricsAssociationActions.DataContext = application.NowPlaying;
+        QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
         ArtworkOutputSummary.DataContext = application.NowPlaying;
         ArtworkSourceStatus.DataContext = application.NowPlaying;
         UpdateArtworkFormatHint();
@@ -101,6 +105,44 @@ public sealed partial class SettingsWindow
     { if (double.IsFinite(args.NewValue)) MediaOptions.Quality = (int)args.NewValue; });
     private void OnArtworkPreserveChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.PreserveOriginal = ArtworkPreserveToggle.IsOn);
     private void OnAppleMusicHighResolutionChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.AppleMusicHighResolution = AppleMusicHighResolutionToggle.IsOn);
-    private void OnMediaEnabledChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.Enabled = MediaEnabledToggle.IsOn);
+    private void OnMediaEnabledChanged(object sender, RoutedEventArgs args) => SavePreference(() =>
+    {
+        MediaOptions.Enabled = MediaEnabledToggle.IsOn;
+        QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
+    });
+    private void OnQqLyricsEnabledChanged(object sender, RoutedEventArgs args) => SavePreference(() =>
+    {
+        MediaOptions.QqLyricsEnabled = QqLyricsEnabledToggle.IsOn;
+        QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
+    });
+    private void OnQqStrictLocalLyricsChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.QqStrictLocalLyrics = QqStrictLocalLyricsToggle.IsOn);
+
+    private async void OnQqAssociateSong(object sender, RoutedEventArgs args)
+    {
+        QqLyricsAssociationActions.IsEnabled = false;
+        try
+        {
+            QqLyricsAssociationNotice.Message = await application.ConfirmQqLyricsReferenceAsync(QqSongReference.Text);
+            QqLyricsAssociationNotice.Severity = InfoBarSeverity.Success;
+            QqSongReference.Text = "";
+        }
+        catch (Exception ex)
+        {
+            QqLyricsAssociationNotice.Message = ex is OperationCanceledException ? "查询已取消或超时，请重试。" : ex.Message;
+            QqLyricsAssociationNotice.Severity = InfoBarSeverity.Error;
+        }
+        finally { QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled; QqLyricsAssociationNotice.IsOpen = true; }
+    }
+
+    private void OnQqForgetSong(object sender, RoutedEventArgs args)
+    {
+        try
+        {
+            QqLyricsAssociationNotice.Message = application.ForgetCurrentQqLyricsReference();
+            QqLyricsAssociationNotice.Severity = InfoBarSeverity.Success;
+        }
+        catch (Exception ex) { QqLyricsAssociationNotice.Message = ex.Message; QqLyricsAssociationNotice.Severity = InfoBarSeverity.Error; }
+        QqLyricsAssociationNotice.IsOpen = true;
+    }
     private void OnResetArtwork(object sender, RoutedEventArgs args) => SavePreference(() => { MediaOptions.ResetArtwork(); InitializePreferences(); });
 }

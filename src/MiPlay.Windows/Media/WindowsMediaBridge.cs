@@ -5,6 +5,7 @@ using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 using Microsoft.UI.Dispatching;
 using MiPlay.Desktop.Services;
+using MiPlay.Windows.Media.Lyrics;
 using global::Windows.Media.Control;
 using Session = global::Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
 
@@ -14,7 +15,7 @@ namespace MiPlay.Windows.Media;
 /// Observes Windows' public GSMTC sessions. This service never opens an audio device,
 /// launches a player, or sends a playback command without an explicit UI action.
 /// </summary>
-public sealed class WindowsMediaBridge : IAsyncDisposable
+public sealed partial class WindowsMediaBridge : IAsyncDisposable
 {
     private readonly DesktopController controller;
     private readonly DispatcherQueue dispatcher;
@@ -22,6 +23,9 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
     private readonly SemaphoreSlim refresh = new(0, 1), commands = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private readonly AppleMusicArtworkEnhancer artworkEnhancer;
+    private readonly QqExactLyricsSource qqExactSource;
+    private readonly QqLyricsCoordinator qqLyrics;
+    private readonly QqLyricsBindingsStore qqBindings;
     private GlobalSystemMediaTransportControlsSessionManager? manager;
     private Session? session;
     private AudioSourceItem? captureSource;
@@ -58,6 +62,9 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         mediaEnabled = Preferences.Enabled;
         highResolutionEnabled = Preferences.AppleMusicHighResolution;
         artworkEnhancer = new(artworkResolver, () => Signal());
+        qqExactSource = new();
+        qqBindings = new(profileDirectory);
+        qqLyrics = new(new QqLyricsResolver(qqExactSource), () => Signal());
         ViewModel.SetExecutor(ExecuteAsync);
     }
 
@@ -87,6 +94,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             ordinaryMediaSuspended = value.SuppressOrdinaryMedia;
             captureSource = next; contentRevision++; bindingRevision++; commandStatus = "";
             artworkEnhancer.Reset();
+            qqLyrics.Reset();
             ClearCurrentLocked(ordinaryMediaSuspended ? "试听或同步测试期间暂停歌曲信息" : "正在读取所选音源的媒体信息…",
                 ordinaryMediaSuspended ? "" : next?.DisplayName ?? "");
         }
@@ -98,6 +106,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         {
             if (disposed) return;
             contentRevision++;
+            qqLyrics.Reset();
             var enhancementChanged = highResolutionEnabled != Preferences.AppleMusicHighResolution;
             if (enhancementChanged || !Preferences.Enabled)
             {
@@ -112,6 +121,8 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             else
             {
                 controller.UpdateMedia(null);
+                current = current with { Lyrics = "", LyricsStatus = "", LyricsSource = "", LyricsConfidence = "" };
+                Post(current);
                 if (enhancementChanged)
                 {
                     // Revoke the old enhanced display immediately. Keep the song
@@ -296,11 +307,13 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         GlobalSystemMediaTransportControlsSessionPlaybackInfo playback, PreparedArtwork? artwork)
     {
         var controls = playback.Controls;
+        var lyrics = ReadQqLyrics(item);
         return new(item, sourceName, position, playing, controls.IsPreviousEnabled,
             controls.IsPlayPauseToggleEnabled || (playing ? controls.IsPauseEnabled : controls.IsPlayEnabled),
             controls.IsNextEnabled, controls.IsPlaybackPositionEnabled, artwork?.Bytes,
             artwork is null ? "当前没有可用封面" : artwork.Summary + (artworkOrigin.Length == 0 ? "" : " · " + artworkOrigin),
-            commandStatus, busy, ArtworkSourceStatus: artworkSourceStatus);
+            commandStatus, busy, ArtworkSourceStatus: artworkSourceStatus,
+            Lyrics: lyrics.Lrc, LyricsStatus: lyrics.Status, LyricsSource: lyrics.Source, LyricsConfidence: lyrics.Confidence);
     }
 
     private void Publish(MediaPresentation value, double rate, long revision)
@@ -313,7 +326,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             current = value;
             var media = value.Track is { } item ? new MiPlayMediaSnapshot(item.Title, item.Artist, item.Album, Text(value.SourceName),
                 (int)Math.Clamp(item.DurationSeconds * 1000, 0, int.MaxValue), (long)Math.Clamp(value.Position * 1000, 0, int.MaxValue),
-                value.Playing, value.Artwork is null ? "" : Convert.ToBase64String(value.Artwork), rate) : null;
+                value.Playing, value.Artwork is null ? "" : Convert.ToBase64String(value.Artwork), rate, value.Lyrics) : null;
             controller.UpdateMedia(media);
             Post(value);
         }
@@ -347,6 +360,7 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         track = null; sourceArtwork = null; preparedArtwork = null; preparedOptions = null; preparedSource = null;
         failedEnhancedSource = null; failedEnhancedOptions = null;
         artworkOrigin = artworkSourceStatus = ""; artworkEnhancer.Reset();
+        qqLyrics.Reset();
     }
     private static string Text(string? text) => string.IsNullOrEmpty(text) ? "" : text[..Math.Min(512, text.Length)].Replace('\0', ' ');
     private static string SourceDisplayName(string id)
@@ -433,9 +447,9 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
         return target.TryChangePlaybackPositionAsync(Math.Clamp(requested.Ticks, minimum.Ticks, maximum.Ticks));
     }
 
-    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; artworkEnhancer.Reset(); } Signal(true); }
-    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; artworkEnhancer.Reset(); } Signal(true); }
-    private void OnMediaChanged(Session sender, MediaPropertiesChangedEventArgs args) { lock (stateGate) { contentRevision++; artworkEnhancer.Reset(); } Signal(true); }
+    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; artworkEnhancer.Reset(); InvalidateQqLyricsLocked(); } Signal(true); }
+    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args) { lock (stateGate) { contentRevision++; bindingRevision++; artworkEnhancer.Reset(); InvalidateQqLyricsLocked(); } Signal(true); }
+    private void OnMediaChanged(Session sender, MediaPropertiesChangedEventArgs args) { lock (stateGate) { contentRevision++; artworkEnhancer.Reset(); InvalidateQqLyricsLocked(); } Signal(true); }
     private void OnPlaybackChanged(Session sender, PlaybackInfoChangedEventArgs args) => Signal();
     private void OnTimelineChanged(Session sender, TimelinePropertiesChangedEventArgs args) => Signal();
     private void DetachSession()
@@ -463,6 +477,8 @@ public sealed class WindowsMediaBridge : IAsyncDisposable
             controller.UpdateMedia(null); lifetime.Cancel(); artworkEnhancer.Reset();
         }
         if (worker is not null) await worker.ConfigureAwait(false);
+        await qqLyrics.DisposeAsync().ConfigureAwait(false);
+        qqExactSource.Dispose();
         await artworkEnhancer.DisposeAsync().ConfigureAwait(false);
         await commands.WaitAsync().ConfigureAwait(false); commands.Release();
         lifetime.Dispose(); refresh.Dispose(); commands.Dispose();

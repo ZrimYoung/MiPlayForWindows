@@ -13,8 +13,11 @@ WebP extension. `NowPlayingViewModel.CreatePreview()` provides static
 test data without requesting real media access.
 
 Preferences live separately in `windows-media-preferences.json` under the existing
-profile directory. This file contains the enable switch and artwork settings only;
-titles, artwork, progress and other media content are never saved or logged.
+profile directory. This file contains enable switches, artwork settings and the QQ
+lyrics preferences; the production observer never saves or logs titles, artwork,
+progress or lyric bodies. Explicit QQ associations live in
+`windows-qq-lyrics-bindings.json` as hashed recording fingerprints plus QQ IDs,
+without titles or lyric bodies.
 Windows' built-in JPEG and PNG encoders and bundled libwebp are used. Prepare
 the pinned native dependency with `python scripts/prepare-desktop-webp-windows.py`
 before building from source; Windows packaging runs this automatically. WebP is
@@ -29,7 +32,48 @@ application is matched using its OS AppUserModelId or exact executable identifie
 an unavailable or unrecognized identity produces empty metadata rather than using
 an unrelated player. GSMTC identifies the source application, not a PID, so it does
 not prove which of several instances of the same application owns a session.
-No lyric lookup or title-based online search is performed.
+The optional QQ lyrics reader described below uses QQ's own cache or an explicitly
+confirmed QQ recording ID. No title-based online search is performed.
+
+QQ lyrics are experimental and default off, including after loading an older
+configuration. The separate strict-local option defaults on and applies only after
+the feature is enabled. It accepts only a native `QQMusic.exe` session with complete
+title, artist, album and duration, a matching filename, matching decoded metadata,
+a bounded timeline, and no conflicting candidate. The cache directory comes from
+QQ's own `WebkitCachePath.ini`; it is read-only and is not discovered by recursively
+scanning disks. A successful local match remains an experimental metadata-based
+association, not proof that Windows exposed QQ's current song ID.
+
+The user can instead confirm the current recording with a QQ share link, numeric
+song ID or songmid. Only bounded HTTPS QQ redirects and exact-ID QQ requests are
+allowed, without account cookies or credentials. Returned IDs and recording metadata
+are checked, and the live binding is rechecked before saving. This web interface is
+not a stable public SDK. A late reply or a different recording cannot overwrite the
+current song's lyrics.
+
+QQ PC QRC masking and custom DES/zlib are decoded in C#, with bounded input and
+decompressed output. Original line/word times are retained internally; the current
+transport sends complete line-synchronized LRC within the 16 KiB UTF-8 protocol
+limit. The QQ offset is applied once, and embedded quotes do not truncate the
+lyric payload. Translation/romanization is not automatically merged into the sent
+text. Native helper attribution, fixed revisions and Apache-2.0/MIT licenses are in
+`Lyrics/ThirdParty/NOTICE.txt` and its sibling license files and ship with Windows.
+
+Lyric reading uses one cancellable background task and one pending replacement.
+Missing results retry about every three seconds; successful results are rechecked
+about every thirty seconds. Cache indexes are reused and lyric decoding never runs
+on the audio capture/encoding thread. Track/source/binding changes or disabling
+revoke old text. A temporary same-recording I/O/network failure may retain already
+verified lyrics; identity, format, or candidate conflicts clear them. Lyric bodies
+remain in the sender's current memory and are not written to app preferences,
+diagnostics or automatic logs. QQ's existing cache files are not changed.
+
+See [Windows QQ lyrics](../../../docs/windows-qq-lyrics.md) for source restrictions,
+usage and the explicit live-probe boundaries. The current-player probe on
+2026-12-03 was strictly rejected, while the user's exact shared recording returned
+66 lines / 2771 UTF-8 bytes and passed the existing lyric protocol round trip.
+That source-only result was not the active playback snapshot and does not prove
+speaker display or scrolling synchronization.
 
 The optional Apple Music high-resolution switch defaults off, including when
 loading older preferences. It checks only the dedicated `artwork.sqlite` and
@@ -55,10 +99,12 @@ source. An enhanced-image encoding failure restores the system cover. Disabling
 the switch immediately withdraws the old enhanced preview. Downloaded pictures
 stay in bounded process memory; output still honors the chosen format/size limits.
 
-Cinema playback and synchronization reserve a separate audio input. While that
-reservation is active, the ordinary media card and forwarding are cleared and
-controls are revoked; ordinary player metadata cannot identify the cinema's raw
-recording endpoint. Observation resumes when ordinary playback becomes available.
+Normal standard and cinema playback share the selected Windows player's media
+information, including verified QQ lyrics. Audition and synchronization tests
+explicitly set `SuppressOrdinaryMedia`; only that reservation clears media and
+revokes playback controls. A raw recording/virtual endpoint does not itself identify
+which player supplied its audio, so media still follows the existing Windows
+session selection and capture-application isolation rules.
 
 Controls use the capabilities advertised by the player. Every explicit control
 request captures a source/session binding revision and recording token, rechecks
@@ -78,8 +124,11 @@ WinRT work and waits for commands and the observation worker.
 
 Validation: `tests/MiPlay.Windows.Media.Tests` uses source-isolation and stale-command
 state cases plus synthetic artwork encoded and decoded by the real Windows codecs.
-It does not read actual media, control a player or capture audio. Real-player
-compatibility remains a separate acceptance step.
+`tests/MiPlay.Windows.Lyrics.Tests` covers synthetic lyric formats, matching,
+asynchronous state and mocked exact-ID HTTP. These suites do not read actual media,
+control a player or capture audio. Explicit developer probes are separate from the
+unit/native-UI suites; real-player association and receiver lyric display remain
+separate acceptance steps.
 
 Official API references:
 

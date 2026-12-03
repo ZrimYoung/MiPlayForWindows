@@ -1,0 +1,243 @@
+using MiPlay.Windows.Media.Lyrics;
+
+namespace MiPlay.Windows.Lyrics.Tests;
+
+public sealed class QqLyricsCoordinatorTests
+{
+    private static readonly QqLyricsTrack Track = new("QQMusic.exe", "Song", "Singer", "Album", 200, "binding");
+    private static readonly QqLyricsLookupOptions Enabled = new(true, true);
+    private static QqLyricsSnapshot Good(string value) => new($"[00:01.000]{value}\n", "已确认", 1, Source: "QQ 本地缓存");
+
+    [Fact]
+    public async Task Latest_track_replaces_pending_work_and_late_results_cannot_restore_old_lyrics()
+    {
+        var fake = new HeldResolver();
+        var clock = new TestClock();
+        await using var service = new QqLyricsCoordinator(fake, () => { }, clock.Read);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        var second = Track with { Title = "Second", BindingKey = "second" };
+        var third = Track with { Title = "Third", BindingKey = "third" };
+        service.Request(second, Enabled);
+        var pending = service.Request(third, Enabled);
+        Assert.False(pending.HasLyrics);
+        Assert.True(pending.Pending);
+        Assert.True(fake[0].Token.IsCancellationRequested);
+        fake[0].Complete(Good("old"));
+        await fake.UntilCount(2);
+        Assert.Equal("Third", fake[1].Track.Title);
+        fake[1].Complete(Good("third"));
+        var result = await UntilSnapshot(service, third, value => value.HasLyrics);
+        Assert.Contains("third", result.Lrc);
+        Assert.DoesNotContain("old", result.Lrc);
+        Assert.Equal(1, fake.PeakActive);
+    }
+
+    [Fact]
+    public async Task Duration_or_source_binding_changes_clear_the_previous_recording_immediately()
+    {
+        var fake = new HeldResolver();
+        var clock = new TestClock();
+        await using var service = new QqLyricsCoordinator(fake, () => { }, clock.Read);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("first"));
+        await UntilSnapshot(service, Track, value => value.HasLyrics);
+        var otherRecording = Track with { DurationSeconds = 203, BindingKey = "another-process-birth" };
+        Assert.False(service.Request(otherRecording, Enabled).HasLyrics);
+        await fake.UntilCount(2);
+        fake[1].Complete(Good("other"));
+        Assert.Contains("other", (await UntilSnapshot(service, otherRecording, value => value.HasLyrics)).Lrc);
+    }
+
+    [Fact]
+    public async Task Changing_to_another_player_cancels_and_revokes_lyrics()
+    {
+        var fake = new HeldResolver();
+        var notifications = 0;
+        await using var service = new QqLyricsCoordinator(fake, () => Interlocked.Increment(ref notifications));
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        var cleared = service.Request(Track with { SourceId = "browser.exe" }, Enabled);
+        Assert.False(cleared.HasLyrics);
+        Assert.False(cleared.Pending);
+        Assert.True(fake[0].Token.IsCancellationRequested);
+        fake[0].Complete(Good("late"));
+        await Until(() => fake.Active == 0);
+        Assert.Equal(0, notifications);
+    }
+
+    [Fact]
+    public async Task Missing_cache_retries_after_three_seconds_and_same_key_can_recover()
+    {
+        var fake = new HeldResolver();
+        var clock = new TestClock();
+        await using var service = new QqLyricsCoordinator(fake, () => { }, clock.Read);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(new(Status: "尚未缓存"));
+        await UntilSnapshot(service, Track, value => !value.Pending && value.Status == "尚未缓存");
+        clock.Advance(2);
+        service.Request(Track, Enabled);
+        Assert.Equal(1, fake.Count);
+        clock.Advance(1);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(2);
+        fake[1].Complete(Good("now available"));
+        Assert.True((await UntilSnapshot(service, Track, value => value.HasLyrics)).HasLyrics);
+    }
+
+    [Fact]
+    public async Task Recheck_keeps_verified_body_while_pending_but_conflict_revokes_it()
+    {
+        var fake = new HeldResolver();
+        var clock = new TestClock();
+        await using var service = new QqLyricsCoordinator(fake, () => { }, clock.Read);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("verified"));
+        await UntilSnapshot(service, Track, value => value.HasLyrics);
+        clock.Advance(30);
+        var rechecking = service.Request(Track, Enabled);
+        Assert.True(rechecking.HasLyrics);
+        Assert.True(rechecking.Pending);
+        await fake.UntilCount(2);
+        fake[1].Complete(new(Status: "候选内容冲突"));
+        var conflict = await UntilSnapshot(service, Track, value => !value.Pending);
+        Assert.False(conflict.HasLyrics);
+        Assert.Equal("候选内容冲突", conflict.Status);
+    }
+
+    [Fact]
+    public async Task Explicit_transient_failure_retains_the_same_verified_body_and_retries_soon()
+    {
+        var fake = new HeldResolver();
+        var clock = new TestClock();
+        await using var service = new QqLyricsCoordinator(fake, () => { }, clock.Read);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("verified"));
+        await UntilSnapshot(service, Track, value => value.HasLyrics);
+        clock.Advance(30);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(2);
+        fake[1].Complete(new(Status: "缓存更新中", RetainExistingOnMiss: true));
+        var retained = await UntilSnapshot(service, Track, value => !value.Pending);
+        Assert.True(retained.HasLyrics);
+        Assert.Contains("verified", retained.Lrc);
+        clock.Advance(3);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(3);
+        fake[2].Complete(new(Status: "已删除"));
+        Assert.False((await UntilSnapshot(service, Track, value => !value.Pending)).HasLyrics);
+    }
+
+    [Fact]
+    public async Task Invalid_data_exception_does_not_inherit_transient_IO_retention()
+    {
+        var fake = new HeldResolver();
+        var clock = new TestClock();
+        await using var service = new QqLyricsCoordinator(fake, () => { }, clock.Read);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("verified"));
+        await UntilSnapshot(service, Track, value => value.HasLyrics);
+        clock.Advance(30);
+        service.Request(Track, Enabled);
+        await fake.UntilCount(2);
+        fake[1].Fail(new InvalidDataException());
+        Assert.False((await UntilSnapshot(service, Track, value => !value.Pending)).HasLyrics);
+    }
+
+    [Fact]
+    public async Task Disable_and_new_confirmed_identity_clear_lyrics_without_waiting_for_a_lookup()
+    {
+        var fake = new HeldResolver();
+        await using var service = new QqLyricsCoordinator(fake, () => { });
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("verified"));
+        await UntilSnapshot(service, Track, value => value.HasLyrics);
+        var confirmed = Enabled with { ConfirmedSong = new("123", "00123456789ABC", "Song", "Singer", "Album", 200) };
+        Assert.False(service.Request(Track, confirmed).HasLyrics);
+        await fake.UntilCount(2);
+        Assert.False(service.Request(Track, Enabled with { Enabled = false }).HasLyrics);
+        fake[1].Complete(Good("late"));
+        await Until(() => fake.Active == 0);
+        Assert.False(service.Request(Track, Enabled with { Enabled = false }).HasLyrics);
+    }
+
+    [Fact]
+    public async Task Oversized_or_unstructured_returned_lyrics_are_not_published()
+    {
+        var fake = new HeldResolver();
+        await using var service = new QqLyricsCoordinator(fake, () => { });
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(new(new string('x', 16 * 1024 + 1), "unbounded", 1));
+        Assert.False((await UntilSnapshot(service, Track, value => !value.Pending)).HasLyrics);
+    }
+
+    [Fact]
+    public async Task Reset_discards_late_completion_and_dispose_never_notifies_after_shutdown()
+    {
+        var fake = new HeldResolver();
+        var notices = 0;
+        var service = new QqLyricsCoordinator(fake, () => Interlocked.Increment(ref notices));
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        service.Reset();
+        var shutdown = service.DisposeAsync().AsTask();
+        fake[0].Complete(Good("late"));
+        await shutdown;
+        Assert.Equal(0, notices);
+        Assert.False(service.Request(Track, Enabled).HasLyrics);
+    }
+
+    private static async Task<QqLyricsSnapshot> UntilSnapshot(QqLyricsCoordinator service, QqLyricsTrack track,
+        Func<QqLyricsSnapshot, bool> condition)
+    {
+        QqLyricsSnapshot? current = null;
+        await Until(() => condition(current = service.Request(track, Enabled)));
+        return current!;
+    }
+    private static async Task Until(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        while (!condition()) await Task.Delay(5, timeout.Token);
+    }
+    private sealed class TestClock
+    {
+        private long ticks = new DateTimeOffset(2026, 12, 3, 0, 0, 0, TimeSpan.Zero).Ticks;
+        public DateTimeOffset Read() => new(Interlocked.Read(ref ticks), TimeSpan.Zero);
+        public void Advance(int seconds) => Interlocked.Add(ref ticks, TimeSpan.FromSeconds(seconds).Ticks);
+    }
+    private sealed class HeldResolver : IQqLyricsResolver
+    {
+        private readonly List<Call> calls = [];
+        private int active, peak;
+        public int Count { get { lock (calls) return calls.Count; } }
+        public int Active => Volatile.Read(ref active);
+        public int PeakActive => Volatile.Read(ref peak);
+        public Call this[int index] { get { lock (calls) return calls[index]; } }
+        public Task UntilCount(int count) => Until(() => Count >= count);
+        public async Task<QqLyricsSnapshot> ResolveAsync(QqLyricsTrack track, QqLyricsLookupOptions options, CancellationToken token)
+        {
+            var call = new Call(track, token);
+            var current = Interlocked.Increment(ref active);
+            var previous = Volatile.Read(ref peak);
+            while (current > previous && Interlocked.CompareExchange(ref peak, current, previous) != previous) previous = Volatile.Read(ref peak);
+            lock (calls) calls.Add(call);
+            try { return await call.Completion.Task; }
+            finally { Interlocked.Decrement(ref active); }
+        }
+    }
+    private sealed class Call(QqLyricsTrack track, CancellationToken token)
+    {
+        public QqLyricsTrack Track { get; } = track;
+        public CancellationToken Token { get; } = token;
+        public TaskCompletionSource<QqLyricsSnapshot> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Complete(QqLyricsSnapshot result) => Completion.SetResult(result);
+        public void Fail(Exception error) => Completion.SetException(error);
+    }
+}

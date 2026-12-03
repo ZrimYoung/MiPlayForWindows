@@ -11,7 +11,8 @@ internal enum MediaAction { Previous, PlayPause, Next, Seek }
 internal sealed record MediaPresentation(MediaTrack? Track = null, string SourceName = "", double Position = 0,
     bool Playing = false, bool Previous = false, bool PlayPause = false, bool Next = false, bool Seek = false,
     byte[]? Artwork = null, string ArtworkSummary = "当前没有封面", string Status = "正在读取系统媒体信息…", bool Busy = false,
-    string CommandToken = "", string ArtworkSourceStatus = "");
+    string CommandToken = "", string ArtworkSourceStatus = "", string Lyrics = "", string LyricsStatus = "",
+    string LyricsSource = "", string LyricsConfidence = "");
 
 /// <summary>UI state shared by the main window and tray; playback state always comes from Windows.</summary>
 public sealed class NowPlayingViewModel : ObservableModel
@@ -49,6 +50,12 @@ public sealed class NowPlayingViewModel : ObservableModel
     public string Status => state.Status;
     public string ArtworkSummary => state.ArtworkSummary;
     public string ArtworkSourceStatus => state.ArtworkSourceStatus;
+    public string LyricsStatus => state.LyricsStatus;
+    public string LyricsSource => state.LyricsSource;
+    public string LyricsConfidence => state.LyricsConfidence;
+    public bool HasLyricsStatus => state.LyricsStatus.Length != 0;
+    public bool HasLyrics => state.Lyrics.Length != 0;
+    public bool CanAssociateQqLyrics => state.Track?.SourceId.Equals("QQMusic.exe", StringComparison.OrdinalIgnoreCase) == true;
     public ImageSource? Artwork => artwork;
     public byte[]? ArtworkBytes => artworkBytes;
     public bool CanPrevious => HasMedia && !state.Busy && state.Previous;
@@ -67,7 +74,9 @@ public sealed class NowPlayingViewModel : ObservableModel
         state = value;
         foreach (var property in new[] { nameof(Title), nameof(Artist), nameof(Album), nameof(SourceName), nameof(Subtitle), nameof(TrackIdentity),
             nameof(HasMedia), nameof(IsPlaying), nameof(PlayPauseLabel), nameof(PlayPauseGlyph), nameof(PositionSeconds), nameof(DurationSeconds),
-            nameof(PositionLabel), nameof(DurationLabel), nameof(Status), nameof(ArtworkSummary), nameof(ArtworkSourceStatus), nameof(CanPrevious), nameof(CanPlayPause), nameof(CanNext), nameof(CanSeek) }) Notify(property);
+            nameof(PositionLabel), nameof(DurationLabel), nameof(Status), nameof(ArtworkSummary), nameof(ArtworkSourceStatus),
+            nameof(LyricsStatus), nameof(LyricsSource), nameof(LyricsConfidence), nameof(HasLyricsStatus), nameof(HasLyrics), nameof(CanAssociateQqLyrics),
+            nameof(CanPrevious), nameof(CanPlayPause), nameof(CanNext), nameof(CanSeek) }) Notify(property);
         previous.Refresh(); playPause.Refresh(); next.Refresh();
         if (ReferenceEquals(encodedArtworkBytes, value.Artwork)) return;
         encodedArtworkBytes = value.Artwork;

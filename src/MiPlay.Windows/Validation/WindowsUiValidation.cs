@@ -760,6 +760,7 @@ internal static class WindowsUiValidation
         Check(Find<Button>((FrameworkElement)settings.RootElement.FindName("RoutingPage")).Any(button => button.Content is "打开影院声道设置"),
             "声道设置引导回统一设备列表，不再有普通与影院两套分配");
         await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-routing.png"));
+        await ValidateQqLyricsControlsAsync(settings, media.ViewModel!, report);
         settings.Close();
         var reopened = window.OpenSettings();
         await Until(() => reopened.RootElement.IsLoaded);
@@ -791,6 +792,35 @@ internal static class WindowsUiValidation
         await Task.Delay(250);
         window.RootElement.UpdateLayout();
         await SaveImageAsync(window.RootElement, Path.ChangeExtension(report, ".png"));
+    }
+
+    private static async Task ValidateQqLyricsControlsAsync(SettingsWindow settings, MiPlay.Windows.Media.NowPlayingViewModel model, string report)
+    {
+        settings.SelectCategory("Media");
+        var enabled = (ToggleSwitch)settings.RootElement.FindName("QqLyricsEnabledToggle");
+        var strict = (ToggleSwitch)settings.RootElement.FindName("QqStrictLocalLyricsToggle");
+        Check(!enabled.IsOn && strict.IsOn, "QQ 歌词实验默认关闭，开启后默认使用严格本地匹配");
+        enabled.IsOn = true;
+        strict.IsOn = false;
+        var saved = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
+        Check(saved.QqLyricsEnabled && !saved.QqStrictLocalLyrics && saved.AppleMusicHighResolution,
+            "QQ 歌词与严格匹配开关分别保存，不覆盖 Apple Music 封面设置");
+        strict.IsOn = true;
+        var previous = model.Snapshot;
+        model.Apply(new(new("QQMusic.exe", "合成歌曲", "合成歌手", "合成专辑", 120), "QQ 音乐", 10, true,
+            Lyrics: "[00:00.00]synthetic", LyricsStatus: "已读取 1 行 · 严格本地匹配（实验）", LyricsSource: "QQ 本地缓存", LyricsConfidence: "StrictLocal"));
+        await Task.Delay(80);
+        var status = (TextBlock)settings.RootElement.FindName("QqLyricsStatus");
+        var associate = (Button)settings.RootElement.FindName("QqAssociateSong");
+        Check(status.Text.Contains("严格本地匹配") && model.HasLyrics && associate.IsEnabled,
+            "真实设置窗口显示歌词来源状态，QQ 来源提供关联入口");
+        await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-qq-lyrics.png"));
+        model.Apply(previous);
+        await Task.Delay(50);
+        Check(!associate.IsEnabled && !model.HasLyrics, "切到其他播放器后禁用 QQ 关联并清除显示的歌词状态");
+        enabled.IsOn = false;
+        Check(!new MiPlay.Windows.Media.MediaPreferences(profileDirectory!).QqLyricsEnabled,
+            "关闭歌词实验开关立即保存，原生界面验证不请求真实缓存或 QQ 网络接口");
     }
 
     private static async Task ValidateWebpPreviewAsync(MiPlay.Windows.Media.NowPlayingViewModel model)
