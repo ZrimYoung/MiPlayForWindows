@@ -101,26 +101,104 @@ public sealed class TheaterRawEndpointTests
     { public void Dispose() => dispose(); }
 
     [Fact]
-    public async Task CanceledStartDoesNotAcquireRouteAndAnExternalRouteChangeStopsTheCapture()
+    public async Task CanceledStartDoesNotAcquireVirtualRoute()
     {
-        var acquired = 0; var restored = 0; var current = true;
+        var acquired = 0;
         async IAsyncEnumerable<TheaterAudioBlock> Source()
         {
-            yield return new(0, TheaterAudioBlock.Surround71Layout, new float[8]);
             await Task.Yield();
-            current = false;
-            yield return new(1, TheaterAudioBlock.Surround71Layout, new float[8]);
+            yield return new(0, TheaterAudioBlock.Surround71Layout, new float[8]);
         }
-        IDisposable Acquire() { acquired++; return new WindowsDefaultRouteLease(null, () => current, () => restored++); }
         using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
-        await using (var canceled = WindowsTheaterCapture.ReadWithRouteLeaseAsync(Source(), Acquire, cancellation.Token).GetAsyncEnumerator())
+        await using (var canceled = WindowsTheaterCapture.ReadWithRouteLeaseAsync(Source(),
+            () => { acquired++; return new Lease(() => { }); }, cancellation.Token).GetAsyncEnumerator())
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await canceled.MoveNextAsync());
         Assert.Equal(0, acquired);
-        await using (var running = WindowsTheaterCapture.ReadWithRouteLeaseAsync(Source(), Acquire).GetAsyncEnumerator())
+    }
+
+    [Fact]
+    public async Task SlowRouteProbeDoesNotBlockPcmAndExternalChangeCancelsThePendingRead()
+    {
+        var samples = System.Threading.Channels.Channel.CreateUnbounded<TheaterAudioBlock>();
+        var clock = new ProbeTimeProvider();
+        var probeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sourceWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var finishProbe = new ManualResetEventSlim();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var released = 0;
+        var probes = 0;
+        var lease = new WindowsDefaultRouteLease(null, () =>
         {
-            Assert.True(await running.MoveNextAsync());
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await running.MoveNextAsync());
+            Interlocked.Increment(ref probes);
+            probeEntered.TrySetResult();
+            finishProbe.Wait(timeout.Token);
+            return false;
+        }, () => Interlocked.Increment(ref released));
+
+        async IAsyncEnumerable<TheaterAudioBlock> Source([EnumeratorCancellation] CancellationToken token = default)
+        {
+            for (var i = 0; ; i++)
+            {
+                if (i == 3) sourceWaiting.TrySetResult();
+                yield return await samples.Reader.ReadAsync(token);
+            }
         }
-        Assert.Equal(1, acquired); Assert.Equal(1, restored);
+
+        await using (var reader = WindowsTheaterCapture.ReadWithRouteLeaseAsync(Source(), () => lease,
+            timeout.Token, timeProvider: clock).GetAsyncEnumerator())
+        {
+            Task? pulse = null;
+            try
+            {
+                samples.Writer.TryWrite(new(0, TheaterAudioBlock.Surround71Layout, new float[8]));
+                Assert.True(await reader.MoveNextAsync());
+                Assert.Equal(0, Volatile.Read(ref probes));
+
+                pulse = Task.Run(() => clock.PulseAsync(timeout.Token));
+                await probeEntered.Task.WaitAsync(timeout.Token);
+                for (var i = 1; i <= 2; i++)
+                {
+                    samples.Writer.TryWrite(new(i, TheaterAudioBlock.Surround71Layout, new float[8]));
+                    Assert.True(await reader.MoveNextAsync());
+                    Assert.Equal(i, reader.Current.FirstSample);
+                }
+
+                var pending = reader.MoveNextAsync().AsTask();
+                await sourceWaiting.Task.WaitAsync(timeout.Token);
+                Assert.False(pending.IsCompleted);
+                finishProbe.Set();
+                await Assert.ThrowsAsync<InvalidOperationException>(() => pending);
+            }
+            finally
+            {
+                finishProbe.Set();
+                if (pulse is not null) await pulse;
+            }
+        }
+        Assert.Equal(1, Volatile.Read(ref probes));
+        Assert.Equal(1, Volatile.Read(ref released));
+    }
+
+    private sealed class ProbeTimeProvider : TimeProvider
+    {
+        private readonly TaskCompletionSource<ProbeTimer> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ProbeTimer(callback, state);
+            created.SetResult(timer);
+            return timer;
+        }
+
+        internal async Task PulseAsync(CancellationToken token) => (await created.Task.WaitAsync(token)).Pulse();
+
+        private sealed class ProbeTimer(TimerCallback callback, object? state) : ITimer
+        {
+            private bool disposed;
+            internal void Pulse() { if (!Volatile.Read(ref disposed)) callback(state); }
+            public bool Change(TimeSpan dueTime, TimeSpan period) => !Volatile.Read(ref disposed);
+            public void Dispose() => Volatile.Write(ref disposed, true);
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
 }

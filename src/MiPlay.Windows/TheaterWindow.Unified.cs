@@ -272,8 +272,14 @@ public sealed partial class TheaterWindow
 
     private IReadOnlyList<TheaterStereoMix> PreparedUnifiedMixes(IReadOnlyList<OutputChoice> choices)
     {
-        var defaultMix = UnifiedDefaultMix();
-        var mixes = new List<TheaterStereoMix> { defaultMix, PairMix(defaultMix, false), PairMix(defaultMix, true) };
+        var mixes = new List<TheaterStereoMix>();
+        // A live scene already reserves both modes for every selected output. Additional
+        // default variants would start encoders that even the active broadcast waits for.
+        if (unifiedScene is null)
+        {
+            var defaultMix = TheaterStereoMix.DefaultStereo;
+            mixes.AddRange([defaultMix, PairMix(defaultMix, false), PairMix(defaultMix, true)]);
+        }
         foreach (var choice in choices)
         {
             var mix = ResolveUnifiedMix(choice.Key!);
