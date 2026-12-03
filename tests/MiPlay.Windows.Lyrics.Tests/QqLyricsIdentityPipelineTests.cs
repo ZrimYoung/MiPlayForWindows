@@ -189,6 +189,53 @@ public sealed class QqLyricsIdentityPipelineTests
         Assert.Equal(0, searches);
     }
 
+    [Fact]
+    public async Task Native_artist_slash_spacing_matches_SMTC_and_remains_the_same_identity_across_network_rechecks()
+    {
+        using var files = new Files();
+        var track = Track with { Artist = "ArtistA / ArtistB" };
+        var api = Song(artist: "ArtistA/ArtistB");
+        var variants = new[] { "ArtistA/ArtistB", "ArtistA /ArtistB", "ArtistA/ ArtistB" };
+        var native = new Native((_, count) => new(NativeIdentity() with { Artist = variants[count - 1] }));
+        var lyricCalls = 0;
+        var resolver = files.Resolver(reference: (_, _) => Task.FromResult(api), lyrics: (actual, song, _) =>
+        {
+            lyricCalls++;
+            Assert.Equal(track, actual);
+            Assert.Equal(api, song);
+            return Task.FromResult(Lyrics("verified native duet"));
+        }, native: native);
+        var result = await resolver.ResolveAsync(track, files.Options with { ReadCurrentSongId = true, SearchQqOnline = false }, default);
+        Assert.True(result.HasLyrics);
+        Assert.Equal("[00:01.000]verified native duet\n", result.Lrc);
+        Assert.Contains("当前歌曲编号", result.Source);
+        Assert.False(result.RevokeExisting);
+        Assert.Equal(3, native.Calls);
+        Assert.Equal(1, lyricCalls);
+    }
+
+    [Theory]
+    [InlineData("ArtistB/ArtistA")]
+    [InlineData("ArtistA & ArtistB")]
+    [InlineData("ArtistA feat. ArtistB")]
+    [InlineData("ArtistA (Live)/ArtistB")]
+    [InlineData("ArtistA/AnotherArtist")]
+    public async Task Real_native_artist_differences_still_revoke_instead_of_becoming_a_spacing_alias(string changedArtist)
+    {
+        using var files = new Files();
+        var track = Track with { Artist = "ArtistA / ArtistB" };
+        var api = Song(artist: "ArtistA/ArtistB");
+        var native = new Native((_, count) => new(NativeIdentity() with { Artist = count == 1 ? api.Artist : changedArtist }));
+        var lyricCalls = 0;
+        var resolver = files.Resolver(reference: (_, _) => Task.FromResult(api),
+            lyrics: (_, _, _) => { lyricCalls++; return Task.FromResult(Lyrics("must not fetch")); }, native: native);
+        var result = await resolver.ResolveAsync(track, files.Options with { ReadCurrentSongId = true, SearchQqOnline = false }, default);
+        Assert.False(result.HasLyrics);
+        Assert.True(result.RevokeExisting);
+        Assert.False(result.RetainExistingOnMiss);
+        Assert.Equal(0, lyricCalls);
+    }
+
     [Theory]
     [InlineData("unknown")]
     [InlineData("becomes known")]

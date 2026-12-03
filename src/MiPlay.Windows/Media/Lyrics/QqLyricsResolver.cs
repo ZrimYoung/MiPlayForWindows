@@ -260,13 +260,13 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         QqExactLyricsSource.MatchesTrack(new("QQMusic.exe", song.Title, song.Artist, song.Album, song.DurationSeconds, ""), song);
     private static bool NativeMatchesTrack(QqLyricsTrack track, QqCurrentSongIdentity identity) =>
         identity.ProcessId > 0 && identity.ProcessStartUtcTicks > 0 && IsSongKey(identity.SongId) &&
-        Same(track.Title, identity.Title) && Same(track.Artist, identity.Artist) && Same(track.Album, identity.Album) &&
+        Same(track.Title, identity.Title) && SameNativeArtist(track.Artist, identity.Artist) && Same(track.Album, identity.Album) &&
         double.IsFinite(identity.DurationSeconds) && identity.DurationSeconds is >= 0 and <= 86400 &&
         track.DurationSeconds > 0 && (identity.DurationSeconds == 0 || Math.Abs(track.DurationSeconds - identity.DurationSeconds) <= 1.05);
     private static bool SameNativeIdentity(QqLyricsTrack track, QqCurrentSongIdentity expected, QqCurrentSongIdentity? actual) => actual is not null &&
         NativeMatchesTrack(track, actual) &&
         expected.SongId == actual.SongId && expected.ProcessId == actual.ProcessId && expected.ProcessStartUtcTicks == actual.ProcessStartUtcTicks &&
-        Same(expected.Title, actual.Title) && Same(expected.Artist, actual.Artist) && Same(expected.Album, actual.Album) &&
+        Same(expected.Title, actual.Title) && SameNativeArtist(expected.Artist, actual.Artist) && Same(expected.Album, actual.Album) &&
         // QQ reports 0 while ended/paused. Unknown-to-known timing alone is not a new identity;
         // any known duration must still match SMTC, and the API independently verifies its duration.
         (expected.DurationSeconds == 0 || actual.DurationSeconds == 0 || Math.Abs(expected.DurationSeconds - actual.DurationSeconds) <= 0.001);
@@ -513,6 +513,10 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         Same(track.Title, lyrics.Title) && Same(track.Artist, lyrics.Artist) && Same(track.Album, lyrics.Album);
     private static bool Same(string expected, string? value) => !string.IsNullOrWhiteSpace(value) &&
         string.Equals(Normalize(expected), Normalize(value), StringComparison.OrdinalIgnoreCase);
+    private static bool SameNativeArtist(string expected, string? value) =>
+        !string.IsNullOrWhiteSpace(expected) && !string.IsNullOrWhiteSpace(value) && string.Equals(
+            string.Join('/', Normalize(expected).Split('/').Select(part => part.Trim())),
+            string.Join('/', Normalize(value).Split('/').Select(part => part.Trim())), StringComparison.OrdinalIgnoreCase);
     private static bool ValidTimeline(QqLyricsTrack track, QqDecodedLyrics lyrics) => ValidAbsoluteTimeline(lyrics) &&
         lyrics.LastTimestampMilliseconds <= track.DurationSeconds * 1000 + 1100;
     private static bool ValidAbsoluteTimeline(QqDecodedLyrics lyrics) => lyrics.LineCount > 0 &&
