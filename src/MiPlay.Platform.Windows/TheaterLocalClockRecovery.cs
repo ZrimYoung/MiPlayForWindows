@@ -13,14 +13,15 @@ internal sealed class TheaterLocalClockRecovery
     private const double MaximumStepPpm = 5;
     private const double DeadbandFrames = 24; // Half a millisecond at 48 kHz.
     private const double ReferenceDeadbandFrames = 48;
-    private const int LowWaterGuardFrames = TheaterAudioBlock.SampleRate / 40;
+    private const int LowWaterGuardFrames = TheaterAudioBlock.SampleRate * 60 / 1000;
+    private const int LowWaterReleaseFrames = TheaterAudioBlock.SampleRate / 50;
     private const int HighWaterGuardFrames = TheaterAudioBlock.SampleRate / 10;
     private int windowFrames;
     private int lowWater = int.MaxValue;
     private double? target;
     private double integralPpm;
     private double referenceIntegralPpm;
-    private bool bufferGuard;
+    private QueueGuard bufferGuard;
 
     internal double CorrectionPpm { get; private set; }
     internal double ReadRate => 1 + CorrectionPpm / 1_000_000;
@@ -37,22 +38,14 @@ internal sealed class TheaterLocalClockRecovery
         else
         {
             var error = lowWater - target.Value;
-            var lowMargin = Math.Min(LowWaterGuardFrames, target.Value / 2);
-            var guardScale = bufferGuard ? .5 : 1;
-            bufferGuard = error < -lowMargin * guardScale || error > HighWaterGuardFrames * guardScale;
+            var lowFloor = Math.Min(LowWaterGuardFrames, target.Value / 2);
+            if (bufferGuard == QueueGuard.Low)
+                lowFloor = Math.Min(3 * target.Value / 4, lowFloor + LowWaterReleaseFrames);
+            var highMarginScale = bufferGuard == QueueGuard.High ? .5 : 1;
+            bufferGuard = lowWater <= lowFloor ? QueueGuard.Low
+                : error > HighWaterGuardFrames * highMarginScale ? QueueGuard.High : QueueGuard.None;
 
-            double desired;
-            if (!bufferGuard && referencePhaseFrames is { } phase && double.IsFinite(phase))
-            {
-                // Advance source samples slightly faster when the network reference pulls ahead.
-                // A separate integral allows known fixed delay and the buffer target to stay unchanged.
-                if (!FollowingReference) referenceIntegralPpm = CorrectionPpm;
-                FollowingReference = true;
-                phase = RemoveDeadband(phase, ReferenceDeadbandFrames);
-                referenceIntegralPpm = ClampPpm(referenceIntegralPpm + phase * .01);
-                desired = ClampPpm(referenceIntegralPpm + phase * .6);
-            }
-            else
+            if (!TryFollowReference(referencePhaseFrames, out var desired))
             {
                 FollowingReference = false;
                 error = RemoveDeadband(error, DeadbandFrames);
@@ -63,6 +56,36 @@ internal sealed class TheaterLocalClockRecovery
             // Keep the common slew bound even when the hardware reference falls back to FIFO control.
             CorrectionPpm += Math.Clamp(desired - CorrectionPpm, -MaximumStepPpm, MaximumStepPpm);
         }
+        RestartWindow();
+    }
+
+    private bool TryFollowReference(double? referencePhaseFrames, out double desired)
+    {
+        desired = 0;
+        if (referencePhaseFrames is not { } phase || !double.IsFinite(phase)) return false;
+
+        // A high queue can safely speed up, and a low queue can safely slow down.
+        // Examine the actual rate request so the integral cannot steer past that guard.
+        phase = RemoveDeadband(phase, ReferenceDeadbandFrames);
+        var integral = FollowingReference ? referenceIntegralPpm : CorrectionPpm;
+        integral = ClampPpm(integral + phase * .01);
+        desired = ClampPpm(integral + phase * .6);
+        if (bufferGuard == QueueGuard.Low && desired > 0 || bufferGuard == QueueGuard.High && desired < 0)
+            return false;
+
+        referenceIntegralPpm = integral;
+        FollowingReference = true;
+        return true;
+    }
+
+    internal void RecenterBuffer()
+    {
+        // The next complete audio window establishes water level after the hold or splice.
+        // Keep the active resampling rate continuous across that phase change.
+        target = null;
+        integralPpm = CorrectionPpm;
+        bufferGuard = QueueGuard.None;
+        LoseReference();
         RestartWindow();
     }
 
@@ -89,7 +112,7 @@ internal sealed class TheaterLocalClockRecovery
     {
         target = null;
         integralPpm = CorrectionPpm = 0;
-        bufferGuard = false;
+        bufferGuard = QueueGuard.None;
         LoseReference();
         RestartWindow();
     }
@@ -98,4 +121,6 @@ internal sealed class TheaterLocalClockRecovery
         Math.CopySign(Math.Max(0, Math.Abs(value) - deadband), value);
 
     private static double ClampPpm(double value) => Math.Clamp(value, -MaximumPpm, MaximumPpm);
+
+    private enum QueueGuard { None, Low, High }
 }

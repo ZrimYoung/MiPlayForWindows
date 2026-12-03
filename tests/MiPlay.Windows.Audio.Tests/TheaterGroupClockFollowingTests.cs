@@ -177,6 +177,131 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData(-350, 690, 500, true)]
+    [InlineData(-350, 50, 0, false)]
+    [InlineData(160, 320, 0, true)]
+    public void LargeNetworkClockStepRealignsWithinQueueHeadroomAndRespectsRenderPadding(
+        int stepMilliseconds, int initialDelayMilliseconds, int captureStallMilliseconds, bool fullyRecoverable)
+    {
+        const int callbackFrames = 480;
+        const int callbackMilliseconds = callbackFrames / FramesPerMillisecond;
+        const int renderPaddingCallbacks = 20;
+        const int manualDelayChangeMilliseconds = 40;
+        const int manualChangeAt = 225;
+        const int clockChangeAt = 500;
+        const int initialGroupDelayMilliseconds = 500;
+        var captureStallStartsAt = clockChangeAt - captureStallMilliseconds / callbackMilliseconds;
+        var delay = new TheaterStereoDelay(initialDelayMilliseconds, 100, trackHardwareClock: true);
+        var source = Enumerable.Repeat(new TheaterStereoFrame(.5f, -.25f), callbackFrames).ToArray();
+        var destination = new byte[callbackFrames * 8];
+        long nextCaptureSample = 0;
+        double? originalOffset = null;
+        double? manuallyCalibratedOffset = null;
+        double? finalOffset = null;
+        var furthestOppositeMovement = 0d;
+        var correctedBy = double.NaN;
+        int? firstRealignmentSeenAt = null;
+        var unsettledHardwareReadings = 0;
+        WindowsTheaterEndpointSyncDiagnostics? lastObservation = null;
+
+        for (var i = 0; i < 2_000; i++)
+        {
+            if (i == manualChangeAt)
+                delay.SetDelay(initialDelayMilliseconds + manualDelayChangeMilliseconds);
+
+            var firstSample = (long)i * callbackFrames;
+            if (i < captureStallStartsAt || i >= clockChangeAt)
+            {
+                delay.Push(source, nextCaptureSample, discontinuity: captureStallMilliseconds != 0 && i == clockChangeAt);
+                nextCaptureSample += callbackFrames;
+            }
+            delay.Read(destination, 0, destination.Length);
+            if (i % 5 != 0) continue;
+
+            // The driver is behind the frames that Read has already accepted. A correction
+            // made to queued PCM cannot show up in the hardware phase for another 200 ms.
+            var heardFrame = Math.Max(0, (long)(i - renderPaddingCallbacks) * callbackFrames);
+            var time = (double)firstSample / SampleRate;
+            var now = Ticks(time);
+            var epoch = i < clockChangeAt ? 1 : 2;
+            var expectedGroupSample = firstSample - initialGroupDelayMilliseconds * FramesPerMillisecond;
+            if (epoch == 2) expectedGroupSample += stepMilliseconds * FramesPerMillisecond;
+            var publishedAt = i < captureStallStartsAt || epoch == 2 ? now :
+                Ticks(captureStallStartsAt * callbackMilliseconds / 1_000d);
+            var anchor = new WindowsTheaterSyncAnchor(expectedGroupSample, now, epoch, publishedAt);
+            lastObservation = delay.ObserveHardwarePosition(heardFrame, now, anchor);
+            if (lastObservation.CoarseRealignments > 0) firstRealignmentSeenAt ??= i;
+            if (firstRealignmentSeenAt is { } first && i - first < renderPaddingCallbacks - 5)
+            {
+                // A stale view of pre-splice audio is not evidence that it needs a second correction.
+                Assert.Null(lastObservation.PhaseErrorMilliseconds);
+                unsettledHardwareReadings++;
+            }
+            if (lastObservation.PlayedSourceSample is not { } played) continue;
+
+            var rawOffset = (expectedGroupSample - played) / FramesPerMillisecond;
+            if (i == manualChangeAt - 25) originalOffset = rawOffset;
+            if (i == clockChangeAt - 25) manuallyCalibratedOffset = rawOffset;
+            if (i < clockChangeAt || manuallyCalibratedOffset is not { } calibrated) continue;
+
+            var residual = rawOffset - calibrated;
+            if (Math.Abs(residual) <= 25 && double.IsNaN(correctedBy))
+                correctedBy = time - clockChangeAt * callbackMilliseconds / 1_000d;
+            furthestOppositeMovement = Math.Max(furthestOppositeMovement, -Math.Sign(stepMilliseconds) * residual);
+            finalOffset = rawOffset;
+        }
+
+        var last = Assert.IsType<WindowsTheaterEndpointSyncDiagnostics>(lastObservation);
+        var beforeManual = Assert.IsType<double>(originalOffset);
+        var calibratedOffset = Assert.IsType<double>(manuallyCalibratedOffset);
+        var settledOffset = Assert.IsType<double>(finalOffset);
+        var detail = $"network step {stepMilliseconds} ms, manual delta {calibratedOffset - beforeManual:F3} ms, " +
+            $"settled residual {settledOffset - calibratedOffset:F3} ms after {correctedBy:F3} s, " +
+            $"opposite overshoot {furthestOppositeMovement:F3} ms, adjustments {last.CoarseRealignments}, " +
+            $"last adjustment {last.LastRealignmentFrames / (double)FramesPerMillisecond:F3} ms, " +
+            $"buffer {last.BufferedFrames} frames, " +
+            $"underflows {last.Underflows}, reprimes {last.Reprimes}, discards {last.SafetyDiscardedFrames}";
+        output.WriteLine(detail);
+        Assert.InRange(calibratedOffset - beforeManual, manualDelayChangeMilliseconds - 1,
+            manualDelayChangeMilliseconds + 1);
+        Assert.True(last.CoarseRealignments == 1 && unsettledHardwareReadings >= 2, detail);
+        Assert.Equal(Math.Sign(stepMilliseconds), Math.Sign(last.LastRealignmentFrames));
+        if (fullyRecoverable)
+        {
+            Assert.True(Math.Abs(settledOffset - calibratedOffset) <= 25, detail);
+            Assert.True(correctedBy <= 12, detail);
+        }
+        else
+        {
+            // Limited headroom allows partial recovery while keeping the hardware stream running.
+            Assert.InRange(settledOffset - calibratedOffset, -275, -25);
+        }
+        Assert.True(furthestOppositeMovement <= 30, detail);
+        Assert.True(last.Underflows == 0 && last.Reprimes == 0 && last.SafetyDiscardedFrames == 0, detail);
+    }
+
+    [Theory]
+    [InlineData(200, 40, -50, true, -1)]
+    [InlineData(200, 40, 50, false, -1)]
+    [InlineData(200, 320, -50, false, 1)]
+    [InlineData(200, 320, 50, true, 1)]
+    [InlineData(780, 730, 160, true, 1)]
+    public void QueueGuardLetsGroupCorrectionsMoveTheBufferInTheSafeDirection(
+        int targetMilliseconds, int bufferedMilliseconds, int referencePhaseMilliseconds,
+        bool shouldFollow, int correctionDirection)
+    {
+        var clock = new TheaterLocalClockRecovery();
+        clock.Observe(targetMilliseconds * FramesPerMillisecond, SampleRate);
+
+        clock.Observe(bufferedMilliseconds * FramesPerMillisecond, SampleRate,
+            referencePhaseMilliseconds * FramesPerMillisecond);
+
+        Assert.Equal(shouldFollow, clock.FollowingReference);
+        Assert.Equal(correctionDirection, Math.Sign(clock.CorrectionPpm));
+        Assert.InRange(Math.Abs(clock.CorrectionPpm), 0, 5);
+    }
+
     [Fact]
     public void RenderPositionMapLeavesHardwareSilenceUnattributedAndPreservesFractionalPositions()
     {

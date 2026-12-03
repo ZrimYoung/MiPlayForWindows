@@ -8,7 +8,8 @@ public readonly record struct WindowsTheaterSyncAnchor(double SourceSample, long
 
 public sealed record WindowsTheaterEndpointSyncDiagnostics(long StopwatchTicks, double? PlayedSourceSample,
     bool FollowingReference, long? ReferenceEpoch, double? PhaseErrorMilliseconds, double CorrectionPpm,
-    int BufferedFrames, int Underflows, int Reprimes, long SafetyDiscardedFrames);
+    int BufferedFrames, int Underflows, int Reprimes, long SafetyDiscardedFrames,
+    int CoarseRealignments, int LastRealignmentFrames);
 
 internal sealed class TheaterLocalSyncFollower
 {
@@ -24,6 +25,7 @@ internal sealed class TheaterLocalSyncFollower
     private double filteredError;
 
     internal long? ReferenceEpoch => epoch;
+    internal bool HasBaseline => initialDifference.HasValue;
 
     internal double? Observe(double? playedSourceSample, long stopwatchTicks, WindowsTheaterSyncAnchor? anchor)
     {

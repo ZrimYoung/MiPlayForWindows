@@ -461,8 +461,13 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
 
     private void LogLocalTiming(string id, WindowsTheaterEndpointSyncDiagnostics reading)
     {
-        group.ReportLocalPlaybackTiming(FormattableString.Invariant(
-            $"endpoint={id};sampleTicks={reading.StopwatchTicks};tickFrequency={Stopwatch.Frequency};sourceSample={reading.PlayedSourceSample:F2};following={reading.FollowingReference};referenceEpoch={reading.ReferenceEpoch};phaseMs={reading.PhaseErrorMilliseconds:F3};correctionPpm={reading.CorrectionPpm:F1};bufferedFrames={reading.BufferedFrames};underflows={reading.Underflows};reprimes={reading.Reprimes};discardedFrames={reading.SafetyDiscardedFrames}"));
+        var timing = FormattableString.Invariant(
+            $"endpoint={id};sampleTicks={reading.StopwatchTicks};tickFrequency={Stopwatch.Frequency};sourceSample={reading.PlayedSourceSample:F2};following={reading.FollowingReference};referenceEpoch={reading.ReferenceEpoch}");
+        var correction = FormattableString.Invariant(
+            $";phaseMs={reading.PhaseErrorMilliseconds:F3};correctionPpm={reading.CorrectionPpm:F1};realignments={reading.CoarseRealignments};lastRealignmentFrames={reading.LastRealignmentFrames}");
+        var buffer = FormattableString.Invariant(
+            $";bufferedFrames={reading.BufferedFrames};underflows={reading.Underflows};reprimes={reading.Reprimes};discardedFrames={reading.SafetyDiscardedFrames}");
+        group.ReportLocalPlaybackTiming(timing + correction + buffer);
     }
 
     private void SetLocalOutput(WindowsTheaterLocalOutput? next)

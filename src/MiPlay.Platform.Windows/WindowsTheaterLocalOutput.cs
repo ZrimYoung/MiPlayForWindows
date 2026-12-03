@@ -271,6 +271,10 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private const int StartupFrames = 35 * FramesPerMillisecond;
     private const int FadeFrames = 5 * FramesPerMillisecond;
     private const int MaximumConcealableGapFrames = 100 * FramesPerMillisecond;
+    private const int MinimumRealignmentFrames = 60 * FramesPerMillisecond;
+    private const int MaximumRealignmentFrames = 400 * FramesPerMillisecond;
+    private const int RealignmentReserveFrames = 60 * FramesPerMillisecond;
+    private const int RealignmentWindowFrames = 3 * TheaterAudioBlock.SampleRate;
     private const int InterpolationTaps = 16;
     private const int InterpolationHistory = InterpolationTaps / 2 - 1;
     private const int InterpolationPhases = 1024;
@@ -304,6 +308,11 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private readonly TheaterLocalSyncFollower? syncFollower;
     private double? referencePhase;
     private long referenceWrittenFrames;
+    private long realignmentDeadlineFrame;
+    private long realignmentFirstAudioFrame;
+    private int realignmentHoldFrames;
+    private int coarseRealignments;
+    private int lastRealignmentFrames;
 
     public TheaterStereoDelay(int delayMilliseconds, int volume, bool trackHardwareClock = false)
     {
@@ -327,13 +336,20 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     {
         lock (gate)
         {
-            var played = renderPositions?.SourceSampleAt(outputFrame);
+            var previousEpoch = syncFollower?.ReferenceEpoch;
+            var hadBaseline = syncFollower?.HasBaseline == true;
+            var played = outputFrame >= realignmentFirstAudioFrame ? renderPositions?.SourceSampleAt(outputFrame) : null;
             referencePhase = syncFollower?.Observe(played, stopwatchTicks, anchor);
             referenceWrittenFrames = renderPositions?.WrittenFrames ?? 0;
+            if (previousEpoch is { } previous && syncFollower?.ReferenceEpoch is { } current && previous != current)
+            {
+                // Only a new transport epoch with an existing calibration can qualify for a splice.
+                realignmentDeadlineFrame = hadBaseline && current > previous ? referenceWrittenFrames + RealignmentWindowFrames : 0;
+            }
             if (referencePhase is null) clockRecovery.LoseReference();
             return new(stopwatchTicks, played, clockRecovery.FollowingReference, syncFollower?.ReferenceEpoch,
                 referencePhase / FramesPerMillisecond, clockRecovery.CorrectionPpm, queuedFrames, underflows,
-                reprimes, safetyDiscardedFrames);
+                reprimes, safetyDiscardedFrames, coarseRealignments, lastRealignmentFrames);
         }
     }
 
@@ -439,10 +455,44 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private void InvalidateSyncReference(bool discardBaseline = false)
     {
         renderPositions?.Invalidate();
-        if (discardBaseline) syncFollower?.Reset();
+        realignmentFirstAudioFrame = 0;
+        realignmentHoldFrames = 0;
+        if (discardBaseline)
+        {
+            syncFollower?.Reset();
+            realignmentDeadlineFrame = 0;
+        }
         else syncFollower?.Suspend();
         referencePhase = null;
         clockRecovery.LoseReference();
+    }
+
+    private double? FreshReferencePhase => renderPositions is not null && renderPositions.WrittenFrames - referenceWrittenFrames <=
+        TheaterAudioBlock.SampleRate / 2 ? referencePhase : null;
+
+    private void TryRealignToReference(int renderFrames)
+    {
+        if (renderPositions is null || !primed || pauseFrames != 0 || realignmentHoldFrames != 0 ||
+            renderPositions.WrittenFrames >= realignmentDeadlineFrame || FreshReferencePhase is not { } phase ||
+            Math.Abs(phase) < MinimumRealignmentFrames) return;
+
+        var reserve = Math.Max(RealignmentReserveFrames, renderFrames + 2);
+        // Positive phase means our hardware is behind. Negative phase means listening to silence
+        // while retaining the queued source closes the gap without changing the saved delay.
+        var available = phase > 0 ? queuedFrames - reserve : delayFrames + HeadroomFrames - queuedFrames - reserve;
+        var adjustment = (int)Math.Round(Math.Min(Math.Abs(phase), Math.Min(available, MaximumRealignmentFrames)));
+        if (adjustment < MinimumRealignmentFrames) return;
+
+        realignmentDeadlineFrame = 0;
+        InvalidateSyncReference();
+        if (phase > 0) Trim(adjustment, resetClock: false);
+        else realignmentHoldFrames = adjustment;
+        // Source passed to WASAPI before the adjustment may still be in the hardware buffer.
+        // Reacquire the same calibrated offset only once the new PCM reaches the cursor.
+        realignmentFirstAudioFrame = renderPositions.WrittenFrames + realignmentHoldFrames;
+        clockRecovery.RecenterBuffer();
+        coarseRealignments++;
+        lastRealignmentFrames = phase > 0 ? adjustment : -adjustment;
     }
 
     private void AppendSilence(int frames)
@@ -469,8 +519,11 @@ internal sealed class TheaterStereoDelay : IWaveProvider
                 if (reprimePending) reprimes++;
                 reprimePending = false;
             }
-            var quiet = primed ? Math.Min(pauseFrames, frames.Length) : frames.Length;
-            pauseFrames -= Math.Min(quiet, pauseFrames);
+            TryRealignToReference(frames.Length);
+            var quiet = primed ? Math.Min(pauseFrames + realignmentHoldFrames, frames.Length) : frames.Length;
+            var manualQuiet = Math.Min(quiet, pauseFrames);
+            pauseFrames -= manualQuiet;
+            realignmentHoldFrames -= Math.Min(quiet - manualQuiet, realignmentHoldFrames);
             var firstSourceSample = headSample + readPhase;
             var readRate = clockRecovery.ReadRate;
             var available = CopyWithFades(frames, quiet);
@@ -486,9 +539,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             }
             else if (quiet == 0)
             {
-                var phase = renderPositions is not null && renderPositions.WrittenFrames - referenceWrittenFrames <=
-                    TheaterAudioBlock.SampleRate / 2 ? referencePhase : null;
-                clockRecovery.Observe(queuedFrames, frames.Length, phase);
+                clockRecovery.Observe(queuedFrames, frames.Length, FreshReferencePhase);
             }
             else clockRecovery.RestartWindow();
         }
