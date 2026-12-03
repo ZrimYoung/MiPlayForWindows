@@ -70,6 +70,40 @@ public sealed class PcmAdapterInteropTests
     }
 
     [NativePcmFact]
+    public async Task VirtualCableSendPairKeepsItsLevelAndIgnoresOtherRawChannels()
+    {
+        _ = Library.Value;
+        const string sourceJson = """
+            {"sampleRate":48000,"channels":16,"bitsPerSample":32,"sampleType":"Float",
+             "interleaved":true,"channelLabels":[],"channelLayoutNamespace":null,"stereoPairOnly":true}
+            """;
+        var format = MacRawPcmFormat.Parse(sourceJson);
+        var samples = Enumerable.Repeat(0.8f, 2048 * 16).ToArray();
+        for (var frame = 0; frame < 2048; frame++)
+        {
+            samples[frame * 16] = 0.25f;
+            samples[frame * 16 + 1] = -0.5f;
+        }
+        var raw = MemoryMarshal.AsBytes(samples.AsSpan()).ToArray();
+        var original = raw.ToArray();
+        await using var destination = new PcmFrameBuffer(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAac);
+        using var adapter = new MacPcmSendAdapter(sourceJson, format, destination, new());
+        adapter.Write(new(raw, format, 2048, PcmPresentationTimestamp.GetElapsedRealtimeNanoseconds()));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var captured = await destination.ReadCapturedFrameAsync(timeout.Token);
+        var stereo = MemoryMarshal.Cast<byte, short>(captured.Bytes).ToArray();
+        Assert.InRange(stereo.Where((_, i) => i % 2 == 0).Average(s => (double)s), 8100, 8250);
+        Assert.InRange(stereo.Where((_, i) => i % 2 != 0).Average(s => (double)s), -16500, -16200);
+        Assert.Equal(original, raw);
+        var capture = new AudioCaptureDiagnostics(new(48000, 16, 32, "Float", true),
+            new(48000, 16, 32, "Float", true), 2048, 0, 1, 0, 1, 0, 0, 0, 0, false);
+        var diagnostics = adapter.DecorateDiagnostics(capture);
+        Assert.Equal("FirstStereoPair", diagnostics.DownmixPolicy);
+        Assert.Equal(16, diagnostics.SourceFormat.Channels);
+        Assert.Equal(2, diagnostics.DeliveredFormat.Channels);
+    }
+
+    [NativePcmFact]
     public async Task DiscontinuityResetsConverterAndDiscardsOnlyOldPartialSenderFrame()
     {
         _ = Library.Value;

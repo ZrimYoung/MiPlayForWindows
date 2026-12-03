@@ -86,6 +86,9 @@ internal sealed class GroupCastSession(ICastSession transport, DesktopCastGroup 
 {
     private DesktopCastGroup.Lease? lease;
     public int? ReceiverVolume => transport.ReceiverVolume;
+    public bool SupportsPlaybackControl => transport.SupportsPlaybackControl;
+    public bool ReceiverPaused => transport.ReceiverPaused;
+    public object PlaybackControlIdentity => (object?)lease?.Session ?? transport.PlaybackControlIdentity;
     public SpeakerIdentity? ReceiverIdentity => transport.ReceiverIdentity;
     public MiPlayCastDiagnostics Diagnostics => transport.Diagnostics;
     public event EventHandler<MiPlayCastDiagnostics>? DiagnosticsChanged
@@ -111,6 +114,8 @@ internal sealed class GroupCastSession(ICastSession transport, DesktopCastGroup 
     public Task SetVolumeAsync(int volume, CancellationToken token) => transport.SetVolumeAsync(volume, token);
     public Task SetDelayAsync(int milliseconds, CancellationToken token) => transport.SetDelayAsync(milliseconds, token);
     public Task SetCaptureAsync(CaptureSelection selection, CancellationToken token) => transport.SetCaptureAsync(selection, token);
+    public Task SetPlaybackPausedAsync(bool paused, CancellationToken token) => transport.SetPlaybackPausedAsync(paused, token);
+    public Task RestoreReceiverPauseAsync(bool paused, CancellationToken token) => transport.RestoreReceiverPauseAsync(paused, token);
     public async ValueTask DisposeAsync()
     {
         try { await StopAsync().ConfigureAwait(false); }

@@ -1,0 +1,20 @@
+{
+  "fill": { "solid": "srgb:1,1,1,1" },
+  "groups": [
+    {
+      "layers": [
+        {
+          "name": "MiPlay",
+          "image-name-specializations": [
+            { "value": "Light.png" },
+            { "appearance": "dark", "value": "Dark.png" }
+          ],
+          "glass": false
+        }
+      ],
+      "shadow": { "kind": "none", "opacity": 0 },
+      "translucency": { "enabled": false, "value": 0 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

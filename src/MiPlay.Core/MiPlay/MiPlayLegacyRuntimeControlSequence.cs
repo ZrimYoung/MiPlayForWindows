@@ -88,14 +88,16 @@ internal sealed class MiPlayLegacyRuntimeControlSequence(
 
     public static bool IsExpectedAcknowledgement(
         MiPlayLegacyRuntimeControlCommand command,
-        MiPlayCommandFrame acknowledgement)
+        MiPlayCommandFrame acknowledgement,
+        bool allowStatusOnlyVolumeAcknowledgement = false)
     {
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(acknowledgement);
         if (acknowledgement.Command != command.AcknowledgementCommand ||
             acknowledgement.Sequence != command.Sequence) return false;
         if (command.Command == MiPlayProtocolConstants.SetVolumeCommand)
-            return MiPlaySetVolumePayloadCodec.TryDecode(command.Payload, out var requested) &&
+            return (allowStatusOnlyVolumeAcknowledgement && acknowledgement.Payload.Length == 0) ||
+                MiPlaySetVolumePayloadCodec.TryDecode(command.Payload, out var requested) &&
                 MiPlaySetVolumePayloadCodec.TryDecodeAcknowledgement(acknowledgement.Payload, out var actual) &&
                 requested == actual;
         return acknowledgement.Payload.AsSpan().SequenceEqual(command.Payload);

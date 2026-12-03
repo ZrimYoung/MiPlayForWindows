@@ -9,6 +9,7 @@ public static class MiPlayProtocolConstants
     public const byte CommandFrameMagic = 0x24;
     public const int CommandHeaderLength = 9;
     public const ushort OpenDeviceCommand = 0;
+    public const ushort OpenDeviceAcknowledgementCommand = 0x0001;
     public const ushort CloseDeviceCommand = 0x0002;
     public const ushort CloseDeviceAcknowledgementCommand = 0x0003;
 

@@ -22,6 +22,15 @@ internal sealed class MiPlayReceiverStateObserver(Action<int> volumeChanged, Act
         MiPlayReceiverIdentity? identity = null;
         lock (sync)
         {
+            if (frame.Command == MiPlayProtocolConstants.NotifyCommand &&
+                MiPlayNotifyPayloadCodec.TryDecode(frame.Payload, out var notify, out var notifyConsumed) &&
+                notifyConsumed == frame.Payload.Length && notify is { Label: "volume", IntegerValue: >= 0 and <= 100 })
+            {
+                // An older in-flight poll must not restore the level that
+                // preceded this receiver-originated update.
+                volumeSequence = null;
+                volume = notify.IntegerValue;
+            }
             if (frame.Command == MiPlayProtocolConstants.GetVolumeAcknowledgementCommand && frame.Sequence == volumeSequence &&
                 MiPlaySetVolumePayloadCodec.TryDecodeAcknowledgement(frame.Payload, out var value) && value <= 100)
             {

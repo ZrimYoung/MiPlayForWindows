@@ -37,6 +37,7 @@ public sealed class MiPlayWfdSourceRtspSession
     private readonly string sessionId;
     private readonly bool waitForInitialTimeOffsetAcknowledgement;
     private readonly bool waitForRuntimeTimeOffsetAcknowledgement;
+    private readonly bool useFusionPlayProfile;
     private bool sourceOptionsAcknowledged;
     private bool receiverOptionsObserved;
     private bool initialTimeOffsetReplaced;
@@ -52,7 +53,8 @@ public sealed class MiPlayWfdSourceRtspSession
         int timerPort,
         string sessionId,
         bool waitForInitialTimeOffsetAcknowledgement = true,
-        bool waitForRuntimeTimeOffsetAcknowledgement = true)
+        bool waitForRuntimeTimeOffsetAcknowledgement = true,
+        bool useFusionPlayProfile = false)
     {
         ArgumentNullException.ThrowIfNull(sourceAddress);
         if (sourceAddress.GetAddressBytes().Length != 4)
@@ -74,6 +76,7 @@ public sealed class MiPlayWfdSourceRtspSession
         this.sessionId = sessionId;
         this.waitForInitialTimeOffsetAcknowledgement = waitForInitialTimeOffsetAcknowledgement;
         this.waitForRuntimeTimeOffsetAcknowledgement = waitForRuntimeTimeOffsetAcknowledgement;
+        this.useFusionPlayProfile = useFusionPlayProfile;
     }
 
     public MiPlayWfdSourceRtspPhase Phase => phase;
@@ -254,7 +257,7 @@ public sealed class MiPlayWfdSourceRtspSession
 
         if (sourceOptionsAcknowledged && receiverOptionsObserved)
         {
-            outbound.Add(MiPlayWfdSourceRtspMessages.EncodeCapabilityQuery(timestamp));
+            outbound.Add(MiPlayWfdSourceRtspMessages.EncodeCapabilityQuery(timestamp, useFusionPlayProfile));
             phase = MiPlayWfdSourceRtspPhase.AwaitingCapabilities;
             return Accept(outbound, "Both CSeq 1 OPTIONS messages are verified; prepared the capability query.");
         }
@@ -272,7 +275,13 @@ public sealed class MiPlayWfdSourceRtspSession
         }
 
         var body = Encoding.ASCII.GetString(message.Body);
-        if (!body.Contains("wfd_audio_codecs: AAC 00000001 00", StringComparison.Ordinal) ||
+        // This verified receiver advertises only the v2 tuple and opens its
+        // reverse data sockets only when that capability is queried. Keep the
+        // existing explicit AAC selection and media format; do not infer new
+        // codec support for other receivers from this tuple.
+        var fusionAudio = useFusionPlayProfile && body.Split("\r\n")
+            .Any(line => line.Trim() == "wfd_audio_codecs_v2: 15 3 3");
+        if ((!body.Contains("wfd_audio_codecs: AAC 00000001 00", StringComparison.Ordinal) && !fusionAudio) ||
             !body.Contains("wfd_video_formats: none", StringComparison.Ordinal) ||
             !body.Contains("RTP/AVP/TCP;interleaved mode=play", StringComparison.Ordinal))
         {

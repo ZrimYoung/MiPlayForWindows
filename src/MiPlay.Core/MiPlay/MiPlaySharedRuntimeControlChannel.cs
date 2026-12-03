@@ -16,6 +16,7 @@ internal sealed class MiPlaySharedRuntimeControlChannel : IAsyncDisposable
     private readonly Action<string> reportEvidence;
     private readonly Action<MiPlayNotifyPayload>? notificationReceived;
     private readonly Action<MiPlayCommandFrame>? responseReceived;
+    private readonly bool allowStatusOnlyVolumeAcknowledgement;
     private readonly TimeProvider clock;
     private readonly CancellationTokenSource lifetime;
     private readonly SemaphoreSlim writeGate = new(1, 1);
@@ -33,13 +34,15 @@ internal sealed class MiPlaySharedRuntimeControlChannel : IAsyncDisposable
         CancellationToken cancellationToken,
         TimeProvider? clock = null,
         Action<MiPlayNotifyPayload>? notificationReceived = null,
-        Action<MiPlayCommandFrame>? responseReceived = null)
+        Action<MiPlayCommandFrame>? responseReceived = null,
+        bool allowStatusOnlyVolumeAcknowledgement = false)
     {
         this.readFrame = readFrame ?? throw new ArgumentNullException(nameof(readFrame));
         this.writeFrame = writeFrame ?? throw new ArgumentNullException(nameof(writeFrame));
         this.reportEvidence = reportEvidence ?? throw new ArgumentNullException(nameof(reportEvidence));
         this.notificationReceived = notificationReceived;
         this.responseReceived = responseReceived;
+        this.allowStatusOnlyVolumeAcknowledgement = allowStatusOnlyVolumeAcknowledgement;
         this.clock = clock ?? TimeProvider.System;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         lastHeartbeatTimestamp = this.clock.GetTimestamp();
@@ -185,7 +188,8 @@ internal sealed class MiPlaySharedRuntimeControlChannel : IAsyncDisposable
             lock (sync)
             {
                 if (pending is { } request &&
-                    MiPlayLegacyRuntimeControlSequence.IsExpectedAcknowledgement(request.Command, frame))
+                    MiPlayLegacyRuntimeControlSequence.IsExpectedAcknowledgement(request.Command, frame,
+                        allowStatusOnlyVolumeAcknowledgement))
                 {
                     request.Completion.TrySetResult();
                 }

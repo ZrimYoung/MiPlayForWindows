@@ -56,7 +56,7 @@ private enum SettingsPane: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .appearance: return "外观"
-        case .source: return "音源"
+        case .source: return "输入来源"
         case .casting: return "音频与连接"
         case .routing: return "声道分配"
         case .artwork: return "封面"
@@ -80,7 +80,8 @@ private enum SettingsPane: String, CaseIterable, Identifiable {
 struct TransmissionSettingsView: View {
     @ObservedObject var engine: EngineClient
     @ObservedObject var preferences = ArtworkPreferences.shared
-    @State private var selected: SettingsPane? = .appearance
+    @State private var selected: SettingsPane? = DesktopPreferences.preview && CommandLine.arguments.contains("--input-fixture")
+        ? (CommandLine.arguments.contains("--input-diagnostics-fixture") ? .diagnostics : .source) : .appearance
     private var pane: SettingsPane { selected ?? .appearance }
     private func number(_ key: WritableKeyPath<ArtworkOptions, Int>) -> Binding<String> {
         Binding(get: { String(preferences.options[keyPath: key]) }, set: { value in
@@ -233,8 +234,32 @@ private struct SettingsDiagnostics: View {
                     if let d = card.diagnostics {
                         DisclosureGroup(card.name) {
                             LabeledContent("传输", value: card.transport ?? "MiPlay")
+                            LabeledContent("传输状态", value: d.transportStateDescription)
+                            LabeledContent("会话时长", value: d.durationDescription)
+                                .help("从首次连接成功起计时，包含暂停及重连时间；不是歌曲进度。")
+                            if !card.isDlna {
+                                LabeledContent("接收端播放", value: d.receiverPlaybackDescription)
+                                LabeledContent("接收端上报延迟", value: d.receiverLatencyDescription)
+                                    .help("设备自行上报，不等于实测声学端到端延迟。")
+                                LabeledContent("接收 RTP 包数", value: d.receiverReportedRtpPacketCount.map(String.init) ?? "—")
+                                LabeledContent("接收端码率", value: d.receiverBitrateDescription)
+                            }
                             LabeledContent("缓冲", value: "\(d.bufferedMilliseconds) ms")
                             LabeledContent("队列溢出 / 缺帧", value: "\(d.overruns) / \(d.underruns)")
+                            if let capture = d.audioCapture {
+                                LabeledContent("实际采集", value: capture.sourceFormat.summary)
+                                LabeledContent("发送前 PCM", value: capture.deliveredFormat.summary)
+                                LabeledContent("采集丢弃采样帧", value: "\(capture.droppedFrames)")
+                                if let active = capture.activeChannelsSummary {
+                                    LabeledContent("有信号的声道", value: active)
+                                    Text("显示最近一次采集窗口中的信号。设备提供的声道数量不代表音乐使用了全部声道。")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                if capture.downmixPolicy == "FirstStereoPair" {
+                                    Text("虚拟声卡：使用声道 1/2 投放，原始采集保留全部声道。")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                             if !card.isDlna {
                                 LabeledContent("编码输入 / 输出积压", value: "\(d.encoderPendingInputFrames) / \(d.encoderBufferedAccessUnits)")
                                 LabeledContent("最大发送间隔", value: String(format: "%.1f ms", d.maximumMediaSendGapMilliseconds))
@@ -297,8 +322,18 @@ private struct AudioSourceSettings: View {
         }
         return values
     }
+    private var inputs: [DesktopAudioSourceItem] {
+        var values = engine.snapshot.inputDevices ?? []
+        if !draft.inputDeviceId.isEmpty && !values.contains(where: { $0.id == draft.inputDeviceId }) {
+            values.append(DesktopAudioSourceItem(id: draft.inputDeviceId, displayName: "所选虚拟声卡未连接"))
+        }
+        return values
+    }
     private var canApply: Bool {
-        draft.mode != "process" || (engine.snapshot.candidateProcesses ?? []).contains { $0.processId == draft.processId && draft.processId != nil }
+        if draft.mode == "input" {
+            return (engine.snapshot.inputDevices ?? []).contains { $0.id == draft.inputDeviceId && !draft.inputDeviceId.isEmpty }
+        }
+        return draft.mode != "process" || (engine.snapshot.candidateProcesses ?? []).contains { $0.processId == draft.processId && draft.processId != nil }
     }
     private func choice(_ key: WritableKeyPath<DesktopAudioSource, String>) -> Binding<String> {
         Binding(get: { draft[keyPath: key] }, set: { draft[keyPath: key] = $0; dirty = true })
@@ -306,9 +341,35 @@ private struct AudioSourceSettings: View {
     var body: some View {
         Section {
             HStack {
-                Text("捕获范围"); Spacer()
-                SettingsChoice(labels: ["系统声音", "指定应用"], values: ["system", "process"],
-                    selection: choice(\.mode), enabled: engine.connected, accessibilityLabel: "捕获范围").frame(width: 235)
+                Text("输入来源"); Spacer()
+                SettingsChoice(labels: AudioCaptureMethod.allCases.map(\.label),
+                    values: AudioCaptureMethod.allCases.map(\.rawValue),
+                    selection: Binding(get: { draft.captureMethod.rawValue }, set: {
+                        guard let method = AudioCaptureMethod(rawValue: $0) else { return }
+                        draft.captureMethod = method; dirty = true
+                    }), enabled: engine.connected, accessibilityLabel: "输入来源").frame(width: 235)
+            }
+            Text(draft.captureMethod.detail).font(.caption).foregroundStyle(.secondary)
+        } header: { Label("捕获方式", systemImage: "waveform.circle") }
+        .onAppear { draft = engine.snapshot.audioSource ?? DesktopAudioSource(); dirty = false; engine.send("audioSources") }
+        .onChange(of: draft) { _, source in dirty = source != (engine.snapshot.audioSource ?? DesktopAudioSource()) }
+        .onChange(of: engine.snapshot.audioSource) { _, source in
+            let applied = source ?? DesktopAudioSource()
+            if applied == draft { dirty = false }
+            if !dirty { draft = applied }
+        }
+        .onChange(of: draft.mode) { _, mode in
+            if mode == "input" && draft.inputDeviceId.isEmpty {
+                draft.inputDeviceId = engine.snapshot.inputDevices?.first?.id ?? ""
+            }
+        }
+        Section {
+            if draft.captureMethod == .system {
+                HStack {
+                    Text("捕获范围"); Spacer()
+                    SettingsChoice(labels: ["系统声音", "指定应用"], values: ["system", "process"],
+                        selection: choice(\.mode), enabled: engine.connected, accessibilityLabel: "捕获范围").frame(width: 235)
+                }
             }
             if draft.mode == "system" {
                 HStack {
@@ -318,6 +379,27 @@ private struct AudioSourceSettings: View {
                         accessibilityLabel: "捕获输出设备").frame(width: 235)
                 }
                 Text("固定设备时，只捕获播放到该设备的声音；设备断开后停止投放。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if draft.mode == "input" {
+                HStack {
+                    Text("输入设备"); Spacer()
+                    SettingsChoice(labels: ["请选择 BlackHole"] + inputs.map(\.inputLabel), values: [""] + inputs.map(\.id),
+                        selection: choice(\.inputDeviceId), enabled: engine.connected,
+                        accessibilityLabel: "驱动输入设备").frame(width: 235)
+                }
+                if (engine.snapshot.inputDevices ?? []).isEmpty {
+                    Text("未检测到 BlackHole。安装后按官方提示重启 Mac，再刷新设备。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Link("获取 BlackHole 16ch 安装包…", destination: URL(string: "https://existential.audio/downloads/BlackHole16ch-0.7.1.pkg")!)
+                }
+                Text("将 Mac 或播放器的输出设为所选 BlackHole，再在主窗口选择音箱开始投放。首次使用时需允许音频输入权限。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("打开音频 MIDI 设置…") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Audio MIDI Setup.app"))
+                }
+                Text("可采集多声道；当前投放使用通道 1/2。可在“诊断”查看实际格式和有信号的声道。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("切回系统捕获前，请将 Mac 输出切回扬声器或耳机。本应用不会自动切换系统输出。")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 HStack {
@@ -331,17 +413,17 @@ private struct AudioSourceSettings: View {
                 Text("只捕获所选应用。应用退出后停止投放；重新打开应用需重新选择。")
                     .font(.caption).foregroundStyle(.secondary)
             }
+        } header: { Text(draft.captureMethod == .driver ? "驱动输入" : "系统捕获") }
+        Section {
             HStack {
-                Button("刷新音源") { engine.send("audioSources") }.disabled(!engine.connected)
+                Button("刷新设备") { engine.send("audioSources") }.disabled(!engine.connected)
                 Spacer()
-                Button("应用音源") { engine.send("audioSource", value: draft.dictionary); dirty = false }
+                Button("应用输入来源") { engine.send("audioSource", value: draft.dictionary) }
                     .disabled(!engine.connected || !dirty || !canApply)
             }
-            Text("更改音源会停止当前投放，需要重新选择音箱。")
+            Text("应用后会记住选择。更改输入来源会停止当前投放，需要重新选择音箱。")
                 .font(.caption).foregroundStyle(.secondary)
-        } header: { Label("音源", systemImage: "waveform.circle") }
-        .onAppear { draft = engine.snapshot.audioSource ?? DesktopAudioSource(); engine.send("audioSources") }
-        .onChange(of: engine.snapshot.audioSource) { _, source in if !dirty { draft = source ?? DesktopAudioSource() } }
+        }
     }
 }
 

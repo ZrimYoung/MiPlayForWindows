@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <limits>
 #include <vector>
 #include <libproc.h>
 #include <unistd.h>
@@ -30,6 +31,8 @@ struct Block {
 };
 struct Capture {
     AudioObjectID tap = kAudioObjectUnknown, aggregate = kAudioObjectUnknown;
+    AudioObjectID inputDevice = kAudioObjectUnknown, inputStream = kAudioObjectUnknown;
+    struct WatchedProperty { AudioObjectID object; AudioObjectPropertyAddress address; };
     AudioDeviceIOProcID io = nullptr;
     AudioStreamBasicDescription format{};
     void *legacyAdapter = nullptr;
@@ -39,13 +42,15 @@ struct Capture {
     dispatch_queue_t formatQueue = nullptr;
     AudioObjectPropertyListenerBlock formatListener = nil;
     std::shared_ptr<std::atomic<Capture *>> formatContext;
-    bool formatWatching = false;
+    std::vector<WatchedProperty> watchedProperties;
     std::atomic<bool> waiting{false};
     bool pendingDiscontinuity = false;
     std::vector<AudioChannelLabel> channelLabels;
     std::atomic<uint64_t> capturedFrames{0}, droppedFrames{0}, callbackCount{0};
     std::atomic<unsigned> maximumQueuedBlocks{0};
     std::atomic<uint64_t> maximumCallbackNanoseconds{0};
+    // Read/diagnostic worker only; never measured or allocated in the IOProc.
+    std::array<double, MaxChannels> sourceChannelPeakLevels{};
     std::atomic<int> fault{0};
     mach_timebase_info_data_t timebase{};
     bool running = false;
@@ -57,13 +62,14 @@ struct Capture {
     NSArray<NSNumber *> *processObjects;
     id mediaActivity;
     Capture() { mach_timebase_info(&timebase); }
+    AudioObjectID ioDevice() const { return inputDevice != kAudioObjectUnknown ? inputDevice : aggregate; }
     ~Capture() {
         if (formatContext) formatContext->store(nullptr, std::memory_order_release);
-        if (running) AudioDeviceStop(aggregate, io);
-        if (io) AudioDeviceDestroyIOProcID(aggregate, io);
-        if (formatWatching) {
-            AudioObjectPropertyAddress address{kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-            AudioObjectRemovePropertyListenerBlock(tap, &address, formatQueue, formatListener);
+        if (running) AudioDeviceStop(ioDevice(), io);
+        if (io) AudioDeviceDestroyIOProcID(ioDevice(), io);
+        if (formatQueue) {
+            for (const auto &property : watchedProperties)
+                AudioObjectRemovePropertyListenerBlock(property.object, &property.address, formatQueue, formatListener);
             // No callback holding this pointer may outlive the native queue.
             dispatch_sync(formatQueue, ^{});
             formatListener = nil;
@@ -82,17 +88,20 @@ template<typename T> void RecordMaximum(std::atomic<T> &counter, T value) {
 }
 
 // Capture retains source precision/rate/channels. Only planar packing changes.
-int PrepareSource(Capture *capture) {
-    auto format = capture->format;
+bool SupportedSourceFormat(const AudioStreamBasicDescription &format) {
     if (format.mFormatID != kAudioFormatLinearPCM || format.mChannelsPerFrame == 0 ||
         format.mChannelsPerFrame > MaxChannels || (format.mBitsPerChannel != 16 && format.mBitsPerChannel != 24 && format.mBitsPerChannel != 32) ||
         !std::isfinite(format.mSampleRate) || format.mSampleRate < 8000 || format.mSampleRate > 192000 ||
         (format.mFormatFlags & kAudioFormatFlagIsBigEndian) ||
         ((format.mFormatFlags & kAudioFormatFlagIsFloat) ? format.mBitsPerChannel != 32
-            : !(format.mFormatFlags & kAudioFormatFlagIsSignedInteger))) return -2;
+            : !(format.mFormatFlags & kAudioFormatFlagIsSignedInteger))) return false;
     const auto sourceFrameBytes = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? format.mBitsPerChannel / 8
         : format.mChannelsPerFrame * format.mBitsPerChannel / 8;
-    if (format.mBytesPerFrame != sourceFrameBytes) return -2;
+    return format.mBytesPerFrame == sourceFrameBytes;
+}
+int PrepareSource(Capture *capture) {
+    auto format = capture->format;
+    if (!SupportedSourceFormat(format)) return -2;
     format.mFormatFlags &= ~kAudioFormatFlagIsNonInterleaved;
     format.mBytesPerFrame = format.mChannelsPerFrame * format.mBitsPerChannel / 8;
     format.mBytesPerPacket = format.mBytesPerFrame;
@@ -121,17 +130,15 @@ NSString *StringProperty(AudioObjectID object, AudioObjectPropertySelector selec
 
 // PreferredChannelLayout describes the whole device. Only retain it when the
 // tapped stream is the entire output; never guess a surround layout by count.
-void ReadSourceLayout(Capture *capture, NSString *uid) {
-    for (auto device : ObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyDevices)) {
-        if (![StringProperty(device, kAudioDevicePropertyDeviceUID) isEqualToString:uid]) continue;
-        const auto streams = ObjectList(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
+void ReadDeviceLayout(Capture *capture, AudioObjectID device, AudioObjectPropertyScope scope) {
+        const auto streams = ObjectList(device, kAudioDevicePropertyStreams, scope);
         if (streams.size() != 1) return;
         AudioObjectPropertyAddress starting{kAudioStreamPropertyStartingChannel,
             kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
         UInt32 firstChannel = 0, startBytes = sizeof(firstChannel);
         if (AudioObjectGetPropertyData(streams[0], &starting, 0, nullptr, &startBytes, &firstChannel) != noErr || firstChannel != 1) return;
         AudioObjectPropertyAddress address{kAudioDevicePropertyPreferredChannelLayout,
-            kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+            scope, kAudioObjectPropertyElementMain};
         UInt32 bytes = 0;
         if (AudioObjectGetPropertyDataSize(device, &address, 0, nullptr, &bytes) != noErr ||
             bytes < offsetof(AudioChannelLayout, mChannelDescriptions) || bytes > 65536) return;
@@ -163,6 +170,12 @@ void ReadSourceLayout(Capture *capture, NSString *uid) {
             capture->channelLabels.push_back(description.mChannelLabel);
         }
         return;
+}
+void ReadSourceLayout(Capture *capture, NSString *uid) {
+    for (auto device : ObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyDevices)) {
+        if (![StringProperty(device, kAudioDevicePropertyDeviceUID) isEqualToString:uid]) continue;
+        ReadDeviceLayout(capture, device, kAudioObjectPropertyScopeOutput);
+        return;
     }
 }
 
@@ -190,6 +203,128 @@ void ObserveSourceFormat(Capture *capture, const AudioStreamBasicDescription &cu
     if (!SameSourceFormat(current, capture->format)) {
         capture->fault.store(-13);
         WakeReader(capture);
+    }
+}
+UInt32 UInt32Property(AudioObjectID object, AudioObjectPropertySelector selector,
+                      AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
+    AudioObjectPropertyAddress address{selector, scope, kAudioObjectPropertyElementMain};
+    UInt32 value = 0, bytes = sizeof(value);
+    return AudioObjectGetPropertyData(object, &address, 0, nullptr, &bytes, &value) == noErr ? value : 0;
+}
+
+int ReadInputFormat(AudioObjectID device, AudioObjectID *stream, AudioStreamBasicDescription *format) {
+    if (!UInt32Property(device, kAudioDevicePropertyDeviceIsAlive)) return -15;
+    const auto streams = ObjectList(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput);
+    if (streams.size() != 1) return -2;
+    *stream = streams[0];
+    AudioObjectPropertyAddress address{kAudioStreamPropertyVirtualFormat,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 bytes = sizeof(*format);
+    if (AudioObjectGetPropertyData(*stream, &address, 0, nullptr, &bytes, format) != noErr) return -14;
+    if (!SupportedSourceFormat(*format)) return -2;
+    // This is the ABL the device will actually pass to its IOProc. Reject
+    // mixed/multiple-stream configurations rather than reading only channel 1/2.
+    address = {kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyDataSize(device, &address, 0, nullptr, &bytes) != noErr ||
+        bytes < offsetof(AudioBufferList, mBuffers) || bytes > 65536) return -14;
+    std::vector<unsigned char> storage(bytes);
+    if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &bytes, storage.data()) != noErr ||
+        bytes < offsetof(AudioBufferList, mBuffers)) return -14;
+    const auto *list = reinterpret_cast<const AudioBufferList *>(storage.data());
+    if (list->mNumberBuffers > MaxChannels || offsetof(AudioBufferList, mBuffers) + list->mNumberBuffers * sizeof(AudioBuffer) > bytes) return -2;
+    unsigned channels = 0;
+    for (UInt32 i = 0; i < list->mNumberBuffers; ++i) {
+        if (list->mBuffers[i].mNumberChannels > MaxChannels) return -2;
+        channels += list->mBuffers[i].mNumberChannels;
+    }
+    return channels == format->mChannelsPerFrame ? 0 : -2;
+}
+
+void ObserveInputState(Capture *capture, int status, AudioObjectID stream, const AudioStreamBasicDescription &format) {
+    if (status != 0 || stream != capture->inputStream) {
+        capture->fault.store(status == -15 ? -15 : status == -14 ? -14 : -13);
+        WakeReader(capture);
+    } else ObserveSourceFormat(capture, format);
+}
+
+void CheckObservedSource(Capture *capture) {
+    AudioStreamBasicDescription current{};
+    if (capture->inputDevice != kAudioObjectUnknown) {
+        AudioObjectID stream = kAudioObjectUnknown;
+        const auto status = ReadInputFormat(capture->inputDevice, &stream, &current);
+        ObserveInputState(capture, status, stream, current);
+    } else {
+        AudioObjectPropertyAddress property{kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        UInt32 bytes = sizeof(current);
+        if (AudioObjectGetPropertyData(capture->tap, &property, 0, nullptr, &bytes, &current) != noErr) {
+            capture->fault.store(-14); WakeReader(capture);
+        } else ObserveSourceFormat(capture, current);
+    }
+}
+
+OSStatus WatchProperty(Capture *capture, AudioObjectID object, AudioObjectPropertyAddress address) {
+    const auto status = AudioObjectAddPropertyListenerBlock(object, &address, capture->formatQueue, capture->formatListener);
+    if (status == noErr) capture->watchedProperties.push_back({object, address});
+    return status;
+}
+
+OSStatus WatchSource(Capture *capture) {
+    capture->formatQueue = dispatch_queue_create("com.zrim.miplaydesktop.capture-format", DISPATCH_QUEUE_SERIAL);
+    if (!capture->formatQueue) return -5;
+    capture->formatContext = std::make_shared<std::atomic<Capture *>>(capture);
+    auto context = capture->formatContext;
+    capture->formatListener = ^(UInt32 count, const AudioObjectPropertyAddress *properties) {
+        auto *capture = context->load(std::memory_order_acquire);
+        if (!capture) return;
+        // A layout replacement invalidates channel interpretation even when
+        // the ASBD channel count is unchanged. Never mutate layout mid-queue.
+        if (capture->inputDevice != kAudioObjectUnknown) {
+            for (UInt32 i = 0; i < count; ++i) {
+                if (properties[i].mSelector == kAudioDevicePropertyPreferredChannelLayout) {
+                    capture->fault.store(-13); WakeReader(capture); return;
+                }
+            }
+        }
+        CheckObservedSource(capture);
+    };
+    if (capture->inputDevice == kAudioObjectUnknown)
+        return WatchProperty(capture, capture->tap,
+            {kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain});
+    auto status = WatchProperty(capture, capture->inputStream,
+        {kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain});
+    if (status != noErr) return status;
+    for (auto property : std::array<AudioObjectPropertyAddress, 3>{{
+        {kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain}}}) {
+        status = WatchProperty(capture, capture->inputDevice, property);
+        if (status != noErr) return status;
+    }
+    AudioObjectPropertyAddress layout{kAudioDevicePropertyPreferredChannelLayout,
+        kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+    return AudioObjectHasProperty(capture->inputDevice, &layout) ? WatchProperty(capture, capture->inputDevice, layout) : noErr;
+}
+
+void RecordSourcePeaks(Capture *capture, const unsigned char *pcm, unsigned frames) {
+    const unsigned channels = capture->format.mChannelsPerFrame, bits = capture->format.mBitsPerChannel, bytes = bits / 8;
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        for (unsigned channel = 0; channel < channels; ++channel) {
+            const auto *value = pcm + (frame * channels + channel) * bytes;
+            double sample;
+            if (capture->format.mFormatFlags & kAudioFormatFlagIsFloat) {
+                float v; std::memcpy(&v, value, sizeof(v));
+                sample = std::isfinite(v) ? std::abs((double)v) : 0;
+            } else if (bits == 16) {
+                int16_t v; std::memcpy(&v, value, sizeof(v)); sample = std::abs((double)v / 32768.);
+            } else if (bits == 24) {
+                uint32_t v = value[0] | (uint32_t)value[1] << 8 | (uint32_t)value[2] << 16;
+                const int32_t signedValue = (int32_t)(v << 8) / 256;
+                sample = std::abs((double)signedValue / 8388608.);
+            } else {
+                int32_t v; std::memcpy(&v, value, sizeof(v)); sample = std::abs((double)v / 2147483648.);
+            }
+            capture->sourceChannelPeakLevels[channel] = std::max(capture->sourceChannelPeakLevels[channel], std::min(1., sample));
+        }
     }
 }
 pid_t ProcessPID(AudioObjectID object) {
@@ -261,6 +396,7 @@ OSStatus CaptureIO(AudioObjectID, const AudioTimeStamp *, const AudioBufferList 
     auto *capture = static_cast<Capture *>(context);
     if (capture->fault.load(std::memory_order_relaxed) != 0) return noErr;
     if (!input || input->mNumberBuffers == 0) return noErr;
+    if (input->mNumberBuffers > MaxChannels) { capture->fault.store(-4); WakeReader(capture); return noErr; }
     const auto channels = capture->format.mChannelsPerFrame;
     const auto sampleBytes = capture->format.mBitsPerChannel / 8;
     unsigned inputChannels = 0;
@@ -268,6 +404,7 @@ OSStatus CaptureIO(AudioObjectID, const AudioTimeStamp *, const AudioBufferList 
     for (unsigned i = 0; i < input->mNumberBuffers; ++i) {
         const auto &buffer = input->mBuffers[i];
         if (buffer.mNumberChannels == 0 || !buffer.mData) return noErr;
+        if (buffer.mNumberChannels > channels) { capture->fault.store(-4); WakeReader(capture); return noErr; }
         inputChannels += buffer.mNumberChannels;
         frames = std::min(frames, buffer.mDataByteSize / (sampleBytes * buffer.mNumberChannels));
     }
@@ -316,6 +453,35 @@ OSStatus CaptureIO(AudioObjectID, const AudioTimeStamp *, const AudioBufferList 
     return noErr;
 }
 
+OSStatus InputCaptureIO(AudioObjectID device, const AudioTimeStamp *now, const AudioBufferList *input,
+    const AudioTimeStamp *inputTime, AudioBufferList *output, const AudioTimeStamp *outputTime, void *context) {
+    // The IOProc is read-only. On HALs without per-IOProc stream usage support,
+    // silence only this client's unused output buffers, never another client's mix.
+    if (output) for (UInt32 i = 0; i < output->mNumberBuffers; ++i) {
+        auto &buffer = output->mBuffers[i];
+        if (buffer.mData && buffer.mDataByteSize) std::memset(buffer.mData, 0, buffer.mDataByteSize);
+    }
+    return CaptureIO(device, now, input, inputTime, output, outputTime, context);
+}
+
+void DisableCaptureOutputStreams(Capture *capture) {
+    const auto streams = ObjectList(capture->inputDevice, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
+    if (streams.empty()) return;
+    AudioObjectPropertyAddress address{kAudioDevicePropertyIOProcStreamUsage,
+        kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+    Boolean settable = false;
+    if (!AudioObjectHasProperty(capture->inputDevice, &address) ||
+        AudioObjectIsPropertySettable(capture->inputDevice, &address, &settable) != noErr || !settable) return;
+    const auto bytes = offsetof(AudioHardwareIOProcStreamUsage, mStreamIsOn) + streams.size() * sizeof(UInt32);
+    std::vector<unsigned char> storage(bytes, 0);
+    auto *usage = reinterpret_cast<AudioHardwareIOProcStreamUsage *>(storage.data());
+    usage->mIOProc = reinterpret_cast<void *>(capture->io);
+    usage->mNumberStreams = (UInt32)streams.size();
+    // Per-client IO configuration; this does not change the system output,
+    // device format, device volume or any other application's routing.
+    AudioObjectSetPropertyData(capture->inputDevice, &address, 0, nullptr, (UInt32)bytes, usage);
+}
+
 }
 
 int mp_default_output(char *uid, int capacity) {
@@ -344,6 +510,23 @@ int mp_outputs_json(char *json, int capacity) {
             NSString *uid = StringProperty(device, kAudioDevicePropertyDeviceUID);
             NSString *name = StringProperty(device, kAudioObjectPropertyName);
             if (uid.length) [result addObject:@{@"id": uid, @"name": name.length ? name : uid}];
+        }
+        return CopyJSON(result, json, capacity);
+    }
+}
+int mp_inputs_json(char *json, int capacity) {
+    @autoreleasepool {
+        NSMutableArray *result = [NSMutableArray array];
+        for (auto device : ObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyDevices)) {
+            NSString *uid = StringProperty(device, kAudioDevicePropertyDeviceUID);
+            if (!uid.length) continue;
+            AudioObjectID stream = kAudioObjectUnknown;
+            AudioStreamBasicDescription format{};
+            if (ReadInputFormat(device, &stream, &format) != 0) continue;
+            NSString *name = StringProperty(device, kAudioObjectPropertyName);
+            [result addObject:@{@"id": uid, @"name": name.length ? name : uid,
+                @"channels": @(format.mChannelsPerFrame), @"sampleRate": @(format.mSampleRate),
+                @"virtualDevice": @(UInt32Property(device, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeVirtual)}];
         }
         return CopyJSON(result, json, capacity);
     }
@@ -399,23 +582,8 @@ static int StartCapture(const char *uid, pid_t pid, bool includeChildren, int mu
             if (status != noErr) return status;
             if (pid <= 0) ReadSourceLayout(capture.get(), [NSString stringWithUTF8String:uid]);
             if (auto prepared = PrepareSource(capture.get()); prepared != 0) return prepared;
-            capture->formatQueue = dispatch_queue_create("com.zrim.miplaydesktop.capture-format", DISPATCH_QUEUE_SERIAL);
-            if (!capture->formatQueue) return -5;
-            capture->formatContext = std::make_shared<std::atomic<Capture *>>(capture.get());
-            auto formatContext = capture->formatContext;
-            capture->formatListener = ^(UInt32, const AudioObjectPropertyAddress *) {
-                auto *context = formatContext->load(std::memory_order_acquire);
-                if (!context) return;
-                AudioStreamBasicDescription current{};
-                AudioObjectPropertyAddress property{kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-                UInt32 bytes = sizeof(current);
-                if (AudioObjectGetPropertyData(context->tap, &property, 0, nullptr, &bytes, &current) != noErr) {
-                    context->fault.store(-14); WakeReader(context);
-                } else ObserveSourceFormat(context, current);
-            };
-            status = AudioObjectAddPropertyListenerBlock(capture->tap, &address, capture->formatQueue, capture->formatListener);
+            status = WatchSource(capture.get());
             if (status != noErr) return status;
-            capture->formatWatching = true;
             NSDictionary *aggregate = @{
                 @kAudioAggregateDeviceNameKey: @"MiPlay Desktop Capture",
                 @kAudioAggregateDeviceUIDKey: NSUUID.UUID.UUIDString,
@@ -449,19 +617,54 @@ int mp_start_process(const char *uid, int pid, int includeChildren, int mute, vo
     if (pid <= 1) { if (handle) *handle = nullptr; return -11; }
     return StartCapture(uid, pid, includeChildren != 0, mute, handle);
 }
+int mp_start_input(const char *uid, void **handle) {
+    @autoreleasepool {
+        if (!handle) return -1;
+        *handle = nullptr;
+        if (!uid || !*uid) return -1;
+        NSString *selected = [NSString stringWithUTF8String:uid];
+        if (!selected.length) return -1;
+        auto capture = std::make_unique<Capture>();
+        for (auto device : ObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyDevices)) {
+            if ([StringProperty(device, kAudioDevicePropertyDeviceUID) isEqualToString:selected]) {
+                capture->inputDevice = device;
+                break;
+            }
+        }
+        if (capture->inputDevice == kAudioObjectUnknown) return -15;
+        auto status = ReadInputFormat(capture->inputDevice, &capture->inputStream, &capture->format);
+        if (status != 0) return status;
+        // Authorization belongs to the main application. Never turn device
+        // enumeration or a headless engine start into an implicit permission prompt.
+        if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized)
+            return 0x7065726d;
+        ReadDeviceLayout(capture.get(), capture->inputDevice, kAudioObjectPropertyScopeInput);
+        if (auto prepared = PrepareSource(capture.get()); prepared != 0) return prepared;
+        status = WatchSource(capture.get());
+        if (status != noErr) return status;
+        status = AudioDeviceCreateIOProcID(capture->inputDevice, InputCaptureIO, capture.get(), &capture->io);
+        if (status != noErr) return status;
+        DisableCaptureOutputStreams(capture.get());
+        status = AudioDeviceStart(capture->inputDevice, capture->io);
+        if (status != noErr) return status;
+        capture->running = true;
+        if (auto fault = capture->fault.load(); fault != 0) return fault;
+        capture->mediaActivity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+            reason:@"MiPlay virtual audio input casting"];
+        *handle = capture.release();
+        return 0;
+    }
+}
 
 static int RefreshSource(Capture *capture) {
         if (auto fault = capture->fault.load(); fault != 0) return fault;
         // Worker-thread refresh only; no process discovery inside the audio callback.
         const auto now = mp_time_nanos();
-        if (capture->tap != kAudioObjectUnknown && now - capture->formatRefreshNs >= 1000000000ULL) {
+        if ((capture->tap != kAudioObjectUnknown || capture->inputDevice != kAudioObjectUnknown) && now - capture->formatRefreshNs >= 1000000000ULL) {
             capture->formatRefreshNs = now;
-            AudioStreamBasicDescription current{};
-            AudioObjectPropertyAddress address{kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-            UInt32 size = sizeof(current);
-            auto status = AudioObjectGetPropertyData(capture->tap, &address, 0, nullptr, &size, &current);
-            if (status != noErr) return -14;
-            if (!SameSourceFormat(current, capture->format)) return -13;
+            CheckObservedSource(capture);
+            if (auto fault = capture->fault.load(); fault != 0) return fault;
         }
         if (capture->processPID > 0 && now - capture->processRefreshNs >= 1000000000ULL) {
             capture->processRefreshNs = now;
@@ -486,6 +689,7 @@ int mp_read(void *handle, unsigned char *pcm, int capacity, uint64_t *endTimeNs)
         const auto read = capture->read.load(std::memory_order_relaxed);
         if (read == capture->write.load(std::memory_order_acquire)) return 0;
         const auto &block = capture->blocks[read];
+        RecordSourcePeaks(capture, block.bytes.data(), block.frames);
         if (!capture->legacyAdapter) {
             NSData *data = [NSJSONSerialization dataWithJSONObject:RawFormat(capture) options:0 error:nil];
             NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -518,6 +722,7 @@ int mp_read_raw(void *handle, unsigned char *pcm, int capacity, uint64_t *endTim
         const auto count = block.frames * capture->format.mChannelsPerFrame * (capture->format.mBitsPerChannel / 8);
         if ((unsigned)capacity < count) return -7;
         std::memcpy(pcm, block.bytes.data(), count);
+        RecordSourcePeaks(capture, block.bytes.data(), block.frames);
         *endTimeNs = block.endTimeNs;
         *discontinuity = block.discontinuity ? 1 : 0;
         capture->read.store((read + 1) % Slots, std::memory_order_release);
@@ -551,13 +756,16 @@ int mp_capture_info_json(void *handle, char *json, int capacity) {
         const auto read = capture->read.load(std::memory_order_relaxed);
         const auto write = capture->write.load(std::memory_order_acquire);
         NSDictionary *rawFormat = RawFormat(capture);
+        NSMutableArray *peaks = [NSMutableArray arrayWithCapacity:format.mChannelsPerFrame];
+        for (unsigned channel = 0; channel < format.mChannelsPerFrame; ++channel)
+            [peaks addObject:@(capture->sourceChannelPeakLevels[channel])];
         NSDictionary *adapter = nil;
         if (capture->legacyAdapter) {
             char json[4096];
             int length = mp_pcm_converter_info_json(capture->legacyAdapter, json, sizeof(json));
             if (length > 0) adapter = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:length] options:0 error:nil];
         }
-        return CopyJSON(@{
+        const auto result = CopyJSON(@{
             @"sourceFormat": @{@"sampleRate": @(format.mSampleRate), @"channels": @(format.mChannelsPerFrame),
                 @"bitsPerSample": @(format.mBitsPerChannel),
                 @"sampleType": (format.mFormatFlags & kAudioFormatFlagIsFloat) ? @"Float" : @"SignedInteger",
@@ -566,6 +774,7 @@ int mp_capture_info_json(void *handle, char *json, int capacity) {
                 ? @{@"sampleRate": @48000, @"channels": @2, @"bitsPerSample": @16,
                     @"sampleType": @"SignedInteger", @"interleaved": @YES} : rawFormat,
             @"sourceChannelLabels": rawFormat[@"channelLabels"],
+            @"sourceChannelPeakLevels": peaks,
             @"channelLayoutNamespace": rawFormat[@"channelLayoutNamespace"],
             @"capturedFrames": @(capture->capturedFrames.load(std::memory_order_relaxed)),
             @"droppedFrames": @(capture->droppedFrames.load(std::memory_order_relaxed)),
@@ -579,6 +788,8 @@ int mp_capture_info_json(void *handle, char *json, int capacity) {
             @"conversionBypassed": adapter[@"conversionBypassed"] ?: @NO,
             @"downmixPolicy": adapter[@"downmixPolicy"] ?: (id)NSNull.null
         }, json, capacity);
+        if (result > 0) capture->sourceChannelPeakLevels.fill(0.);
+        return result;
     }
 }
 void mp_stop(void *handle) { @autoreleasepool { delete static_cast<Capture *>(handle); } }
@@ -791,6 +1002,105 @@ void TestPcmPassthrough() {
     std::puts("48kHz PCM16 stereo: byte-exact bypass, no converter buffers, safe read capacity PASS");
 }
 
+void TestInputCallbackAndChannelPeaks() {
+    Capture capture;
+    constexpr unsigned channels = 16, frames = 5;
+    capture.format = {48000, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked,
+        channels * sizeof(float), 1, channels * sizeof(float), channels, 32, 0};
+    assert(PrepareSource(&capture) == 0);
+    std::vector<float> samples(frames * channels, 0.f);
+    samples[0] = .25f; samples[channels + 1] = -1.f;
+    samples[2] = std::numeric_limits<float>::quiet_NaN();
+    samples[3] = std::numeric_limits<float>::infinity(); samples[4] = 1.25f;
+    AudioBufferList input{1, {{channels, (UInt32)(samples.size() * sizeof(float)), samples.data()}}};
+    std::array<float, 64> unusedOutput; unusedOutput.fill(.75f);
+    AudioBufferList output{1, {{channels, (UInt32)sizeof(unusedOutput), unusedOutput.data()}}};
+    assert(InputCaptureIO(0, nullptr, &input, nullptr, &output, nullptr, &capture) == noErr);
+    for (float value : unusedOutput) assert(value == 0);
+    assert(capture.tap == kAudioObjectUnknown && capture.aggregate == kAudioObjectUnknown);
+    // No realtime metering, and rejected reads do not consume data or meter it.
+    for (double value : capture.sourceChannelPeakLevels) assert(value == 0.);
+    std::vector<unsigned char> raw(samples.size() * sizeof(float)); uint64_t timestamp; int discontinuity;
+    assert(mp_read_raw(&capture, raw.data(), 1, &timestamp, &discontinuity) == -7);
+    for (double value : capture.sourceChannelPeakLevels) assert(value == 0.);
+    assert(mp_read_raw(&capture, raw.data(), (int)raw.size(), &timestamp, &discontinuity) == raw.size());
+    assert(std::memcmp(raw.data(), samples.data(), raw.size()) == 0);
+    assert(capture.sourceChannelPeakLevels[0] == .25 && capture.sourceChannelPeakLevels[1] == 1.);
+    assert(capture.sourceChannelPeakLevels[2] == 0. && capture.sourceChannelPeakLevels[3] == 0.);
+    assert(capture.sourceChannelPeakLevels[4] == 1.);
+    char json[8192];
+    assert(mp_capture_info_json(&capture, json, 2) == -2);
+    assert(capture.sourceChannelPeakLevels[0] == .25);
+    const auto length = mp_capture_info_json(&capture, json, sizeof(json));
+    assert(length > 0);
+    NSDictionary *diagnostic = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:length] options:0 error:nil];
+    NSArray *peaks = diagnostic[@"sourceChannelPeakLevels"];
+    assert(peaks.count == channels && [peaks[0] doubleValue] == .25 && [peaks[1] doubleValue] == 1.);
+    for (double value : capture.sourceChannelPeakLevels) assert(value == 0.);
+    std::fill(samples.begin(), samples.end(), 0.f); samples[0] = .125f;
+    InputCaptureIO(0, nullptr, &input, nullptr, nullptr, nullptr, &capture);
+    assert(mp_read_raw(&capture, raw.data(), (int)raw.size(), &timestamp, &discontinuity) == raw.size());
+    assert(capture.sourceChannelPeakLevels[0] == .125 && capture.sourceChannelPeakLevels[1] == 0.);
+
+    for (unsigned bits : {16u, 24u, 32u}) {
+        Capture integer;
+        const unsigned bytes = bits / 8;
+        integer.format = {48000, kAudioFormatLinearPCM, kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            2 * bytes, 1, 2 * bytes, 2, bits, 0};
+        assert(PrepareSource(&integer) == 0);
+        std::vector<unsigned char> pair(2 * bytes, 0);
+        pair[bytes - 1] = 0x80; pair[2 * bytes - 1] = 0x40;
+        AudioBufferList list{1, {{2, (UInt32)pair.size(), pair.data()}}};
+        InputCaptureIO(0, nullptr, &list, nullptr, nullptr, nullptr, &integer);
+        std::vector<unsigned char> result(pair.size());
+        assert(mp_read_raw(&integer, result.data(), (int)result.size(), &timestamp, &discontinuity) == pair.size());
+        assert(result == pair);
+        assert(integer.sourceChannelPeakLevels[0] == 1. && integer.sourceChannelPeakLevels[1] == .5);
+    }
+    std::puts("Direct input IO: all 16 channels byte-exact, unused output silent, worker-only per-channel peak windows PASS");
+}
+
+void TestInputStateChanges() {
+    Capture capture;
+    capture.inputStream = 1234;
+    capture.format = {48000, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, 64, 1, 64, 16, 32, 0};
+    ObserveInputState(&capture, 0, 1234, capture.format);
+    assert(capture.fault == 0);
+    ObserveInputState(&capture, 0, 1235, capture.format);
+    assert(mp_wait_capture(&capture, 20) == -13);
+    capture.fault.store(0);
+    auto changed = capture.format; changed.mSampleRate = 96000;
+    ObserveInputState(&capture, 0, 1234, changed);
+    assert(mp_wait_capture(&capture, 20) == -13);
+    capture.fault.store(0); capture.waiting.store(true);
+    ObserveInputState(&capture, -15, 0, {});
+    assert(mp_wait_capture(&capture, 20) == -15 && !capture.waiting.load());
+    capture.fault.store(0);
+    ObserveInputState(&capture, -14, 1234, {});
+    assert(mp_wait_capture(&capture, 20) == -14);
+    capture.fault.store(0);
+    ObserveInputState(&capture, -2, 1234, changed);
+    assert(mp_wait_capture(&capture, 20) == -13);
+    assert(SupportedSourceFormat(capture.format));
+    changed = capture.format; changed.mChannelsPerFrame = 64;
+    assert(!SupportedSourceFormat(changed));
+    changed = capture.format; changed.mFormatID = kAudioFormatMPEG4AAC;
+    assert(!SupportedSourceFormat(changed));
+    // Public validation must reject an implicit/default input before querying HAL
+    // or permission. No real input device is enumerated or recorded by this test.
+    void *handle = reinterpret_cast<void *>(1);
+    assert(mp_start_input(nullptr, &handle) == -1 && handle == nullptr);
+    handle = reinterpret_cast<void *>(1);
+    assert(mp_start_input("", &handle) == -1 && handle == nullptr);
+    assert(mp_start_input("BlackHole16ch_UID", nullptr) == -1);
+    capture.inputDevice = 777; capture.aggregate = 888;
+    assert(capture.ioDevice() == 777);
+    capture.inputDevice = kAudioObjectUnknown;
+    assert(capture.ioDevice() == 888);
+    capture.aggregate = kAudioObjectUnknown;
+    std::puts("Direct input: explicit UID required, device loss/stream replacement/format faults wake reader, IO lifecycle target PASS");
+}
+
 int main() {
     @autoreleasepool {
         for (unsigned channels : {2u, 6u, 8u, 16u, 32u})
@@ -798,6 +1108,8 @@ int main() {
         TestQueueOverflow();
         TestPcmPassthrough();
         TestRawFormatsAndWait();
+        TestInputCallbackAndChannelPeaks();
+        TestInputStateChanges();
     }
     return 0;
 }

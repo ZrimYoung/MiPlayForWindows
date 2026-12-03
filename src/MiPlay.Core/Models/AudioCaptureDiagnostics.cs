@@ -20,6 +20,8 @@ public sealed record AudioCaptureDiagnostics(AudioCaptureFormat SourceFormat, Au
     public DateTimeOffset ObservedAt { get; init; }
     public string? DownmixPolicy { get; init; }
     public IReadOnlyList<uint>? SourceChannelLabels { get; init; }
+    // Windowed levels, not PCM. Missing or invalid levels mean unavailable.
+    public IReadOnlyList<double>? SourceChannelPeakLevels { get; init; }
     public string? ChannelLayoutNamespace { get; init; }
 
     internal static AudioCaptureDiagnostics? FromNativeJson(string json)
@@ -27,8 +29,12 @@ public sealed record AudioCaptureDiagnostics(AudioCaptureFormat SourceFormat, Au
         try
         {
             var snapshot = JsonSerializer.Deserialize<AudioCaptureDiagnostics>(json, NativeJson);
-            return snapshot is { SourceFormat.IsValid: true, DeliveredFormat.IsValid: true }
-                ? snapshot with { ObservedAt = DateTimeOffset.UtcNow } : null;
+            if (snapshot is not { SourceFormat.IsValid: true, DeliveredFormat.IsValid: true }) return null;
+            var peaks = snapshot.SourceChannelPeakLevels;
+            var validPeaks = peaks is not null && peaks.Count == snapshot.SourceFormat.Channels &&
+                peaks.All(level => double.IsFinite(level) && level is >= 0 and <= 1);
+            return snapshot with { ObservedAt = DateTimeOffset.UtcNow,
+                SourceChannelPeakLevels = validPeaks ? peaks : null };
         }
         catch (JsonException) { return null; }
     }

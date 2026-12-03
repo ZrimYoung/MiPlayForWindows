@@ -13,7 +13,7 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.6.4"
+VERSION = "0.6.12"
 
 
 def run(*args):
@@ -34,7 +34,7 @@ def main():
     if stage.exists():
         shutil.rmtree(stage)
     if args.platform == "macos":
-        app = stage / "MiPlay Desktop.app"
+        app = stage / "MiPlay.app"
         output = app / "Contents/MacOS"
         resources = app / "Contents/Resources"
         resources.mkdir(parents=True)
@@ -66,6 +66,11 @@ def main():
     else:
         run("bash", "native/macos/build.sh", output)
         run("bash", "native/macos/build-app.sh", output)
+        run(sys.executable, ROOT / "scripts/build-macos-icons.py", resources)
+        icon_info_path = resources / "AppIcon-info.plist"
+        with icon_info_path.open("rb") as file:
+            icon_info = plistlib.load(file)
+        icon_info_path.unlink()
         webp_notices = resources / "third-party/libwebp"
         webp_notices.mkdir(parents=True)
         webp_source = ROOT / "artifacts/dependencies/webp/libwebp-1.6.0"
@@ -89,14 +94,15 @@ def main():
             shutil.copy2(lame_source / name, lame_notices / name)
         shutil.copy2(lame_source.parent / "lame-3.100.tar.gz", lame_notices / "lame-3.100.tar.gz")
         with (app / "Contents/Info.plist").open("wb") as file:
-            plistlib.dump({"CFBundleName": "MiPlay Desktop", "CFBundleDisplayName": "MiPlay Desktop",
+            plistlib.dump({"CFBundleName": "MiPlay", "CFBundleDisplayName": "MiPlay",
                           "CFBundleIdentifier": "com.zrim.miplaydesktop", "CFBundleExecutable": "MiPlay.Desktop",
-                          "CFBundlePackageType": "APPL", "CFBundleShortVersionString": VERSION, "CFBundleVersion": "19",
+                          "CFBundlePackageType": "APPL", "CFBundleShortVersionString": VERSION, "CFBundleVersion": "27",
                           "LSMinimumSystemVersion": "14.2", "NSHighResolutionCapable": True, "LSMultipleInstancesProhibited": True,
                           "NSAudioCaptureUsageDescription": "捕获电脑正在播放的声音，并投放到你选择的小米妙播音箱。",
+                          "NSMicrophoneUsageDescription": "读取你选择的 BlackHole 虚拟声卡输入，用于音频投放和多声道信号检测。",
                           "NSLocalNetworkUsageDescription": "查找并连接同一局域网中的小米妙播音箱。",
                           "NSAppleEventsUsageDescription": "读取音乐应用当前歌曲信息，以获取对应的高清封面及歌词，并投放到所选设备。不会通过此权限操作播放。",
-                          "NSBonjourServices": ["_mi-connect._udp"]}, file)
+                          "NSBonjourServices": ["_mi-connect._udp"], **icon_info}, file)
         macho = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe"}
         executable = output / "MiPlay.Desktop"
         for binary in output.rglob("*"):
@@ -108,6 +114,7 @@ def main():
                     shutil.move(binary, resources / binary.name)
     shutil.copy2(ROOT / "packaging/desktop-dependencies.json", resources / "dependencies.json")
     shutil.copy2(ROOT / "docs/desktop-validation.md", resources / "VALIDATION.md")
+    shutil.copy2(ROOT / "docs/fusionplay-sender-compatibility.md", resources / "fusionplay-sender-compatibility.md")
     (resources / "TEST-BUILD.txt").write_text(
         "个人测试构建；真机兼容性、两小时播放和 Windows 安装验收尚需独立确认。\n"
         "上游主程序复用授权待确认。本测试包不代表公开分发许可。\n"
@@ -128,7 +135,7 @@ def main():
         run("codesign", "--force", "--sign", "-", app)
         run("codesign", "--verify", "--deep", "--strict", app)
         run(executable, "--self-check")
-    destination = artifacts / f"MiPlayDesktop-{VERSION}-{rid}.zip"
+    destination = artifacts / f"MiPlay-{VERSION}-{rid}.zip"
     destination.unlink(missing_ok=True)
     if args.platform == "macos":
         run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, destination)

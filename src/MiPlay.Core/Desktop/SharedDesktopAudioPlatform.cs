@@ -17,9 +17,11 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
     private Task? pump;
     private bool muted, disposed;
     public bool SupportsLocalMute => inner.SupportsLocalMute;
+    public bool SupportsInputCapture => inner.SupportsInputCapture;
     public event EventHandler? Suspending { add => inner.Suspending += value; remove => inner.Suspending -= value; }
     public AudioSourceItem GetDefaultOutputDevice() => inner.GetDefaultOutputDevice();
     public IReadOnlyList<AudioSourceItem> GetOutputDevices() => inner.GetOutputDevices();
+    public IReadOnlyList<AudioSourceItem> GetInputDevices() => inner.GetInputDevices();
     public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => inner.GetCandidateProcesses();
     public IMediaPacingClock CreateMediaClock() => inner.CreateMediaClock();
     public IAudioCaptureSource CreateCapture(CaptureSelection selection) => new Subscription(this, selection);
@@ -31,6 +33,8 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
         try
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (value && capture?.Selection is CaptureSelection.InputDevice)
+                throw new NotSupportedException("虚拟声卡输入模式不支持静音采集源，请通过系统输出路由选择本机是否出声。");
             if (capture?.Selection is CaptureSelection.SystemMix selection)
                 await capture.SwitchAsync(selection with { MuteLocalOutput = value }, token).ConfigureAwait(false);
             else if (capture?.Selection is CaptureSelection.Process process)

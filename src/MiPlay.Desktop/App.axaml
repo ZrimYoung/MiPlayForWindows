@@ -1,9 +1,9 @@
 <Application xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             x:Class="MiPlay.Desktop.App" RequestedThemeVariant="Light" Name="MiPlay Desktop">
+             x:Class="MiPlay.Desktop.App" RequestedThemeVariant="Light" Name="MiPlay">
   <Application.Styles><FluentTheme /></Application.Styles>
   <TrayIcon.Icons>
     <TrayIcons>
-      <TrayIcon Icon="/Assets/app.ico" ToolTipText="MiPlay Desktop" Clicked="ShowWindow">
+      <TrayIcon Icon="/Assets/app.ico" ToolTipText="MiPlay" Clicked="ShowWindow">
         <TrayIcon.Menu>
           <NativeMenu>
             <NativeMenuItem Header="打开 MiPlay" Click="ShowWindow" />

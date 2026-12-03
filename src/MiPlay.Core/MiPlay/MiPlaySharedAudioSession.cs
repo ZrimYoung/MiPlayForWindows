@@ -267,7 +267,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
                     .ConfigureAwait(false);
                 if (Capture.LastFailure is { } failure)
                     throw new global::MiPlay.Desktop.Services.AudioCaptureException("系统音频采集已中断。", failure);
-                var frame = await SourceBuffer.ReadFrameWithTimingOrSilenceAsync(cancellationToken)
+                var frame = await SourceBuffer.ReadCapturedFrameOrSilenceAsync(cancellationToken)
                     .ConfigureAwait(false);
                 // The tablet keeps the encoder input frame count continuous during
                 // capture recovery. Forward the complete zero frame to every route

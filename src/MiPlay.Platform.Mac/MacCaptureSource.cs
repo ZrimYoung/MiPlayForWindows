@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using DLNACast.Core.Abstractions;
 using DLNACast.Core.Audio;
 using DLNACast.Core.Models;
@@ -28,6 +29,7 @@ internal sealed class MacNativeCaptureBackend : IMacRawCaptureBackend
         // This mode retains the existing cross-device process mixdown behavior.
         CaptureSelection.Process process => NativeAudio.mp_start_process("", process.ProcessId, process.IncludeChildren ? 1 : 0,
             process.MuteLocalOutput ? 1 : 0, out handle),
+        CaptureSelection.InputDevice input => NativeAudio.mp_start_input(input.EndpointId, out handle),
         _ => throw new NotSupportedException("不支持此音频来源。")
     };
     public string ReadFormat(IntPtr handle)
@@ -101,13 +103,34 @@ internal sealed class MacCaptureSource(CaptureSelection selection, IMacRawCaptur
             var status = backend.Start(selection, out handle);
             if (status != 0)
             {
-                if (status == 0x7065726d) throw new UnauthorizedAccessException("系统未允许音频录制。");
+                if (status == 0x7065726d)
+                {
+                    if (selection is CaptureSelection.InputDevice) throw new AudioInputPermissionException();
+                    throw new UnauthorizedAccessException("系统未允许音频录制。");
+                }
+                if (status == -15 && selection is CaptureSelection.InputDevice)
+                    throw new AudioCaptureException("所选 BlackHole 虚拟声卡已断开，请确认驱动已安装并重新选择输入设备。");
                 if (status == -11) throw new AudioCaptureException("所选应用尚未输出音频或已经退出，请开始播放后重新选择。");
-                throw new AudioCaptureException($"无法开始音频采集（{status}），请检查系统音频录制权限和输出设备。");
+                throw new AudioCaptureException(selection is CaptureSelection.InputDevice
+                    ? $"无法读取所选虚拟声卡（{status}），请检查输入设备与麦克风权限。"
+                    : $"无法开始音频采集（{status}），请检查系统音频录制权限和输出设备。");
             }
             var json = backend.ReadFormat(handle);
             var format = MacRawPcmFormat.Parse(json);
-            if (pcmDestination is not null) adapter = createAdapter(json, format, pcmDestination, health);
+            if (pcmDestination is not null)
+            {
+                // A multi-channel virtual cable commonly carries stereo on 1/2.
+                // Preserve every raw channel, but do not attenuate those two by
+                // averaging them with the cable's unused silent channels.
+                var adapterJson = json;
+                if (selection is CaptureSelection.InputDevice)
+                {
+                    var adapterFormat = JsonNode.Parse(json)!.AsObject();
+                    adapterFormat["stereoPairOnly"] = true;
+                    adapterJson = adapterFormat.ToJsonString();
+                }
+                adapter = createAdapter(adapterJson, format, pcmDestination, health);
+            }
             var destination = rawDestination ?? adapter!;
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             health.Reset();
@@ -164,6 +187,8 @@ internal sealed class MacCaptureSource(CaptureSelection selection, IMacRawCaptur
                 if (count == -11) throw new AudioCaptureException("所选应用已退出，音频捕获已停止。");
                 if (count == -13) throw new AudioCaptureException("音源的采样率或声道格式已变化，请重新开始投放。");
                 if (count == -14) throw new AudioCaptureException("无法读取音源的新格式，请重新选择音频来源。");
+                if (count == -15 && selection is CaptureSelection.InputDevice)
+                    throw new AudioCaptureException("所选虚拟声卡已断开，音频捕获已停止。");
                 if (count < 0) throw new AudioCaptureException($"原始音频采集失败（{count}）。");
                 if (count == 0)
                 {

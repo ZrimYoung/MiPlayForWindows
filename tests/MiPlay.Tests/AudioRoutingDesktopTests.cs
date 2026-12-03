@@ -53,6 +53,62 @@ public sealed class AudioRoutingDesktopTests
         Assert.False(f.Sessions[0].Stopped);
         Assert.Single(f.Sessions);
     }
+
+    [Fact]
+    public async Task ExplicitVirtualInputStopsTapClearsMuteAndPersistsWithoutAutoCasting()
+    {
+        using var f = new Fixture();
+        await using (var c = f.Create())
+        {
+            await c.RefreshAsync(); await c.RefreshAudioSourcesAsync();
+            await c.SetMutedAsync(true); await c.SetSelectedAsync("a", true);
+            await c.SetAudioSourceAsync(new("input", InputDeviceId: "BlackHole16ch_UID"));
+            Assert.True(f.Sessions[0].Stopped);
+            Assert.False(c.Snapshot.Speakers.Single().Selected);
+            Assert.False(c.Snapshot.MuteLocalOutput);
+            Assert.False(c.Snapshot.SupportsLocalMute);
+            Assert.Equal(16, c.Snapshot.InputDevices!.Single().Channels);
+            await Assert.ThrowsAsync<NotSupportedException>(() => c.SetMutedAsync(true));
+            await c.SetSelectedAsync("a", true);
+            var selection = Assert.IsType<CaptureSelection.InputDevice>(f.Sessions[^1].Request!.Selection);
+            Assert.Equal("BlackHole16ch_UID", selection.EndpointId);
+            Assert.Equal("", f.Store.Load().AudioSource!.OutputDeviceId);
+        }
+        await using var restarted = f.Create();
+        Assert.Equal("input", restarted.Snapshot.AudioSource!.Mode);
+        Assert.Equal("BlackHole16ch_UID", restarted.Snapshot.AudioSource.InputDeviceId);
+        Assert.All(restarted.Snapshot.Speakers, s => Assert.False(s.Selected));
+        Assert.False(restarted.Snapshot.MuteLocalOutput);
+    }
+
+    [Fact]
+    public async Task MissingOrUnsupportedVirtualInputNeverFallsBackToTheMicrophoneOrStopsPlayback()
+    {
+        using var f = new Fixture(); await using var c = f.Create();
+        await c.RefreshAsync(); await c.SetSelectedAsync("a", true);
+        await Assert.ThrowsAsync<ArgumentException>(() => c.SetAudioSourceAsync(new("input")));
+        await Assert.ThrowsAsync<AudioCaptureException>(() => c.SetAudioSourceAsync(new("input", InputDeviceId: "gone")));
+        f.Platform.SupportsInputCapture = false;
+        await Assert.ThrowsAsync<NotSupportedException>(() => c.SetAudioSourceAsync(new("input", InputDeviceId: "BlackHole16ch_UID")));
+        Assert.True(c.Snapshot.Speakers.Single().Selected);
+        Assert.False(f.Sessions[0].Stopped);
+        Assert.Single(f.Sessions);
+    }
+
+    [Fact]
+    public async Task MissingSavedInputStopsWithCaptureErrorInsteadOfReadingDefaultInput()
+    {
+        using var f = new Fixture(); await using var c = f.Create();
+        await c.RefreshAsync();
+        await c.SetAudioSourceAsync(new("input", InputDeviceId: "BlackHole16ch_UID"));
+        f.Platform.InputConnected = false;
+        await c.SetSelectedAsync("a", true);
+        Assert.Single(f.Sessions);
+        Assert.Null(f.Sessions.Single().Request);
+        Assert.True(f.Sessions.Single().Stopped);
+        Assert.Equal("Capture", c.Snapshot.Speakers.Single().Failure);
+        Assert.False(c.Snapshot.Speakers.Single().Selected);
+    }
     [Fact]
     public async Task ManualRoutePersistsAndOfficialPairCannotBeOverridden()
     {
@@ -140,9 +196,13 @@ public sealed class AudioRoutingDesktopTests
     private sealed class Platform : IDesktopAudioPlatform
     {
         public bool SupportsLocalMute => true;
+        public bool SupportsInputCapture { get; set; } = true;
+        public bool InputConnected = true;
         public event EventHandler? Suspending { add {} remove {} }
         public AudioSourceItem GetDefaultOutputDevice() => new("default", "Default");
         public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [GetDefaultOutputDevice(), new("usb", "USB")];
+        public IReadOnlyList<AudioSourceItem> GetInputDevices() => InputConnected
+            ? [new("BlackHole16ch_UID", "BlackHole 16ch") { Channels = 16, SampleRate = 48000, VirtualDevice = true }] : [];
         public bool ActiveProcesses = true;
         public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => ActiveProcesses ? [new("process", "Test", Environment.ProcessId)] : [];
         public Capture? LastCapture;

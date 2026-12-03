@@ -352,6 +352,83 @@ public sealed class PcmFrameBuffer : IAsyncDisposable
         return frame.Bytes;
     }
 
+    /// <summary>
+    /// Uses capture arrival as the clock: queued frames, including a short
+    /// scheduling burst, are transferred immediately. Only an empty source
+    /// allows callback/packetization jitter before supplying recovery silence.
+    /// </summary>
+    internal async ValueTask<PcmFrameRead> ReadCapturedFrameOrSilenceAsync(
+        CancellationToken cancellationToken)
+    {
+        // The synthetic acoustic signal has no capture clock of its own.
+        // Keep its existing paced playback until that optional probe finishes.
+        bool playingProbe;
+        lock (_queueGate) playingProbe = _latencyProbe is not null;
+        if (playingProbe)
+            return await ReadFrameWithTimingOrSilenceAsync(cancellationToken).ConfigureAwait(false);
+        await _readClockGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            while (true)
+            {
+                Task available;
+                long remaining;
+                lock (_queueGate)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var now = Stopwatch.GetTimestamp();
+                    if (_queue.Count > 0)
+                    {
+                        var frame = _queue.Dequeue();
+                        _writableSlots?.Release();
+                        // No sleep after real capture has already supplied the
+                        // next frame. Downstream encoder/network backpressure
+                        // must not introduce a second, slower capture cadence.
+                        // A 512-sample 44.1 kHz callback becomes 557.28 output
+                        // samples. Complete 1024-sample frames therefore arrive
+                        // 11.61 or 23.22 ms apart, despite lasting 21.33 ms.
+                        // Allow one additional frame of arrival jitter before
+                        // treating an empty queue as a missing audio frame.
+                        Interlocked.Exchange(ref _nextReadTimestamp, now + 2 * _frameTimestampTicks);
+                        return frame;
+                    }
+                    if (_completed)
+                        throw new EndOfStreamException("The shared PCM producer completed.");
+                    var next = Interlocked.Read(ref _nextReadTimestamp);
+                    if (next == 0)
+                    {
+                        next = now + 2 * _frameTimestampTicks;
+                        Interlocked.Exchange(ref _nextReadTimestamp, next);
+                    }
+                    remaining = next - now;
+                    if (remaining <= 0)
+                    {
+                        Interlocked.Exchange(ref _nextReadTimestamp, now + _frameTimestampTicks);
+                        Interlocked.Increment(ref _underruns);
+                        return CreateLiveFrame(_silenceFrame, isBufferUnderrunSilence: true);
+                    }
+                    if (_frameAvailable.Task.IsCompleted)
+                        _frameAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    available = _frameAvailable.Task;
+                }
+                try
+                {
+                    await available.WaitAsync(
+                        TimeSpan.FromMilliseconds(Math.Max(1,
+                            Math.Ceiling(remaining * 1000d / Stopwatch.Frequency))),
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // Recheck the queue under its lock: capture may have arrived
+                    // at the same instant as the timeout.
+                }
+            }
+        }
+        finally { _readClockGate.Release(); }
+
+    }
+
     public async ValueTask<PcmFrameRead> ReadFrameWithTimingOrSilenceAsync(
         CancellationToken cancellationToken)
     {

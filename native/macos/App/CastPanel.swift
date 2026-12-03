@@ -39,6 +39,7 @@ struct CastPanel: View {
                         .buttonStyle(.plain).foregroundStyle(.secondary).help(engine.snapshot.discoveryMessage)
                         .accessibilityLabel("重新扫描音箱").disabled(!engine.connected || engine.snapshot.scanning)
                 }.padding(.horizontal, 3)
+                CastRouteControls(engine: engine)
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         if engine.snapshot.speakers.isEmpty { emptyState }
@@ -84,18 +85,20 @@ struct CastPanel: View {
     private var nowPlaying: some View { SystemMediaCard(media: media, fallbackSubtitle: engine.snapshot.captureDescription) }
     private var localOutput: some View {
         HStack(spacing: 12) {
-            Image(systemName: engine.snapshot.muteLocalOutput ? "speaker.slash" : "laptopcomputer")
+            Image(systemName: engine.snapshot.audioSource?.mode == "input" ? "waveform.path" : engine.snapshot.muteLocalOutput ? "speaker.slash" : "laptopcomputer")
                 .font(.system(size: 18, weight: .regular)).foregroundStyle(.secondary).frame(width: 26)
             VStack(alignment: .leading, spacing: 4) {
-                Text("本机同时出声").font(.system(size: 12, weight: .medium))
-                Text(engine.snapshot.muteLocalOutput ? "仅音箱播放 · 停止后恢复本机" : "关闭可尝试静音本机，仅在音箱播放")
+                Text(engine.snapshot.audioSource?.mode == "input" ? "驱动模式" : "本机同时出声").font(.system(size: 12, weight: .medium))
+                Text(engine.snapshot.audioSource?.mode == "input" ? "本机播放由系统音频路由决定" : engine.snapshot.muteLocalOutput ? "仅音箱播放 · 停止后恢复本机" : "关闭可尝试静音本机，仅在音箱播放")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            Toggle("本机同时出声", isOn: Binding(get: { !engine.snapshot.muteLocalOutput }, set: { engine.send("mute", value: !$0) }))
-                .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .disabled(!engine.connected || !engine.snapshot.supportsLocalMute)
-                .help("实验功能：系统采集期间静音本机，停止全部投放后恢复。")
+            if engine.snapshot.audioSource?.mode != "input" {
+                Toggle("本机同时出声", isOn: Binding(get: { !engine.snapshot.muteLocalOutput }, set: { engine.send("mute", value: !$0) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .disabled(!engine.connected || !engine.snapshot.supportsLocalMute)
+                    .help("实验功能：系统采集期间静音本机，停止全部投放后恢复。")
+            }
         }.padding(.horizontal, 15).padding(.vertical, 13)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 15))
             .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.04), lineWidth: 0.5))
@@ -151,9 +154,13 @@ private struct SpeakerRow: View {
     @State private var volume = 30.0
     @State private var draggingVolume = false
     @State private var hovering = false
+    private var joiningBlocked: Bool {
+        !card.selected && (engine.snapshot.playbackPaused == true || engine.snapshot.playbackControlBusy == true)
+    }
     private var status: String {
         if !card.online && !card.selected { return "离线 · 保留上次设置" }
         if card.state == "Idle" { return "点选加入投放" }
+        if card.state == "Paused" { return "已暂停投放" }
         if card.state == "Casting" { return card.message.isEmpty ? "正在投放" : card.message }
         return card.message
     }
@@ -178,18 +185,19 @@ private struct SpeakerRow: View {
                                 .font(.system(size: 9, weight: .medium)).foregroundStyle(accent)
                         }
                         HStack(spacing: 5) {
-                            if card.state == "Connecting" || card.state == "Reconnecting" { ProgressView().controlSize(.mini) }
+                            if card.isConnecting { ProgressView().controlSize(.mini) }
                             Text(status).font(.system(size: 10)).foregroundStyle(card.state == "Error" ? Color.red : Color.secondary)
                                 .lineLimit(2).multilineTextAlignment(.leading)
                         }
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: card.selected ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: card.selected ? (card.isActive ? "checkmark.circle.fill" : "minus.circle.fill") : "circle")
                         .font(.system(size: 21, weight: .regular)).foregroundStyle(card.selected ? accent : .primary.opacity(0.16))
                 }.contentShape(Rectangle())
             }
-            .buttonStyle(.plain).disabled(!engine.connected || (!card.online && !card.selected))
+            .buttonStyle(.plain).disabled(!engine.connected || (!card.online && !card.selected) || joiningBlocked)
             .accessibilityLabel("\(card.selected ? "停止投放到" : "投放到")\(card.name)")
+            .help(joiningBlocked ? "请先继续投放，再加入音箱。" : "\(card.name)：\(status)")
             if card.selected {
                 HStack(spacing: 10) {
                     Image(systemName: "speaker.wave.1.fill").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -197,6 +205,7 @@ private struct SpeakerRow: View {
                         draggingVolume = editing
                         if !editing { engine.send("volume", id: card.id, value: Int(volume.rounded())) }
                     }).controlSize(.small).accessibilityLabel("\(card.name)音量")
+                        .disabled(!engine.connected || !card.isActive)
                     Text(card.volume == nil && !draggingVolume ? "—" : "\(Int(volume))%")
                         .font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
                 }
@@ -240,20 +249,25 @@ private struct SpeakerRow: View {
 
 private struct LiveDiagnosticsPanel: View {
     @ObservedObject var engine: EngineClient
-    @State private var expanded = false
+    @State private var expanded = CommandLine.arguments.contains("--diagnostics-fixture")
     private var cards: [SpeakerCard] { engine.snapshot.speakers.filter { $0.diagnostics != nil } }
     var body: some View {
         if !cards.isEmpty {
             DisclosureGroup("实时诊断", isExpanded: $expanded) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("缓冲量是软件内部排队量，不代表实际听到声音的延迟。")
+                        Text("缓冲量与接收端上报延迟均非实测声学总延迟。会话时长包含暂停及重连时间。")
                             .font(.system(size: 10)).foregroundStyle(.secondary)
                         ForEach(cards) { card in
                             if let d = card.diagnostics {
                                 VStack(alignment: .leading, spacing: 5) {
                                     Text("\(card.name) · \(card.isDlna ? "DLNA" : "MiPlay")")
                                         .font(.system(size: 11, weight: .medium))
+                                    Text("\(d.transportStateDescription) · 会话 \(d.durationDescription)")
+                                    if !card.isDlna {
+                                        Text("接收端 \(d.receiverPlaybackDescription) · 上报延迟 \(d.receiverLatencyDescription)")
+                                        Text("接收 RTP \(d.receiverReportedRtpPacketCount.map(String.init) ?? "—") 包 · 接收码率 \(d.receiverBitrateDescription)")
+                                    }
                                     Text("缓冲 \(d.bufferedMilliseconds) ms · 欠载 \(d.underruns) · 溢出 \(d.overruns)")
                                     Text("编码排队 \(d.encoderPendingInputFrames) 帧 · 待发送 \(d.encoderBufferedAccessUnits) 帧")
                                     Text(String(format: "最大发送间隔 %.1f ms · 设备发送时间差 %.1f ms", d.maximumMediaSendGapMilliseconds, d.maximumInterReceiverSendSkewMilliseconds))

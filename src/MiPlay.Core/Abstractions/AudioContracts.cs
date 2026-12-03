@@ -16,6 +16,7 @@ public interface IAudioCaptureSource : IAsyncDisposable
 public interface IAudioSourceCatalog
 {
     IReadOnlyList<AudioSourceItem> GetOutputDevices();
+    IReadOnlyList<AudioSourceItem> GetInputDevices() => [];
     IReadOnlyList<AudioSourceItem> GetCandidateProcesses();
     IAudioCaptureSource CreateCapture(CaptureSelection selection);
 }

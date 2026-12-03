@@ -55,6 +55,8 @@ public sealed class DesktopStore
                     diagnostic?.MinimumEncodedAccessUnitAgeMilliseconds, diagnostic?.MaximumEncodedAccessUnitAgeMilliseconds,
                     diagnostic?.MaximumInterReceiverSendSkewMilliseconds, diagnostic?.BufferedAccessUnits,
                     diagnostic?.EncoderPendingInputFrames, diagnostic?.EncoderBufferedAccessUnits,
+                    diagnostic?.ReceiverPaused, diagnostic?.ReceiverReportedLatencyMilliseconds,
+                    diagnostic?.ReceiverReportedRtpPacketCount, diagnostic?.ReceiverReportedBitrate,
                     diagnostic?.PrePlayDiscardedAccessUnits,
                     diagnostic?.StartupPhase, diagnostic?.StartupElapsedMilliseconds,
                     diagnostic?.MaximumEncodedReadWaitMilliseconds, diagnostic?.MaximumMediaWriteMilliseconds,

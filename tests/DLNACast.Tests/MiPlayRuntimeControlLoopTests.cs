@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using DLNACast.Core.Abstractions;
+using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 
@@ -67,6 +68,137 @@ public sealed class MiPlayRuntimeControlLoopTests
         Assert.Equal("System Audio", info!.Title); Assert.Empty(info.Album); Assert.Empty(info.Art);
         Assert.Equal("", info.Lyrics);
         Assert.Equal(0UL, BinaryPrimitives.ReadUInt64BigEndian((await Until(0x56)).Payload));
+        Assert.False(harness.Loop.IsCompleted);
+    }
+
+    [Fact]
+    public async Task ExplicitReceiverPauseSurvivesSourceChangesAndExpiredMetadataUntilResume()
+    {
+        var state = new MiPlayMediaState();
+        var media = new MiPlayMediaSnapshot("First track", "Artist", "Album", "Apple Music", 200000, 20000, true);
+        state.Update(media);
+        await using var harness = await Harness.StartAsync(true, media: state);
+        AssertMediaState(await harness.ReadMediaTick(), playing: true);
+
+        await harness.ChangeReceiverPlayback(true).WaitAsync(harness.Token);
+        await harness.ReadUntil(MiPlayProtocolConstants.PauseCommand);
+        AssertMediaState(await harness.ReadMediaTick(), playing: false);
+
+        // New source metadata must not publish DeviceState=2 or media state=2
+        // while an explicit receiver pause remains in force.
+        media = media with { Title = "Second track", PositionMilliseconds = 30000 };
+        state.Update(media);
+        var changed = await harness.ReadMediaTick();
+        AssertMediaState(changed, playing: false);
+        Assert.Contains(changed, f => f.Command == MiPlayProtocolConstants.SetMediaInfoCommand &&
+            MiPlaySetMediaInfoPayloadCodec.TryDecode(f.Payload, out var info) && info!.Title == "Second track");
+        state.Update(media with { Playing = false });
+        AssertMediaState(await harness.ReadMediaTick(), playing: false);
+        state.Update(media with { Playing = true });
+        AssertMediaState(await harness.ReadMediaTick(), playing: false);
+
+        // Exercise the real six-second snapshot expiry, not just an explicit clear.
+        // The system-audio fallback must preserve the local pause as well.
+        var expired = false;
+        for (var i = 0; i < 8 && !expired; i++)
+        {
+            var tick = await harness.ReadMediaTick();
+            AssertMediaState(tick, playing: false);
+            expired = tick.Any(f => f.Command == MiPlayProtocolConstants.SetMediaInfoCommand &&
+                MiPlaySetMediaInfoPayloadCodec.TryDecode(f.Payload, out var info) && info!.Title == "System Audio");
+        }
+        Assert.True(expired);
+
+        state.Update(media with { Title = "After resume", PositionMilliseconds = 70000 });
+        var resume = harness.ChangeReceiverPlayback(false);
+        await harness.ReadUntil(MiPlayProtocolConstants.ResumeCommand);
+        await harness.ReadUntil(MiPlayProtocolConstants.ResumeCommand);
+        await resume.WaitAsync(harness.Token);
+        var resumed = await harness.ReadMediaTick();
+        AssertMediaState(resumed, playing: true);
+        Assert.Contains(resumed, f => f.Command == 0x005e && BinaryPrimitives.ReadUInt32BigEndian(f.Payload) == 2);
+        Assert.False(harness.Loop.IsCompleted);
+    }
+
+    [Fact]
+    public async Task SourcePlayerPauseNotificationDoesNotLatchTheNextSourceResume()
+    {
+        var state = new MiPlayMediaState();
+        var media = new MiPlayMediaSnapshot("Track", "Artist", "Album", "QQ Music", 200000, 20000, false);
+        state.Update(media);
+        await using var harness = await Harness.StartAsync(true, media: state);
+        AssertMediaState(await harness.ReadMediaTick(), playing: false);
+        await harness.Send(MiPlayProtocolConstants.NotifyCommand, 0x1234, Convert.FromHexString("0573746174650303"));
+        for (var i = 0; i < 100 && !harness.ReceiverPaused; i++) await Task.Delay(10, harness.Token);
+        Assert.True(harness.ReceiverPaused);
+
+        // The observed state=3 came from normal source media forwarding; it is
+        // not a local receiver-pause intent and must not veto player resume.
+        state.Update(media with { Playing = true });
+        var resumed = await harness.ReadMediaTick();
+        AssertMediaState(resumed, playing: true);
+        Assert.Contains(resumed, f => f.Command == 0x005e && BinaryPrimitives.ReadUInt32BigEndian(f.Payload) == 2);
+        Assert.DoesNotContain(resumed, f => f.Command == MiPlayProtocolConstants.PauseCommand || f.Command == MiPlayProtocolConstants.ResumeCommand);
+    }
+
+    private static void AssertMediaState(IReadOnlyList<MiPlayCommandFrame> frames, bool playing)
+    {
+        foreach (var frame in frames)
+        {
+            if (frame.Command == MiPlayProtocolConstants.SetMediaInfoCommand)
+            {
+                Assert.True(MiPlaySetMediaInfoPayloadCodec.TryDecode(frame.Payload, out var info));
+                Assert.Equal(playing ? 2 : 3, info!.DeviceState);
+            }
+            if (frame.Command == 0x005e)
+                Assert.Equal(playing ? 2u : 3u, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload));
+        }
+    }
+
+    [Fact]
+    public async Task RecoveredReceiverPauseRestorationDoesNotBroadcastOrChangeSharedCapture()
+    {
+        var state = new MiPlayMediaState();
+        state.Update(new("Track", "Artist", "Album", "Player", 200000, 20000, true));
+        await using var harness = await Harness.StartAsync(true, media: state);
+        AssertMediaState(await harness.ReadMediaTick(), playing: true);
+        var catalog = new ReadyAudioCatalog();
+        // Keep startup below its quorum: these two subscribers need real control
+        // registration, not an AAC publisher or fake network receiver.
+        await using var group = await MiPlaySharedAudioSession.StartAsync(catalog,
+            new CaptureSelection.SystemMix("test", "test"), "unused", participantCount: 3,
+            cancellationToken: harness.Token, encoderFactory: new QuietEncoderFactory());
+        await using var recovered = group.Subscribe(AudioChannelRoute.Stereo);
+        await using var healthy = group.Subscribe(AudioChannelRoute.Stereo);
+        recovered.RegisterPlaybackControl((request, token) =>
+            harness.ChangeReceiverPlayback(request.Command == MiPlaySharedPlaybackControlCommand.Pause));
+        var healthyCommands = 0;
+        healthy.RegisterPlaybackControl((_, _) => { Interlocked.Increment(ref healthyCommands); return Task.CompletedTask; });
+        harness.AttachSharedPlayback(recovered);
+
+        var pause = harness.Runner.RestoreReceiverPauseAsync(true, harness.Token);
+        await harness.ReadUntil(MiPlayProtocolConstants.PauseCommand);
+        await pause.WaitAsync(harness.Token);
+        Assert.True(harness.Runner.ReceiverPaused);
+        AssertMediaState(await harness.ReadMediaTick(), playing: false);
+        Assert.Equal(0, Volatile.Read(ref healthyCommands));
+        Assert.False(catalog.Capture.Stopped);
+
+        var resume = harness.Runner.RestoreReceiverPauseAsync(false, harness.Token);
+        await harness.ReadUntil(MiPlayProtocolConstants.ResumeCommand);
+        await harness.ReadUntil(MiPlayProtocolConstants.ResumeCommand);
+        await resume.WaitAsync(harness.Token);
+        AssertMediaState(await harness.ReadMediaTick(), playing: true);
+        Assert.Equal(0, Volatile.Read(ref healthyCommands));
+        Assert.False(catalog.Capture.Stopped);
+
+        // Verify the same attached group really does receive ordinary global
+        // controls, so the absence above proves restoration bypassed fan-out.
+        var broadcastPause = harness.Runner.PauseReceiverAsync(harness.Token);
+        await harness.ReadUntil(MiPlayProtocolConstants.PauseCommand);
+        await broadcastPause.WaitAsync(harness.Token);
+        Assert.Equal(1, Volatile.Read(ref healthyCommands));
+        Assert.False(catalog.Capture.Stopped);
         Assert.False(harness.Loop.IsCompleted);
     }
 
@@ -207,21 +339,28 @@ public sealed class MiPlayRuntimeControlLoopTests
         public MiPlayLegacySystemAudioSessionRunner Runner { get; }
         public Task Loop { get; }
         private readonly object volume;
+        private readonly object playback;
+        private readonly MiPlayControlConnection connection;
+        public bool ReceiverPaused => (bool)playback.GetType().GetProperty("ReceiverPaused")!.GetValue(playback)!;
 
         private Harness(TcpClient source, TcpClient peer, bool tabletHeartbeat, bool observe, MiPlayMediaState? media)
         {
             Runner = new(new UnusedAudioCatalog(), observeReceiverState: observe, mediaState: media);
             Source = source;
             Peer = peer;
+            connection = new(source.GetStream(), (IPEndPoint)source.Client.LocalEndPoint!,
+                (IPEndPoint)source.Client.RemoteEndPoint!);
             var runnerType = typeof(MiPlayLegacySystemAudioSessionRunner);
             object CreateNested(string name) => Activator.CreateInstance(
                 runnerType.GetNestedType(name, BindingFlags.NonPublic)!, nonPublic: true)!;
             volume = CreateNested("ActiveVolumeControl");
-            var playback = CreateNested("ActiveSourcePlaybackControl");
+            playback = CreateNested("ActiveSourcePlaybackControl");
+            runnerType.GetField("activeSourcePlaybackControl", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(Runner, playback);
             var timeline = CreateNested("ActiveMediaTimeline");
             var run = runnerType.GetMethod("RunRuntimeControlsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             Loop = (Task)run.Invoke(Runner,
-                [source.GetStream(), Stopwatch.GetTimestamp() - 5 * Stopwatch.Frequency, volume, playback,
+                [connection, Stopwatch.GetTimestamp() - 5 * Stopwatch.Frequency, volume, playback,
                     new MiPlayRuntimeTimeOffsetControl(), timeline, Token, tabletHeartbeat,
                     (Action<string>)(_ => { }), null, null, null, null, null])!;
         }
@@ -239,6 +378,44 @@ public sealed class MiPlayRuntimeControlLoopTests
 
         public Task ChangeVolume(int value) => (Task)volume.GetType().GetMethod("EnqueueAsync")!
             .Invoke(volume, [value, Token])!;
+
+        public void AttachSharedPlayback(MiPlaySharedAudioSession.MiPlaySharedAudioSubscription subscription) =>
+            typeof(MiPlayLegacySystemAudioSessionRunner)
+                .GetField("activeSharedPlaybackSubscription", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(Runner, subscription);
+
+        public Task ChangeReceiverPlayback(bool paused)
+        {
+            var commandType = typeof(MiPlayLegacySystemAudioSessionRunner).GetNestedType("SourcePlaybackCommand", BindingFlags.NonPublic)!;
+            var method = playback.GetType().GetMethod("EnqueueAsync", [commandType, typeof(CancellationToken)])!;
+            return (Task)method.Invoke(playback, [Enum.Parse(commandType, paused ? "PauseReceiver" : "ResumeReceiver"), Token])!;
+        }
+
+        public async Task<MiPlayCommandFrame> ReadUntil(ushort command)
+        {
+            for (var i = 0; i < 32; i++)
+            {
+                var frame = await Read();
+                if (frame.Command == MiPlayProtocolConstants.HeartbeatCommand)
+                    await Send(MiPlayProtocolConstants.HeartbeatAcknowledgementCommand, frame.Sequence);
+                if (frame.Command == command) return frame;
+            }
+            throw new InvalidOperationException($"Command 0x{command:X4} was not sent.");
+        }
+
+        public async Task<IReadOnlyList<MiPlayCommandFrame>> ReadMediaTick()
+        {
+            var frames = new List<MiPlayCommandFrame>();
+            for (var i = 0; i < 32; i++)
+            {
+                var frame = await Read();
+                if (frame.Command == MiPlayProtocolConstants.HeartbeatCommand)
+                    await Send(MiPlayProtocolConstants.HeartbeatAcknowledgementCommand, frame.Sequence);
+                frames.Add(frame);
+                if (frame.Command == 0x0056) return frames;
+            }
+            throw new InvalidOperationException("The runtime media-position update was not sent.");
+        }
 
         public async Task<MiPlayCommandFrame> Read()
         {
@@ -262,6 +439,7 @@ public sealed class MiPlayRuntimeControlLoopTests
             Lifetime.Cancel();
             try { await Loop; }
             catch { /* Assertions above own the expected failure. Always drain the loop before closing sockets. */ }
+            await connection.DisposeAsync();
             Source.Dispose();
             Peer.Dispose();
             Lifetime.Dispose();
@@ -273,5 +451,47 @@ public sealed class MiPlayRuntimeControlLoopTests
         public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [];
         public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
         public IAudioCaptureSource CreateCapture(CaptureSelection selection) => throw new NotSupportedException();
+    }
+
+    private sealed class ReadyAudioCatalog : IAudioSourceCatalog
+    {
+        public ReadyCapture Capture { get; } = new();
+        public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [];
+        public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
+        public IAudioCaptureSource CreateCapture(CaptureSelection selection) => Capture;
+    }
+
+    private sealed class ReadyCapture : IAudioCaptureSource
+    {
+        public bool Stopped;
+        public CaptureSelection Selection => new CaptureSelection.SystemMix("test", "test");
+        public bool IsRunning => !Stopped;
+        public CaptureHealth Health => new(DateTimeOffset.UtcNow, null, null, 0);
+        public event EventHandler<Exception>? CaptureFailed { add { } remove { } }
+        public Task StartAsync(PcmFrameBuffer destination, CancellationToken token)
+        {
+            var frame = new byte[destination.FrameByteCount];
+            for (var i = 0; i < 32; i++) destination.Write(frame, 1_000_000UL + (ulong)i * 21_333);
+            return Task.CompletedTask;
+        }
+        public Task StopAsync() { Stopped = true; return Task.CompletedTask; }
+        public ValueTask DisposeAsync() { Stopped = true; return ValueTask.CompletedTask; }
+    }
+
+    private sealed class QuietEncoderFactory : IAacEncoderFactory
+    {
+        public IAacEncoder Start(string ffmpegPath, int bitrate) => new QuietEncoder();
+    }
+
+    private sealed class QuietEncoder : IAacEncoder
+    {
+        public ValueTask WritePcmAsync(ReadOnlyMemory<byte> pcm, CancellationToken token) => ValueTask.CompletedTask;
+        public ValueTask CompleteInputAsync(CancellationToken token) => ValueTask.CompletedTask;
+        public async ValueTask<byte[]?> ReadAccessUnitAsync(CancellationToken token)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return null;
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

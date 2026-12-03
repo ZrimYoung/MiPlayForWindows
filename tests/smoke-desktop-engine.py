@@ -47,11 +47,20 @@ with tempfile.TemporaryDirectory(prefix="miplay-ipc-") as profile:
         assert initial["synchronizedPlayback"]
         assert initial["audioSource"]["mode"] == "system"
         assert not initial["dlnaEnabled"]
+        assert initial["masterVolume"] is None
+        assert initial["canAdjustMasterVolume"] is False
+        assert initial["canControlPlayback"] is False
+        assert initial["playbackPaused"] is False
+        assert initial["playbackControlBusy"] is False
         for command in [
+            {"command":"masterVolume", "value":101},
+            {"command":"playbackPaused", "value":"invalid"},
             {"command":"audioSource", "value":{"mode":"process", "processId":-1}},
             {"command":"channelRoute", "id":"missing", "value":"Bogus"}]:
             child.stdin.write((json.dumps(command) + "\n").encode()); child.stdin.flush()
             assert event("error")["message"]
+        child.stdin.write(b'{"command":"playbackPaused","value":true}\n'); child.stdin.flush()
+        assert event("error")["message"] == "当前没有可控制的 MiPlay 投放。"
         child.stdin.write(b'{"command":"audioSources"}\n'); child.stdin.flush()
         source_snapshot = event("snapshot")["snapshot"]
         assert not any(s["selected"] for s in source_snapshot["speakers"])

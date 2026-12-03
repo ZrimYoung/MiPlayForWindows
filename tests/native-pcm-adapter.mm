@@ -15,10 +15,11 @@ namespace {
 constexpr unsigned Frames = 2048;
 using Output = std::array<unsigned char, 65536>;
 
-std::string Format(double rate, unsigned channels, unsigned bits = 32, bool floating = true, NSArray *labels = nil) {
+std::string Format(double rate, unsigned channels, unsigned bits = 32, bool floating = true, NSArray *labels = nil, bool stereoPairOnly = false) {
     NSMutableDictionary *format = [@{@"sampleRate": @(rate), @"channels": @(channels), @"bitsPerSample": @(bits),
         @"sampleType": floating ? @"Float" : @"SignedInteger", @"interleaved": @YES} mutableCopy];
     if (labels) { format[@"channelLabels"] = labels; format[@"channelLayoutNamespace"] = @"coreaudio"; }
+    if (stereoPairOnly) format[@"stereoPairOnly"] = @YES;
     NSData *data = [NSJSONSerialization dataWithJSONObject:format options:0 error:nil];
     return std::string((const char *)data.bytes, data.length);
 }
@@ -97,6 +98,40 @@ void TestDiscrete(unsigned channels) {
     auto peaks = Peaks(output, all.Convert(source.data(), (int)(source.size() * sizeof(float)), output));
     assert(std::abs(peaks[0] - 31130) <= 2 && std::abs(peaks[1] - 31130) <= 2);
     std::printf("%uch unknown layout: every channel contributes, explicit side averaging/headroom PASS\n", channels);
+}
+
+void TestFirstStereoPair() {
+    for (unsigned active : {0u, 1u, 2u, 15u}) {
+        Adapter adapter(Format(48000, 16, 32, true, nil, true));
+        std::vector<float> source(Frames * 16, 0.f);
+        for (unsigned f = 0; f < Frames; ++f) source[f * 16 + active] = .2f;
+        const auto saved = source;
+        Output output;
+        const int count = adapter.Convert(source.data(), (int)(source.size() * sizeof(float)), output);
+        assert(count == Frames * 4 && source == saved);
+        const auto peaks = Peaks(output, count);
+        assert(std::abs(peaks[0] - (active == 0 ? 6554 : 0)) <= 1);
+        assert(std::abs(peaks[1] - (active == 1 ? 6554 : 0)) <= 1);
+        assert([adapter.Info()[@"downmixPolicy"] isEqual:@"FirstStereoPair"]);
+    }
+    for (double rate : {44100., 96000.}) {
+        Adapter multichannel(Format(rate, 16, 32, true, nil, true));
+        Adapter reference(Format(rate, 2));
+        std::vector<float> raw(Frames * 16, .8f), stereo(Frames * 2);
+        Output actual, expected;
+        for (unsigned block = 0; block < 12; ++block) {
+            for (unsigned f = 0; f < Frames; ++f) {
+                const auto value = (float)(.2 * std::sin(2 * M_PI * 440 * ((uint64_t)block * Frames + f) / rate));
+                raw[f * 16] = stereo[f * 2] = value;
+                raw[f * 16 + 1] = stereo[f * 2 + 1] = -value;
+            }
+            const auto saved = raw;
+            const int size = multichannel.Convert(raw.data(), (int)(raw.size() * sizeof(float)), actual);
+            const int referenceSize = reference.Convert(stereo.data(), (int)(stereo.size() * sizeof(float)), expected);
+            assert(size >= 0 && size == referenceSize && std::memcmp(actual.data(), expected.data(), size) == 0 && raw == saved);
+        }
+    }
+    std::puts("Virtual 16ch input: first stereo pair retains full amplitude, ignores other channels, matches stereo resampling PASS");
 }
 
 void TestKnownLayout() {
@@ -194,7 +229,7 @@ void TestFailuresAndLifetime() {
         assert(mp_pcm_converter_create(json, &handle) < 0 && handle == nullptr);
     }
     for (const auto &format : {Format(48000, 0), Format(48000, 33), Format(4000, 2), Format(384000, 2),
-         Format(48000, 2, 24, true), Format(48000, 2, 8, false)}) {
+         Format(48000, 2, 24, true), Format(48000, 2, 8, false), Format(48000, 1, 32, true, nil, true)}) {
         void *handle = (void *)1;
         assert(mp_pcm_converter_create(format.c_str(), &handle) < 0 && handle == nullptr);
     }
@@ -242,6 +277,7 @@ void TestDiscontinuityReset() {
 
 int main() { @autoreleasepool {
     TestPassthrough();
+    TestFirstStereoPair();
     for (unsigned channels : {6u, 8u, 16u, 32u}) TestDiscrete(channels);
     TestKnownLayout();
     TestIntegerPrecisions();

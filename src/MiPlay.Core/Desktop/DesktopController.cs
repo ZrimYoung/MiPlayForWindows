@@ -13,7 +13,10 @@ public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool S
     string DiscoveryMessage, bool MuteLocalOutput, bool SupportsLocalMute, long Revision = 0,
     bool SynchronizedPlayback = true, int AudioBitRate = MiPlayProtocolConstants.AacBitRate,
     DesktopAudioSource? AudioSource = null, IReadOnlyList<AudioSourceItem>? OutputDevices = null,
-    IReadOnlyList<AudioSourceItem>? CandidateProcesses = null, bool DlnaEnabled = false);
+    IReadOnlyList<AudioSourceItem>? CandidateProcesses = null, bool DlnaEnabled = false,
+    IReadOnlyList<AudioSourceItem>? InputDevices = null,
+    int? MasterVolume = null, bool CanAdjustMasterVolume = false,
+    bool CanControlPlayback = false, bool PlaybackPaused = false, bool PlaybackControlBusy = false);
 
 /// <summary>UI-independent multi-speaker commands, persistence and continuous discovery.</summary>
 public sealed class DesktopController : IAsyncDisposable
@@ -29,13 +32,20 @@ public sealed class DesktopController : IAsyncDisposable
     private readonly Func<string>? encoderPath;
     private readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Task> topologyStops = [];
+    private readonly List<Task> recoveryTasks = [];
     private readonly SemaphoreSlim configurationGate = new(1, 1);
     private readonly SemaphoreSlim scanGate = new(1, 1);
     private readonly SemaphoreSlim audioSourcesGate = new(1, 1);
-    private IReadOnlyList<AudioSourceItem> outputDevices = [], candidateProcesses = [];
+    private IReadOnlyList<AudioSourceItem> outputDevices = [], candidateProcesses = [], inputDevices = [];
     private readonly SemaphoreSlim groupVolumeGate = new(1, 1);
+    private readonly SemaphoreSlim masterVolumeGate = new(1, 1);
+    private readonly SemaphoreSlim playbackControlGate = new(1, 1);
+    private readonly Dictionary<string, double> mutedBalance = new(StringComparer.OrdinalIgnoreCase);
+    private long masterVolumeRevision;
+    private bool playbackControlBusy;
     private readonly CancellationTokenSource lifetime = new();
     private readonly TimeSpan scanInterval, offlineAfter;
+    private readonly TimeSpan? retryDelay;
     private readonly Func<DateTimeOffset> now;
     private DesktopSettings settings;
     private Task? discoveryTask;
@@ -46,21 +56,24 @@ public sealed class DesktopController : IAsyncDisposable
 
     public DesktopController(IDesktopAudioPlatform platform, ISpeakerDiscovery discovery, DesktopStore store,
         Func<ICastSession>? sessionFactory = null, Func<string>? encoderPath = null,
-        TimeSpan? scanInterval = null, TimeSpan? offlineAfter = null, Func<DateTimeOffset>? now = null)
+        TimeSpan? scanInterval = null, TimeSpan? offlineAfter = null, Func<DateTimeOffset>? now = null,
+        TimeSpan? retryDelay = null)
     {
         this.platform = new(platform); this.discovery = discovery; this.store = store;
         if (discovery is SpeakerDiscovery networkDiscovery)
-            networkDiscovery.CanReadIdentity = id => { lock (sync) return !entries.TryGetValue(id, out var e) || !e.Wanted; };
+            networkDiscovery.CanReadIdentity = id => { lock (sync) return !entries.TryGetValue(id, out var e) ||
+                !e.Wanted || e.Status.State == DesktopCastState.WaitingForDevice; };
         group = new(this.platform, prepareChannelRoutes: () => { lock (sync) return settings?.Speakers?.Values.Any(p => p.ChannelRoute != "Stereo" && string.IsNullOrEmpty(p.GroupId)) == true; });
         this.sessionFactory = sessionFactory;
         this.encoderPath = encoderPath;
         this.scanInterval = scanInterval ?? TimeSpan.FromSeconds(2);
         this.offlineAfter = offlineAfter ?? TimeSpan.FromSeconds(18);
+        this.retryDelay = retryDelay;
         this.now = now ?? (() => DateTimeOffset.UtcNow);
         settings = store.Load();
         if (!MiPlayAudioQuality.IsSupported(settings.AudioBitRate)) settings = settings with { AudioBitRate = 256_000 };
-        settings = settings with { Speakers = settings.Speakers ?? new(), MuteLocalOutput = settings.MuteLocalOutput && platform.SupportsLocalMute,
-            AudioSource = settings.AudioSource is { Mode: "system" } saved ? saved : new() };
+        settings = settings with { Speakers = settings.Speakers ?? new(), MuteLocalOutput = settings.MuteLocalOutput && platform.SupportsLocalMute && settings.AudioSource?.Mode != "input",
+            AudioSource = settings.AudioSource is { Mode: "system" or "input" } saved ? saved : new() };
         if (discovery is SpeakerDiscovery allDiscovery) allDiscovery.DlnaEnabled = settings.DlnaEnabled;
         foreach (var (id, value) in settings.Speakers)
         {
@@ -79,14 +92,21 @@ public sealed class DesktopController : IAsyncDisposable
         get
         {
             lock (sync)
+            {
+                var volumeTargets = GetVolumeTargetsLocked();
+                var playbackTargets = GetPlaybackTargetsLocked();
                 return new(entries.Values.Select(e => new SpeakerCard(e.Id, e.Preferences.Name, e.Preferences.Model,
                     e.Online, e.Wanted, e.Status.State.ToString(), e.Status.Message,
-                    e.Status.State == DesktopCastState.Casting ? e.Service.ReceiverVolume ?? e.Preferences.Volume : e.Preferences.Volume,
+                    IsCasting(e) ? e.Service.ReceiverVolume ?? e.Preferences.Volume : e.Preferences.Volume,
                     e.Preferences.DelayMilliseconds,
                     e.Preferences.GroupId, e.Preferences.GroupName, e.Preferences.Channel, e.Status.Failure.ToString(),
-                    e.Speaker?.Transport ?? e.Preferences.Transport, e.Preferences.ChannelRoute, DesktopDiagnostic.From(e.Status.Diagnostics))).ToArray(),
-                    scanning, discoveryMessage, settings.MuteLocalOutput, platform.SupportsLocalMute, ++revision,
-                    settings.SynchronizedPlayback, settings.AudioBitRate, settings.AudioSource, outputDevices, candidateProcesses, settings.DlnaEnabled);
+                    e.Speaker?.Transport ?? e.Preferences.Transport, e.Preferences.ChannelRoute, DesktopDiagnostic.From(e.Status.Diagnostics, e.Service.CastDurationSeconds))).ToArray(),
+                    scanning, discoveryMessage, settings.MuteLocalOutput, platform.SupportsLocalMute && settings.AudioSource?.Mode != "input", ++revision,
+                    settings.SynchronizedPlayback, settings.AudioBitRate, settings.AudioSource, outputDevices, candidateProcesses, settings.DlnaEnabled, inputDevices,
+                    volumeTargets.Length == 0 ? null : volumeTargets.Max(t => t.Volume), volumeTargets.Length > 0,
+                    playbackTargets.Length > 0 && !HasStartingMiPlayLocked(),
+                    playbackTargets.Length > 0 && playbackTargets.All(e => e.Service.ReceiverPaused), playbackControlBusy);
+            }
         }
     }
     public void StartDiscovery()
@@ -120,17 +140,42 @@ public sealed class DesktopController : IAsyncDisposable
             var found = await discovery.SearchAsync(lifetime.Token).ConfigureAwait(false);
             lock (sync)
             {
+                var observedAt = now();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var speaker in found)
                 {
                     if (speaker.Transport == "DLNA" && !settings.DlnaEnabled) continue;
+                    seen.Add(speaker.Id);
                     if (!entries.TryGetValue(speaker.Id, out var entry))
                         entries[speaker.Id] = entry = CreateEntry(speaker.Id, new(speaker.Name, speaker.Model, Transport: speaker.Transport));
-                    entry.Speaker = speaker; entry.LastSeen = now(); entry.Online = true;
+                    entry.Speaker = speaker; entry.LastSeen = observedAt; entry.Online = true;
+                    entry.MissingSince = null; entry.AbsenceConfirmed = false;
                     entry.Preferences = entry.Preferences with { Name = speaker.Name, Model = speaker.Model, Transport = speaker.Transport };
                     if (speaker.Identity is { } identity) ApplyIdentity(entry, identity);
                 }
                 foreach (var entry in entries.Values)
-                    if (now() - entry.LastSeen > offlineAfter) entry.Online = entry.Status.State == DesktopCastState.Casting;
+                {
+                    if (!seen.Contains(entry.Id))
+                    {
+                        entry.MissingSince ??= observedAt;
+                        if (observedAt - entry.MissingSince >= offlineAfter) entry.AbsenceConfirmed = true;
+                        if (entry.Recovery is { } pending && entry.AbsenceConfirmed) pending.SawAbsence = true;
+                    }
+                    if (observedAt - entry.LastSeen > offlineAfter) entry.Online = IsCasting(entry);
+                }
+                CancelUnanchoredRecoveriesLocked();
+                foreach (var entry in entries.Values.Where(e => e.Recovery is not null && seen.Contains(e.Id)))
+                {
+                    var pending = entry.Recovery!;
+                    if (!pending.SawAbsence || pending.Queued || !MatchesRecoveryIdentity(entry, pending)) continue;
+                    if (playbackControlBusy || entries.Values.Any(e => e.Wanted && IsCasting(e) &&
+                        (e.Speaker?.Transport ?? e.Preferences.Transport) == "MiPlay" && e.Service.ReceiverPaused))
+                    {
+                        entry.Status = entry.Status with { Message = "已重新发现，继续投放后自动补连" };
+                        continue;
+                    }
+                    QueueRecoveryLocked(entry, pending);
+                }
                 var count = entries.Values.Count(e => e.Online);
                 discoveryMessage = count > 0 ? $"{count} 台音箱在线 · 自动发现中" : "正在持续查找 · 请将音箱与电脑连接到同一网络";
                 // Discovery metadata alone need not write the settings on every scan.
@@ -155,8 +200,13 @@ public sealed class DesktopController : IAsyncDisposable
             if (selected && modeChanging) throw new InvalidOperationException("正在切换投放模式，请稍后选择音箱。");
             if (selected && entry.TopologyChanging) throw new InvalidOperationException("组合信息正在更新，请稍后重新选择。");
             if (selected && !entry.Online) throw new InvalidOperationException("音箱离线，等待重新发现后再试。");
+            var playbackTargets = GetPlaybackTargetsLocked();
+            if (selected && !entry.Wanted && (playbackControlBusy ||
+                playbackTargets.Length > 0 && playbackTargets.All(e => e.Service.ReceiverPaused)))
+                throw new InvalidOperationException("请先继续投放，再加入音箱。");
             entry.Wanted = selected;
-            if (!selected) entry.StartCancellation?.Cancel();
+            if (!selected) { entry.Recovery = null; entry.StartCancellation?.Cancel(); }
+            CancelUnanchoredRecoveriesLocked();
         }
         Publish();
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
@@ -210,7 +260,7 @@ public sealed class DesktopController : IAsyncDisposable
             await SetGroupVolumeAsync(groupId, volume).ConfigureAwait(false);
             return;
         }
-        lock (sync) { entry.Preferences = entry.Preferences with { Volume = volume }; Save(entry); }
+        lock (sync) { entry.Preferences = entry.Preferences with { Volume = volume }; entry.Service.RequestVolume(volume); Save(entry); }
         Publish();
         await ApplyVolumeAsync(entry, volume).ConfigureAwait(false);
     }
@@ -231,6 +281,7 @@ public sealed class DesktopController : IAsyncDisposable
                 foreach (var entry in members)
                 {
                     entry.Preferences = entry.Preferences with { Volume = volume };
+                    entry.Service.RequestVolume(volume);
                     settings.Speakers![entry.Id] = entry.Preferences;
                 }
                 SaveSettings();
@@ -248,6 +299,95 @@ public sealed class DesktopController : IAsyncDisposable
         await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         try { await entry.Service.SetVolumeAsync(volume, lifetime.Token).ConfigureAwait(false); }
         finally { entry.Gate.Release(); }
+    }
+
+    private static bool IsCasting(Entry entry) => entry.Status.State is DesktopCastState.Casting or DesktopCastState.Paused;
+
+    // Called under sync. A firmware-managed stereo pair is one logical volume target.
+    private VolumeTarget[] GetVolumeTargetsLocked()
+    {
+        return entries.Values.Where(e => e.Wanted && IsCasting(e))
+            .GroupBy(e => string.IsNullOrEmpty(e.Preferences.GroupId) ? "device:" + e.Id : "group:" + e.Preferences.GroupId,
+                StringComparer.OrdinalIgnoreCase)
+            .Select(g => new { Key = g.Key, Members = g.ToArray() })
+            .Where(g => g.Members.All(e => !e.Service.HasUnconfirmedVolume &&
+                (e.Service.VolumeControlValue ?? e.Preferences.Volume) is >= 0 and <= 100))
+            .Select(g => new VolumeTarget(g.Key, g.Members,
+                g.Members.Min(e => (e.Service.VolumeControlValue ?? e.Preferences.Volume)!.Value)))
+            .ToArray();
+    }
+
+    public async Task SetMasterVolumeAsync(int volume)
+    {
+        if (volume is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(volume));
+        var requestRevision = Interlocked.Increment(ref masterVolumeRevision);
+        await masterVolumeGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+        try
+        {
+            if (requestRevision != Volatile.Read(ref masterVolumeRevision)) return;
+            VolumeTarget[] targets;
+            Dictionary<string, int> levels;
+            lock (sync)
+            {
+                ObjectDisposedException.ThrowIf(disposed, this);
+                targets = GetVolumeTargetsLocked();
+                if (targets.Length == 0) return;
+                var current = targets.Max(t => t.Volume);
+                if (current > 0)
+                    foreach (var target in targets) mutedBalance[target.Key] = (double)target.Volume / current;
+                levels = targets.ToDictionary(t => t.Key, t => Math.Clamp((int)Math.Round(volume *
+                    (current > 0 ? (double)t.Volume / current : mutedBalance.GetValueOrDefault(t.Key, 1))), 0, 100),
+                    StringComparer.OrdinalIgnoreCase);
+            }
+            await Task.WhenAll(targets.Select(t => string.IsNullOrEmpty(t.Members[0].Preferences.GroupId)
+                ? SetVolumeAsync(t.Members[0].Id, levels[t.Key])
+                : SetGroupVolumeAsync(t.Members[0].Preferences.GroupId, levels[t.Key]))).ConfigureAwait(false);
+        }
+        finally { masterVolumeGate.Release(); Publish(); }
+    }
+
+    private Entry[] GetPlaybackTargetsLocked() => entries.Values.Where(e => e.Wanted && IsCasting(e) &&
+        (e.Speaker?.Transport ?? e.Preferences.Transport) == "MiPlay" && e.Service.SupportsPlaybackControl).ToArray();
+
+    private bool HasStartingMiPlayLocked() => entries.Values.Any(e => e.Wanted && !IsCasting(e) &&
+        (e.Speaker?.Transport ?? e.Preferences.Transport) == "MiPlay" &&
+        e.Status.State is not (DesktopCastState.Error or DesktopCastState.Stopping or DesktopCastState.WaitingForDevice));
+
+    public async Task SetPlaybackPausedAsync(bool paused)
+    {
+        await playbackControlGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+        Entry[] targets = [];
+        try
+        {
+            lock (sync)
+            {
+                ObjectDisposedException.ThrowIf(disposed, this);
+                if (HasStartingMiPlayLocked()) throw new InvalidOperationException("正在连接音箱，请连接完成后再控制投放暂停。");
+                targets = GetPlaybackTargetsLocked();
+                if (targets.Length == 0) throw new InvalidOperationException("当前没有可控制的 MiPlay 投放。");
+                playbackControlBusy = true;
+                foreach (var target in targets) target.Service.RequestPlaybackPause(paused);
+            }
+            Publish();
+            var identities = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            var controls = targets.Where(e => identities.Add(e.Service.PlaybackControlIdentity!)).ToArray();
+            await Task.WhenAll(controls.Select(e => e.Service.SetPlaybackPausedAsync(paused, lifetime.Token))).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (sync)
+            {
+                foreach (var target in targets) target.Service.RequestPlaybackPause(target.Service.ReceiverPaused);
+            }
+            throw;
+        }
+        finally
+        {
+            foreach (var target in targets) target.Service.RefreshPlaybackState();
+            lock (sync) playbackControlBusy = false;
+            playbackControlGate.Release();
+            Publish();
+        }
     }
 
     public async Task SetDelayAsync(string id, int milliseconds)
@@ -288,6 +428,9 @@ public sealed class DesktopController : IAsyncDisposable
         await configurationGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         try
         {
+            lock (sync)
+                if (muted && settings.AudioSource?.Mode == "input")
+                    throw new NotSupportedException("虚拟声卡输入模式不支持静音采集源，请通过系统输出路由选择本机是否出声。");
             await platform.SetMutedAsync(muted, lifetime.Token).ConfigureAwait(false);
             lock (sync) { settings = settings with { MuteLocalOutput = muted }; SaveSettings(); }
         }
@@ -331,7 +474,8 @@ public sealed class DesktopController : IAsyncDisposable
         lock (sync)
         {
             all = entries.Values.ToArray();
-            foreach (var entry in all) { entry.Wanted = false; entry.StartCancellation?.Cancel(); }
+            mutedBalance.Clear();
+            foreach (var entry in all) { entry.Wanted = false; entry.Recovery = null; entry.StartCancellation?.Cancel(); }
         }
         Publish();
         await Task.WhenAll(all.Select(async entry =>
@@ -347,8 +491,9 @@ public sealed class DesktopController : IAsyncDisposable
         try
         {
             var devices = await Task.Run(platform.GetOutputDevices, lifetime.Token).ConfigureAwait(false);
+            var inputs = await Task.Run(platform.GetInputDevices, lifetime.Token).ConfigureAwait(false);
             var processes = await Task.Run(platform.GetCandidateProcesses, lifetime.Token).ConfigureAwait(false);
-            lock (sync) { outputDevices = devices; candidateProcesses = processes; }
+            lock (sync) { outputDevices = devices; inputDevices = inputs; candidateProcesses = processes; }
         }
         finally { audioSourcesGate.Release(); Publish(); }
     }
@@ -369,7 +514,10 @@ public sealed class DesktopController : IAsyncDisposable
             }
             lock (sync) { if (settings.AudioSource == source) return; modeChanging = true; }
             await StopAllAsync().ConfigureAwait(false);
-            lock (sync) { settings = settings with { AudioSource = source }; SaveSettings(); }
+            if (source.Mode == "input")
+                await platform.SetMutedAsync(false, lifetime.Token).ConfigureAwait(false);
+            lock (sync) { settings = settings with { AudioSource = source,
+                MuteLocalOutput = source.Mode == "input" ? false : settings.MuteLocalOutput }; SaveSettings(); }
         }
         finally { lock (sync) modeChanging = false; configurationGate.Release(); Publish(); }
     }
@@ -433,6 +581,7 @@ public sealed class DesktopController : IAsyncDisposable
     private Entry CreateEntry(string id, SpeakerPreferences preferences)
     {
         var service = new CastService(platform, discovery, sessionFactory, encoderPath,
+            retryDelay: retryDelay,
             source: () => { lock (sync) return settings.AudioSource ?? new(); },
             speakerSessionFactory: sessionFactory is null ? CreateSession : null);
         var entry = new Entry(id, preferences, service);
@@ -463,13 +612,129 @@ public sealed class DesktopController : IAsyncDisposable
         {
             lock (sync)
             {
+                if (!ReferenceEquals(service.Status, status)) return;
                 entry.Status = status;
-                if (status.State == DesktopCastState.Error) entry.Wanted = false;
+                if (status.State == DesktopCastState.Error)
+                {
+                    if (entry.Wanted && service.CanAwaitRediscovery && status.Failure == DesktopFailure.Offline &&
+                        (entry.Speaker?.Transport ?? entry.Preferences.Transport) == "MiPlay" && HasHealthyCompanionLocked(entry))
+                    {
+                        entry.Recovery = new(entry.Preferences.GroupId, entry.Preferences.Channel)
+                            { SawAbsence = entry.AbsenceConfirmed };
+                        entry.Status = status with { State = DesktopCastState.WaitingForDevice,
+                            Message = "重连未成功，等待音箱重新上线" };
+                        if (discovery is SpeakerDiscovery network) network.InvalidateIdentity(entry.Id);
+                    }
+                    else { entry.Wanted = false; entry.Recovery = null; }
+                }
+                else if (status.State is DesktopCastState.Casting or DesktopCastState.Paused or DesktopCastState.Idle)
+                    entry.Recovery = null;
+                CancelUnanchoredRecoveriesLocked();
+                if (!entries.Values.Any(e => e.Wanted && e.Status.State is not (DesktopCastState.Idle or DesktopCastState.Error)))
+                    mutedBalance.Clear();
             }
             store.Log("speaker", $"{id}: {status.Message}", status);
             Publish();
         };
         return entry;
+    }
+
+    // Pending intent is session-local. Discovery never starts a new, unselected target.
+    private bool HasHealthyCompanionLocked(Entry entry) => entries.Values.Any(other =>
+        !ReferenceEquals(entry, other) && other.Wanted && IsCasting(other) &&
+        (other.Speaker?.Transport ?? other.Preferences.Transport) == "MiPlay");
+
+    private void CancelUnanchoredRecoveriesLocked()
+    {
+        foreach (var entry in entries.Values.Where(e => e.Recovery is not null).ToArray())
+        {
+            if (entry.Wanted && HasHealthyCompanionLocked(entry)) continue;
+            entry.Recovery = null; entry.Wanted = false; entry.StartCancellation?.Cancel();
+            if (entry.Status.State == DesktopCastState.WaitingForDevice)
+                entry.Status = entry.Status with { State = DesktopCastState.Error,
+                    Message = "其他投放已结束，请重新选择音箱。" };
+        }
+    }
+
+    private static bool MatchesRecoveryIdentity(Entry entry, PendingRecovery pending) =>
+        entry.Preferences.Transport == "MiPlay" && entry.Preferences.GroupId == pending.GroupId &&
+        entry.Preferences.Channel == pending.Channel && (string.IsNullOrEmpty(pending.GroupId) ||
+            entry.Speaker?.Identity is { HasGroupInfo: true } identity && identity.GroupId == pending.GroupId &&
+            identity.Channel == pending.Channel);
+
+    // Called under sync; network work runs independently of scanning and healthy routes.
+    private void QueueRecoveryLocked(Entry entry, PendingRecovery pending)
+    {
+        if (!entry.Wanted || !HasHealthyCompanionLocked(entry) || modeChanging || entry.TopologyChanging) return;
+        pending.Queued = true;
+        entry.Status = entry.Status with { State = DesktopCastState.Reconnecting, Message = "重新发现音箱，正在补连…" };
+        recoveryTasks.RemoveAll(t => t.IsCompleted);
+        recoveryTasks.Add(Task.Run(async () =>
+        {
+            try
+            {
+                // The terminal status callback can precede disposal of the old transport.
+                await entry.Service.WaitForCompletionAsync().WaitAsync(lifetime.Token).ConfigureAwait(false);
+                await entry.Gate.WaitAsync(lifetime.Token).ConfigureAwait(false);
+                try
+                {
+                    lock (sync)
+                    {
+                        if (!ReferenceEquals(entry.Recovery, pending) || !entry.Wanted || !entry.Online ||
+                            modeChanging || entry.TopologyChanging || !HasHealthyCompanionLocked(entry) ||
+                            !MatchesRecoveryIdentity(entry, pending)) return;
+                        if (playbackControlBusy || entries.Values.Any(e => e.Wanted && IsCasting(e) &&
+                            (e.Speaker?.Transport ?? e.Preferences.Transport) == "MiPlay" && e.Service.ReceiverPaused))
+                        {
+                            entry.Status = entry.Status with { State = DesktopCastState.WaitingForDevice,
+                                Message = "已重新发现，继续投放后自动补连" };
+                            return;
+                        }
+                        // All healthy peers have resumed. A stale pre-disconnect intent must
+                        // not pause the group when this member returns.
+                        entry.Service.RequestPlaybackPause(false);
+                    }
+                    await StartEntryAsync(entry, rediscovered: true).ConfigureAwait(false);
+                }
+                finally
+                {
+                    try
+                    {
+                        bool cancelled;
+                        lock (sync) cancelled = !entry.Wanted && entry.Status.State is
+                            DesktopCastState.Connecting or DesktopCastState.Reconnecting;
+                        if (cancelled) await entry.Service.StopAsync("已取消自动补连").ConfigureAwait(false);
+                    }
+                    finally { entry.Gate.Release(); }
+                }
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested || !entry.Wanted) { }
+            catch (Exception ex)
+            {
+                store.Log("recovery", ex.Message);
+                lock (sync)
+                {
+                    if (ReferenceEquals(entry.Recovery, pending))
+                    {
+                        entry.Recovery = null; entry.Wanted = false;
+                        entry.Status = new(DesktopCastState.Error, "自动补连失败，请重新选择音箱。", DesktopFailure.Offline);
+                    }
+                }
+            }
+            finally
+            {
+                lock (sync)
+                {
+                    pending.Queued = false;
+                    if (ReferenceEquals(entry.Recovery, pending) && entry.Wanted &&
+                        entry.Status.State == DesktopCastState.Reconnecting &&
+                        entry.Service.Status.State == DesktopCastState.Error)
+                        entry.Status = entry.Status with { State = DesktopCastState.WaitingForDevice,
+                            Message = "等待音箱重新上线" };
+                }
+                Publish();
+            }
+        }));
     }
 
     // Called under sync. Identity changes never silently move a running route into a new group.
@@ -497,7 +762,7 @@ public sealed class DesktopController : IAsyncDisposable
         if (stopping.Length == 0) return;
         foreach (var member in stopping)
         {
-            member.Wanted = false; member.TopologyChanging = true; member.StartCancellation?.Cancel();
+            member.Wanted = false; member.Recovery = null; member.TopologyChanging = true; member.StartCancellation?.Cancel();
         }
         topologyStops.RemoveAll(t => t.IsCompleted);
         topologyStops.Add(Task.Run(async () =>
@@ -516,7 +781,7 @@ public sealed class DesktopController : IAsyncDisposable
             Publish();
         }));
     }
-    private async Task StartEntryAsync(Entry entry)
+    private async Task StartEntryAsync(Entry entry, bool rediscovered = false)
     {
         CancellationToken token;
         Speaker speaker;
@@ -538,10 +803,15 @@ public sealed class DesktopController : IAsyncDisposable
         {
             int? volume; lock (sync) volume = entry.Preferences.Volume;
             if (volume is { } value) await entry.Service.SetVolumeAsync(value, token).ConfigureAwait(false);
-            await entry.Service.StartAsync(speaker, token, delay, audioBitRate, route).ConfigureAwait(false);
+            if (rediscovered) await entry.Service.ResumeAfterRediscoveryAsync(speaker, token, delay, audioBitRate, route).ConfigureAwait(false);
+            else await entry.Service.StartAsync(speaker, token, delay, audioBitRate, route).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception ex) { store.Log("start", ex.Message); }
+        catch (Exception ex)
+        {
+            store.Log("start", ex.Message);
+            if (rediscovered) throw;
+        }
     }
     private Entry Get(string id)
     {
@@ -569,7 +839,11 @@ public sealed class DesktopController : IAsyncDisposable
         await audioSourcesGate.WaitAsync().ConfigureAwait(false); audioSourcesGate.Release();
         Task[] topology; lock (sync) topology = topologyStops.ToArray();
         await Task.WhenAll(topology).ConfigureAwait(false);
+        Task[] recovering; lock (sync) recovering = recoveryTasks.ToArray();
+        await Task.WhenAll(recovering).ConfigureAwait(false);
         foreach (var entry in entries.Values) { await entry.Service.DisposeAsync().ConfigureAwait(false); entry.StartCancellation?.Dispose(); }
+        await masterVolumeGate.WaitAsync().ConfigureAwait(false); masterVolumeGate.Release();
+        await playbackControlGate.WaitAsync().ConfigureAwait(false); playbackControlGate.Release();
         await group.DisposeAsync().ConfigureAwait(false);
         await configurationGate.WaitAsync().ConfigureAwait(false);
         try { await platform.DisposeAsync().ConfigureAwait(false); }
@@ -584,9 +858,19 @@ public sealed class DesktopController : IAsyncDisposable
         public Speaker? Speaker;
         public bool Online, Wanted, TopologyChanging;
         public DateTimeOffset LastSeen;
+        public DateTimeOffset? MissingSince;
+        public bool AbsenceConfirmed;
+        public PendingRecovery? Recovery;
         public long DelayRevision;
         public CastStatus Status = new(DesktopCastState.Idle, "点选加入投放");
         public SemaphoreSlim Gate = new(1, 1);
         public CancellationTokenSource? StartCancellation;
     }
+    private sealed class PendingRecovery(string groupId, string channel)
+    {
+        public string GroupId { get; } = groupId;
+        public string Channel { get; } = channel;
+        public bool SawAbsence, Queued;
+    }
+    private sealed record VolumeTarget(string Key, Entry[] Members, int Volume);
 }

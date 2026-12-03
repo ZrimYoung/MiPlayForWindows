@@ -59,7 +59,17 @@ jobs:
         run: python scripts/package-desktop.py ${{ matrix.platform }}
       - name: Native Mac service lifecycle without audio capture
         if: runner.os == 'macOS'
-        run: python tests/smoke-desktop-engine.py "artifacts/desktop/0.6.4/osx-arm64/MiPlay Desktop.app/Contents/MacOS/MiPlay.Engine"
+        run: |
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import subprocess
+          spec = importlib.util.spec_from_file_location('package', 'scripts/package-desktop.py')
+          package = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(package)
+          engine = Path('artifacts/desktop') / package.VERSION / 'osx-arm64/MiPlay.app/Contents/MacOS/MiPlay.Engine'
+          subprocess.run(['python', 'tests/smoke-desktop-engine.py', str(engine)], check=True)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -39,7 +39,7 @@ public partial class App : Application
             catch (Exception exception)
             {
                 store.Log("startup", exception.Message);
-                desktop.MainWindow = new Window { Title = "MiPlay Desktop", Width = 500, Height = 200,
+                desktop.MainWindow = new Window { Title = "MiPlay", Width = 500, Height = 200,
                     Content = new TextBlock { Text = $"无法启动：{exception.Message}\n请确认安装包完整，Mac 系统版本不低于 14.2。", Margin = new Thickness(24), TextWrapping = Avalonia.Media.TextWrapping.Wrap } };
                 desktop.MainWindow.Closed += (_, _) => desktop.Shutdown(1);
             }

@@ -15,7 +15,7 @@ constexpr int AdapterOutputCapacity = 65536;
 
 struct PcmAdapter {
     unsigned channels = 0, bits = 0, sampleBytes = 0;
-    bool floating = false, passthrough = false, discrete = false, mono = false, reversedStereo = false;
+    bool floating = false, passthrough = false, discrete = false, mono = false, reversedStereo = false, stereoPairOnly = false;
     NSString *policy;
     AVAudioConverter *converter;
     AVAudioPCMBuffer *input, *output;
@@ -104,18 +104,23 @@ int InitializeAdapter(NSDictionary *format, PcmAdapter *adapter) {
         (![format[@"sampleType"] isEqual:@"SignedInteger"] ||
             (adapter->bits != 16 && adapter->bits != 24 && adapter->bits != 32))) return -2;
     adapter->sampleBytes = adapter->bits / 8;
+    id pairSelection = format[@"stereoPairOnly"];
+    if (pairSelection && (![pairSelection isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)pairSelection) != CFBooleanGetTypeID())) return -2;
+    adapter->stereoPairOnly = [pairSelection boolValue];
+    if (adapter->stereoPairOnly && adapter->channels < 2) return -2;
     adapter->mono = adapter->channels == 1;
-    AVAudioChannelLayout *layout = adapter->channels >= 2 ? SemanticLayout(format, adapter->channels) : nil;
+    AVAudioChannelLayout *layout = !adapter->stereoPairOnly && adapter->channels >= 2 ? SemanticLayout(format, adapter->channels) : nil;
     // Conventional stereo has a byte-exact path; an explicitly reversed or
     // otherwise labelled pair must still pass through the channel-layout map.
     if (adapter->channels == 2 && StereoOrder(format, kAudioChannelLabel_Left, kAudioChannelLabel_Right)) layout = nil;
-    adapter->reversedStereo = adapter->channels == 2 && StereoOrder(format, kAudioChannelLabel_Right, kAudioChannelLabel_Left);
+    adapter->reversedStereo = !adapter->stereoPairOnly && adapter->channels == 2 && StereoOrder(format, kAudioChannelLabel_Right, kAudioChannelLabel_Left);
     // Normalize the explicit RL pair ourselves, then hand ordinary LR to the
     // converter. Do not combine a semantic layout permutation with channelMap.
     if (adapter->reversedStereo) layout = nil;
     adapter->passthrough = !adapter->floating && adapter->bits == 16 && adapter->channels == 2 && sampleRate == 48000 && !layout && !adapter->reversedStereo;
-    adapter->discrete = adapter->channels > 2 && !layout;
-    adapter->policy = layout || adapter->reversedStereo ? @"SystemLayout" : adapter->mono ? @"MonoDuplicate" :
+    adapter->discrete = adapter->channels > 2 && !layout && !adapter->stereoPairOnly;
+    adapter->policy = adapter->stereoPairOnly ? @"FirstStereoPair" : layout || adapter->reversedStereo ? @"SystemLayout" : adapter->mono ? @"MonoDuplicate" :
         adapter->channels == 2 ? @"Stereo" : @"DiscreteAverage";
     if (adapter->passthrough) return 0;
 
@@ -137,6 +142,15 @@ int InitializeAdapter(NSDictionary *format, PcmAdapter *adapter) {
 
 void FillInput(PcmAdapter &adapter, const unsigned char *pcm, unsigned frames) {
     auto *output = static_cast<float *>(adapter.input.mutableAudioBufferList->mBuffers[0].mData);
+    if (adapter.stereoPairOnly && adapter.channels > 2) {
+        // A virtual device's capacity is not an indication that all channels
+        // carry a multichannel mix. Keep channels 1/2 at their original level.
+        for (unsigned frame = 0; frame < frames; ++frame) {
+            output[frame * 2] = ReadSample(pcm + frame * adapter.channels * adapter.sampleBytes, adapter);
+            output[frame * 2 + 1] = ReadSample(pcm + (frame * adapter.channels + 1) * adapter.sampleBytes, adapter);
+        }
+        return;
+    }
     if (adapter.reversedStereo) {
         for (unsigned frame = 0; frame < frames; ++frame) {
             output[frame * 2] = ReadSample(pcm + (frame * 2 + 1) * adapter.sampleBytes, adapter);

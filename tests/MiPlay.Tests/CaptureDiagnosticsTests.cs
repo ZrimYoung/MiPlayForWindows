@@ -54,6 +54,28 @@ public sealed class CaptureDiagnosticsTests
     }
 
     [Fact]
+    public void OptionalPerChannelLevelsRepresentSignalIndependentlyOfCableCapacity()
+    {
+        var json = NativeJson.TrimEnd().TrimEnd('}') + ",\"sourceChannelPeakLevels\":[0.4,0.6,0,0,0,0,0,0]}";
+        var capture = Assert.IsType<AudioCaptureDiagnostics>(AudioCaptureDiagnostics.FromNativeJson(json));
+        Assert.Equal(8, capture.SourceFormat.Channels);
+        Assert.Equal(2, capture.SourceChannelPeakLevels!.Count(value => value > 0));
+        Assert.Null(Snapshot().SourceChannelPeakLevels);
+    }
+
+    [Theory]
+    [InlineData("[0,0]")]
+    [InlineData("[0,0,0,0,0,0,0,1.2]")]
+    [InlineData("[0,0,0,0,0,0,0,-1]")]
+    public void InvalidPeakMetadataIsUnavailableRatherThanReportedAsSilence(string levels)
+    {
+        var json = NativeJson.TrimEnd().TrimEnd('}') + ",\"sourceChannelPeakLevels\":" + levels + "}";
+        var capture = Assert.IsType<AudioCaptureDiagnostics>(AudioCaptureDiagnostics.FromNativeJson(json));
+        Assert.Null(capture.SourceChannelPeakLevels);
+        Assert.Equal(8, capture.SourceFormat.Channels);
+    }
+
+    [Fact]
     public async Task SharedCaptureExposesTheSameSourceDiagnosticsAndKeepsFinalCountersAfterStop()
     {
         using var platform = new Platform();

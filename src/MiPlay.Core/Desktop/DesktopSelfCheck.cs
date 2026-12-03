@@ -23,7 +23,7 @@ public static class DesktopSelfCheck
                     var bridge = System.Runtime.InteropServices.NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "libMiPlayAudio.dylib"));
                     try
                     {
-                        foreach (var symbol in new[] { "mp_start", "mp_start_process", "mp_outputs_json", "mp_processes_json",
+                        foreach (var symbol in new[] { "mp_start", "mp_start_process", "mp_start_input", "mp_outputs_json", "mp_inputs_json", "mp_processes_json",
                             "mp_raw_format_json", "mp_read_raw", "mp_wait_capture", "mp_capture_info_json",
                             "mp_pcm_converter_create", "mp_pcm_convert", "mp_pcm_converter_info_json", "mp_pcm_converter_reset", "mp_pcm_converter_destroy" })
                             System.Runtime.InteropServices.NativeLibrary.GetExport(bridge, symbol);

@@ -124,6 +124,57 @@ public sealed class RawCaptureTests
     }
 
     [Fact]
+    public async Task VirtualInputSenderSelectsFirstPairWithoutChangingTheRawSixteenChannelContract()
+    {
+        var backend = new FakeBackend(FormatJson(channels: 16), new byte[256]);
+        var adapter = new FakeAdapter();
+        string? adapterJson = null;
+        await using var destination = new PcmFrameBuffer();
+        await using var capture = new MacCaptureSource(new CaptureSelection.InputDevice("BlackHole16ch_UID", "BlackHole 16ch"), backend,
+            (json, _, _, _) => { adapterJson = json; return adapter; });
+        await capture.StartAsync(destination, default);
+        await adapter.Received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await capture.StopAsync();
+        using var parsed = JsonDocument.Parse(adapterJson!);
+        Assert.True(parsed.RootElement.GetProperty("stereoPairOnly").GetBoolean());
+        Assert.Equal(16, parsed.RootElement.GetProperty("channels").GetInt32());
+        Assert.Equal(16, adapter.LastFormat!.Channels);
+        Assert.Equal(16, capture.Health.AudioCapture!.SourceFormat.Channels);
+        Assert.Equal(backend.Samples, adapter.RawSamples);
+        Assert.DoesNotContain("stereoPairOnly", backend.ReadFormat(new(1)));
+        Assert.IsType<CaptureSelection.InputDevice>(backend.LastSelection);
+    }
+
+    [Fact]
+    public async Task VirtualInputRawConsumerStillReceivesEveryChannelWithoutAFirstPairAdapter()
+    {
+        var backend = new FakeBackend(FormatJson(channels: 16), new byte[256]);
+        var sink = new CollectingSink();
+        await using var capture = new MacCaptureSource(new CaptureSelection.InputDevice("BlackHole16ch_UID", "BlackHole 16ch"), backend,
+            (_, _, _, _) => throw new InvalidOperationException("A raw subscriber must not create a send adapter."));
+        await capture.StartRawAsync(sink, default);
+        await sink.Received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await capture.StopAsync();
+        Assert.Equal(16, sink.Format!.Channels);
+        Assert.Equal(4, sink.FrameCount);
+        Assert.Equal(backend.Samples, sink.Samples);
+    }
+
+    [Fact]
+    public async Task InputPermissionFailureIsDistinctAndReleasesNativeStartState()
+    {
+        var backend = new FakeBackend(FormatJson(channels: 16), []) { StartStatus = 0x7065726d };
+        await using var capture = new MacCaptureSource(new CaptureSelection.InputDevice("BlackHole16ch_UID", "BlackHole 16ch"), backend);
+        var error = await Assert.ThrowsAsync<AudioInputPermissionException>(() => capture.StartRawAsync(new CollectingSink(), default));
+        Assert.Equal(DesktopFailure.Permission, CastService.ClassifyFailure(error));
+        Assert.Contains("麦克风", error.Message);
+        Assert.False(capture.IsRunning);
+        Assert.Equal(1, backend.StopCount);
+        await capture.StopAsync();
+        Assert.Equal(1, backend.StopCount);
+    }
+
+    [Fact]
     public async Task PartialNativeFrameReportsFailureAndStillAllowsCompleteStop()
     {
         var backend = new FakeBackend(FormatJson(), new byte[31]);
@@ -205,7 +256,9 @@ public sealed class RawCaptureTests
         public int ReadCount => Volatile.Read(ref reads);
         public bool ReadOnThreadPool, StoppedWhileWaiting;
         public Action? BeforeStop;
-        public int Start(CaptureSelection selection, out IntPtr handle) { handle = new(1); return 0; }
+        public CaptureSelection? LastSelection;
+        public int StartStatus;
+        public int Start(CaptureSelection selection, out IntPtr handle) { LastSelection = selection; handle = new(1); return StartStatus; }
         public string ReadFormat(IntPtr handle) => formatJson;
         public int Read(IntPtr handle, byte[] destination, out ulong endTimeNanoseconds, out int discontinuity)
         {
@@ -224,9 +277,13 @@ public sealed class RawCaptureTests
             try { Thread.Sleep(timeoutMilliseconds); return 0; }
             finally { Interlocked.Exchange(ref waiting, 0); }
         }
-        public AudioCaptureDiagnostics ReadDiagnostics(IntPtr handle) => new(
-            new(96000, 8, 32, "Float", true), new(96000, 8, 32, "Float", true),
-            8, 0, 1, 0, 1, 0, 0, 0, 0, false);
+        public AudioCaptureDiagnostics ReadDiagnostics(IntPtr handle)
+        {
+            var raw = MacRawPcmFormat.Parse(formatJson);
+            var format = new AudioCaptureFormat(raw.SampleRate, raw.Channels, raw.BitsPerSample,
+                raw.SampleType == RawPcmSampleType.Float32 ? "Float" : "SignedInteger", true);
+            return new(format, format, (ulong)(samples.Length / raw.BytesPerFrame), 0, 1, 0, 1, 0, 0, 0, 0, false);
+        }
         public ulong TimeNanoseconds() => PcmPresentationTimestamp.GetElapsedRealtimeNanoseconds();
         public void Stop(IntPtr handle)
         {

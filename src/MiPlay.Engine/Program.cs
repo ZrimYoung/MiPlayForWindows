@@ -40,6 +40,8 @@ async Task HandleAsync(string line)
             case "selectGroup": await controller.SetGroupSelectedAsync(Id(), root.GetProperty("value").GetBoolean()); break;
             case "volume": await controller.SetVolumeAsync(Id(), root.GetProperty("value").GetInt32()); break;
             case "groupVolume": await controller.SetGroupVolumeAsync(Id(), root.GetProperty("value").GetInt32()); break;
+            case "masterVolume": await controller.SetMasterVolumeAsync(root.GetProperty("value").GetInt32()); break;
+            case "playbackPaused": await controller.SetPlaybackPausedAsync(root.GetProperty("value").GetBoolean()); break;
             case "groupDelay": await controller.SetGroupDelayAsync(Id(), root.GetProperty("value").GetInt32()); break;
             case "delay": await controller.SetDelayAsync(Id(), root.GetProperty("value").GetInt32()); break;
             case "mute": await controller.SetMutedAsync(root.GetProperty("value").GetBoolean()); break;
