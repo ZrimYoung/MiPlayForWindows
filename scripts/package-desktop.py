@@ -13,7 +13,7 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.6.17"
+VERSION = "0.6.18"
 
 
 def run(*args):
@@ -96,7 +96,7 @@ def main():
         with (app / "Contents/Info.plist").open("wb") as file:
             plistlib.dump({"CFBundleName": "MiPlay", "CFBundleDisplayName": "MiPlay",
                           "CFBundleIdentifier": "com.zrim.miplaydesktop", "CFBundleExecutable": "MiPlay.Desktop",
-                          "CFBundlePackageType": "APPL", "CFBundleShortVersionString": VERSION, "CFBundleVersion": "32",
+                          "CFBundlePackageType": "APPL", "CFBundleShortVersionString": VERSION, "CFBundleVersion": "33",
                           "LSMinimumSystemVersion": "14.2", "NSHighResolutionCapable": True, "LSMultipleInstancesProhibited": True,
                           "NSAudioCaptureUsageDescription": "捕获电脑正在播放的声音，并投放到你选择的小米妙播音箱。",
                           "NSMicrophoneUsageDescription": "读取你选择的 BlackHole 虚拟声卡输入，用于音频投放和多声道信号检测。",
