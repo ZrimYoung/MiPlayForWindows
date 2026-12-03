@@ -6,6 +6,12 @@ struct QQMusicLyricsState {
     private(set) var expectedTrack: QQMusicLyricsTrack?
     private(set) var lyrics = ""
     private(set) var status = "等待 QQ 音乐播放"
+    private(set) var sourceRevision: UInt64 = 0
+    var currentLine: QQMusicLyricsLine? { current }
+    var verifiedSource: Bool {
+        guard songMatches, let duration, let expectedTrack else { return false }
+        return abs(duration - expectedTrack.durationMilliseconds) <= 2000
+    }
 
     private var expectedPosition: Int64?
     private var expectedPlaying = false
@@ -47,6 +53,7 @@ struct QQMusicLyricsState {
         case .song(let incoming):
             // A notification is a recording boundary even for an identical
             // title/artist/album (for example a repeated track).
+            sourceRevision &+= 1
             song = incoming; position = nil; duration = nil; progressAt = nil
             streamPlaying = nil; discardCachedLyric = true; clearCue()
             status = songMatches ? "等待 QQ 下一句歌词" : "等待 QQ 与系统曲目信息一致"
@@ -103,6 +110,7 @@ struct QQMusicLyricsState {
     private mutating func clearCue() { lyrics = ""; pending = nil; current = nil }
 
     private mutating func clearTransport() {
+        sourceRevision &+= 1
         clearCue(); song = nil; position = nil; duration = nil; progressAt = nil
         streamPlaying = nil; discardCachedLyric = true; expectedPosition = nil
     }

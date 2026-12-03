@@ -154,6 +154,7 @@ final class NowPlayingMonitor: ObservableObject {
         didSet {
             DesktopPreferences.set(qqLyricsEnabled, forKey: "readQQMusicLyrics")
             qqLyricsReader.reset()
+            resetQQFullLyrics()
             if item?.bundleIdentifier == "com.tencent.QQMusicMac" { item?.lyrics = "" }
             refreshLyrics()
         }
@@ -189,6 +190,8 @@ final class NowPlayingMonitor: ObservableObject {
     private var progress = MediaProgressTracker()
     private let lyricsReader = AppleMusicLyrics()
     private let qqLyricsReader = QQMusicLyrics()
+    private let qqFullLyricsReader = QQMusicFullLyrics()
+    private var qqSourceKey: String?
     private let artworkReader = AppleMusicArtwork()
     private var artworkRevision = 0
     private var directArtwork: DirectArtworkState?
@@ -205,6 +208,23 @@ final class NowPlayingMonitor: ObservableObject {
             guard let self, self.active, self.enabled, self.qqLyricsEnabled, !self.preview,
                   let item = self.item, item.bundleIdentifier == "com.tencent.QQMusicMac",
                   Self.qqTrack(item) == update.track else { return }
+            guard let sourceKey = update.sourceKey else {
+                self.resetQQFullLyrics()
+                self.qqLyricsStatus = update.status
+                if self.item?.lyrics.isEmpty == false { self.item?.lyrics = "" }
+                return
+            }
+            if self.qqSourceKey != sourceKey {
+                self.qqSourceKey = sourceKey
+                self.qqLyricsStatus = "正在核对 QQ 完整歌词"
+                if self.item?.lyrics.isEmpty == false { self.item?.lyrics = "" }
+            }
+            self.qqFullLyricsReader.refresh(expected: update.track, sourceKey: sourceKey, line: update.line)
+        }
+        qqFullLyricsReader.onUpdate = { [weak self] update in
+            guard let self, self.active, self.enabled, self.qqLyricsEnabled, !self.preview,
+                  let item = self.item, item.bundleIdentifier == "com.tencent.QQMusicMac",
+                  Self.qqTrack(item) == update.track, self.qqSourceKey == update.sourceKey else { return }
             self.qqLyricsStatus = update.status
             if self.item?.lyrics != update.lyrics { self.item?.lyrics = update.lyrics }
         }
@@ -303,6 +323,7 @@ final class NowPlayingMonitor: ObservableObject {
             clearDirectArtwork()
             lyricsReader.reset()
             qqLyricsReader.reset()
+            resetQQFullLyrics()
             item = nil
             progress = MediaProgressTracker()
         }
@@ -530,16 +551,21 @@ final class NowPlayingMonitor: ObservableObject {
             }
         }
     }
+    private func resetQQFullLyrics() {
+        qqSourceKey = nil
+        qqFullLyricsReader.reset()
+    }
     private func refreshLyrics() {
         guard active, enabled, !preview else {
-            lyricsReader.reset(); qqLyricsReader.reset(); return
+            lyricsReader.reset(); qqLyricsReader.reset(); resetQQFullLyrics(); return
         }
         if qqLyricsEnabled, let expected = item, expected.bundleIdentifier == "com.tencent.QQMusicMac" {
             qqLyricsReader.refresh(expected: Self.qqTrack(expected),
                 positionMilliseconds: Self.qqMilliseconds(expected.position(at: Date())), playing: expected.playing)
         } else {
             qqLyricsReader.reset()
-            qqLyricsStatus = qqLyricsEnabled ? "等待 QQ 音乐播放" : "QQ 实时歌词已关闭"
+            resetQQFullLyrics()
+            qqLyricsStatus = qqLyricsEnabled ? "等待 QQ 音乐播放" : "QQ 完整歌词已关闭"
         }
         guard lyricsEnabled, let expected = item, expected.bundleIdentifier == "com.apple.Music" else {
             lyricsReader.reset(); lyricsStatus = lyricsEnabled ? "等待 Apple Music 播放" : "Apple Music 歌词已关闭"; return

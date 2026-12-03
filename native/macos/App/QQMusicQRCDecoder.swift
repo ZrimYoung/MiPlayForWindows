@@ -149,18 +149,44 @@ enum QQMusicQRCDecoder {
     private static func parseContent(_ content: String, duration: Double) -> Document? {
         let linePattern = try! NSRegularExpression(pattern: #"^\[([0-9]{1,9}),([0-9]{1,9})\](.*)$"#)
         let wordPattern = try! NSRegularExpression(pattern: #"\(([0-9]{1,9}),([0-9]{1,9})\)"#)
-        let metadataPattern = try! NSRegularExpression(pattern: #"^\[(?:ar|ti|al|by|offset|id|qq|total|length):[^\r\n]*\]$"#)
+        let metadataPattern = try! NSRegularExpression(pattern: #"^\[(?:ar|ti|al|by|id|qq|total|length):[^\r\n]*\]$"#)
+        let offsetPattern = try! NSRegularExpression(pattern: #"^\[offset:([+-]?[0-9]+)\]$"#,
+                                                    options: .caseInsensitive)
         let maxTime = Int((duration + 2) * 1000)
+        let rows = content.components(separatedBy: .newlines)
+        var timestampOffset = 0, sawOffset = false
+        // QQ applies the file's explicit mOffset to both line and word times.
+        // Read it before any timed row so its position cannot change the result.
+        // A correction larger than the verified track timeline is not trusted.
+        for raw in rows {
+            let source = raw as NSString
+            guard source.length <= 65536 else { return nil }
+            let range = NSRange(location: 0, length: source.length)
+            if let match = offsetPattern.firstMatch(in: raw, range: range) {
+                guard !sawOffset,
+                      let value = Int(source.substring(with: match.range(at: 1))),
+                      value >= -maxTime, value <= maxTime else { return nil }
+                timestampOffset = value
+                sawOffset = true
+            }
+        }
+        func adjustedTime(_ text: String) -> Int? {
+            guard let rawTime = Int(text) else { return nil }
+            let result = rawTime.subtractingReportingOverflow(timestampOffset)
+            guard !result.overflow, result.partialValue >= 0 else { return nil }
+            return result.partialValue
+        }
         var lines = [Line](), totalWords = 0
-        for raw in content.components(separatedBy: .newlines) {
+        for raw in rows {
             if raw.trimmingCharacters(in: .whitespaces).isEmpty { continue }
             let source = raw as NSString
             guard source.length <= 65536 else { return nil }
             let range = NSRange(location: 0, length: source.length)
-            if metadataPattern.firstMatch(in: raw, range: range) != nil { continue }
+            if metadataPattern.firstMatch(in: raw, range: range) != nil ||
+                offsetPattern.firstMatch(in: raw, range: range) != nil { continue }
             guard lines.count < 10000,
                   let match = linePattern.firstMatch(in: raw, range: range),
-                  let start = Int(source.substring(with: match.range(at: 1))),
+                  let start = adjustedTime(source.substring(with: match.range(at: 1))),
                   let length = Int(source.substring(with: match.range(at: 2))),
                   start <= maxTime, length <= maxTime - start,
                   start >= (lines.last?.startMilliseconds ?? 0) else { return nil }
@@ -172,7 +198,7 @@ enum QQMusicQRCDecoder {
             for timing in matches {
                 let text = body.substring(with: NSRange(location: cursor, length: timing.range.location - cursor))
                 guard !text.isEmpty, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-                      let wordStart = Int(body.substring(with: timing.range(at: 1))),
+                      let wordStart = adjustedTime(body.substring(with: timing.range(at: 1))),
                       let wordLength = Int(body.substring(with: timing.range(at: 2))),
                       wordStart >= start, wordStart <= start + length,
                       // QQ can keep the final syllable sounding past the

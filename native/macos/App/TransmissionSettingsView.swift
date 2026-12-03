@@ -315,8 +315,8 @@ private struct MediaPreferencesSection: View {
             Toggle("显示系统媒体信息", isOn: $media.enabled)
             Toggle("投送 Apple Music 歌词（实验）", isOn: $media.lyricsEnabled)
             if media.lyricsEnabled { Text(media.lyricsStatus).font(.caption).foregroundStyle(.secondary) }
-            Toggle("投送 QQ 实时逐句歌词（实验）", isOn: $media.qqLyricsEnabled)
-            Text("直接读取 QQ 自身正在播放的歌词句和时间，不联网搜索；无需保持 QQ 歌词页打开。")
+            Toggle("投送 QQ 完整歌词（实验）", isOn: $media.qqLyricsEnabled)
+            Text("按 QQ 实际打开的音频文件核对歌曲标识，读取对应整首歌词，并用实时词时间验证。不按歌名搜索；无法可靠关联时不投送。")
                 .font(.caption).foregroundStyle(.secondary)
             if media.qqLyricsEnabled { Text(media.qqLyricsStatus).font(.caption).foregroundStyle(.secondary) }
         } header: { Label("媒体信息", systemImage: "music.note") }

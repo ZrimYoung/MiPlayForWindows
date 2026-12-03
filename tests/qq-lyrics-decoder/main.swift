@@ -76,6 +76,61 @@ check(heldSyllable?.lines.first?.words.last?.durationMilliseconds == 1200,
       "preserve original held syllable ending beyond declared line")
 check(heldSyllable?.lines.first?.durationMilliseconds == 2000 && heldSyllable?.lrc == document?.lrc,
       "held syllable does not invent line timing or alter forwarded line timestamps")
+
+func withOffset(_ header: String, afterRows: Bool = false, source: String = xml) -> String {
+    if afterRows {
+        return source.replacingOccurrences(of: "\"/></LyricInfo>", with: "&#10;" + header + "\"/></LyricInfo>")
+    }
+    return source.replacingOccurrences(of: "LyricContent=\"", with: "LyricContent=\"" + header + "&#10;")
+}
+let positiveOffset = parse(withOffset("[offset:+250]"))
+let negativeOffset = parse(withOffset("[offset:-250]"))
+check(positiveOffset?.lines.map(\.startMilliseconds) == [750, 3750],
+      "positive explicit offset is subtracted from every line")
+check(positiveOffset?.lines.first?.words.map(\.startMilliseconds) == [750, 1250, 1750],
+      "positive explicit offset is subtracted from every real word")
+check(negativeOffset?.lines.map(\.startMilliseconds) == [1250, 4250] &&
+      negativeOffset?.lines.first?.words.map(\.startMilliseconds) == [1250, 1750, 2250],
+      "negative explicit offset delays line and word times")
+check(positiveOffset?.lines.map(\.durationMilliseconds) == document?.lines.map(\.durationMilliseconds) &&
+      positiveOffset?.lines.flatMap(\.words).map(\.durationMilliseconds) == document?.lines.flatMap(\.words).map(\.durationMilliseconds),
+      "explicit offset preserves original line and word durations")
+check(positiveOffset?.lines.map(\.text) == document?.lines.map(\.text) &&
+      parse(xml) == document && document?.lines.first?.words.map(\.startMilliseconds) == [1000, 1500, 2000],
+      "offset adjustment does not rewrite original text or unadjusted timestamps")
+check(parse(withOffset("[offset:0]")) == document && parse(withOffset("[offset:-0]")) == document,
+      "zero offset and absent offset remain equivalent")
+check(parse(withOffset("[OFFSET:250]")) == positiveOffset,
+      "QQ case-insensitive offset tag")
+check(parse(withOffset("[offset:250]", afterRows: true)) == positiveOffset,
+      "explicit offset after rows applies consistently to the whole document")
+check(parse(withOffset("[offset:250]&#10;[offset:250]")) == nil &&
+      parse(withOffset("[offset:250]&#10;[OFFSET:-250]")) == nil,
+      "duplicate offsets rejected even when equal or differently cased")
+for value in ["", "+", "-", "1.5", "1e3", "250ms", " 250", "250 ", "++250", "--250", "1:2", "１２", "999999999999999999999999999999"] {
+    check(parse(withOffset("[offset:\(value)]")) == nil, "invalid integer offset rejected: \(value)")
+}
+check(parse(withOffset("[offset:\(Int.max)]")) == nil &&
+      parse(withOffset("[offset:\(Int.min)]")) == nil,
+      "machine integer extrema rejected without overflow")
+check(parse(withOffset("[offset:12001]")) == nil && parse(withOffset("[offset:-12001]")) == nil,
+      "offset magnitude beyond verified track plus two seconds rejected")
+check(parse(withOffset("[offset:1001]")) == nil,
+      "negative adjusted line time rejected without clamping")
+let negativeWord = "<Lyric_1 LyricType=\"1\" LyricContent=\"[offset:1500]&#10;[2000,2000]Synthetic(1000,100)\"/>"
+check(parse(negativeWord) == nil, "negative adjusted word time rejected without clamping")
+check(parse(withOffset("[offset:-8000]")) == nil,
+      "adjusted line end beyond verified track plus two seconds rejected")
+let shiftedHeld = parse(withOffset("[offset:250]", source: xml.replacingOccurrences(of: "(2000,1000)", with: "(2000,1200)")))
+check(shiftedHeld?.lines.first?.words.last?.startMilliseconds == 1750 &&
+      shiftedHeld?.lines.first?.words.last?.durationMilliseconds == 1200,
+      "offset preserves held syllable end beyond declared line")
+let correctedTimeline = "<Lyric_1 LyricType=\"1\" LyricContent=\"[offset:1000]&#10;[12000,1000]Synthetic(12000,1000)\"/>"
+check(parse(correctedTimeline)?.lines.first?.startMilliseconds == 11000,
+      "verified timeline bounds are checked after explicit adjustment")
+let excessiveHeld = xml.replacingOccurrences(of: "(2000,1000)", with: "(2000,10000)")
+check(parse(withOffset("[offset:-1]", source: excessiveHeld)) == nil,
+      "adjusted held word still obeys track plus two seconds protection")
 check(parse(xml.replacingOccurrences(of: "(1500,500)", with: "(500,500)")) == nil, "word precedes line")
 check(parse(xml.replacingOccurrences(of: "(2000,1000)", with: "")) == nil, "untimed trailing word")
 check(parse(xml.replacingOccurrences(of: "Lyric_1", with: "Lyric_2")) == nil, "ambiguous or unsupported lyric payload")

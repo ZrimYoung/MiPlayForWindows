@@ -3,8 +3,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 output="$root/artifacts/tests/qq-cache"
 mkdir -p "$output"
-decoder="$root/tests/probes/qq-cache/QQMusicQRCDecoder.swift"
-reader="$root/tests/probes/qq-cache/QQMusicCacheSnapshot.swift"
+decoder="$root/native/macos/App/QQMusicQRCDecoder.swift"
+reader="$root/native/macos/App/QQMusicCacheSnapshot.swift"
 cache="${TMPDIR:-/tmp}/miplay-qq-swift-cache"
 xcrun swiftc -swift-version 5 -O -module-cache-path "$cache" "$decoder" \
   "$root/tests/qq-lyrics-decoder/main.swift" -o "$output/test-decoder"

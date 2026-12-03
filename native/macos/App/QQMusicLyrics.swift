@@ -10,6 +10,8 @@ final class QQMusicLyrics {
         let track: QQMusicLyricsTrack?
         let lyrics: String
         let status: String
+        let sourceKey: String?
+        let line: QQMusicLyricsLine?
     }
 
     /// Configure and consume on the main thread, like NowPlayingMonitor.
@@ -246,7 +248,9 @@ final class QQMusicLyrics {
 
     private func publish(_ request: UInt64) {
         guard isCurrent(request) else { return }
-        let update = Update(track: state.expectedTrack, lyrics: state.lyrics, status: fault ?? state.status)
+        let update = Update(track: state.expectedTrack, lyrics: state.lyrics, status: fault ?? state.status,
+            sourceKey: state.verifiedSource ? "\(request):\(state.sourceRevision)" : nil,
+            line: state.currentLine)
         let revision = appliedExpectedRevision
         guard update != scheduledUpdate || revision != scheduledExpectedRevision else { return }
         scheduledUpdate = update; scheduledExpectedRevision = revision

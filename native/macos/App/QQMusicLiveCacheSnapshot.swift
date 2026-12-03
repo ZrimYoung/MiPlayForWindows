@@ -2,8 +2,8 @@ import Foundation
 import SQLite3
 import Darwin
 
-/// Research helper for an explicitly supplied QQ cache path, not song identity
-/// discovery or production automatic forwarding. Source files are opened only
+/// Bounded reader for an explicitly supplied QQ cache path and exact song ID.
+/// Playback identity is validated separately; this type never discovers songs. Source files are opened only
 /// with read-only POSIX descriptors; SQLite sees private copies, never the source.
 ///
 /// Accepts only a briefly stable DB/WAL pair. File/path identities, size and both
