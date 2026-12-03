@@ -16,7 +16,7 @@ public sealed class QqLyricsPipelineTests
         var clock = new Clock();
         var resolver = new QqLyricsResolver(appDataDirectory: files.Root, utcNow: clock.Read);
         await using var service = new QqLyricsCoordinator(resolver, () => { }, clock.Read);
-        var options = new QqLyricsLookupOptions(true, true, files.Root);
+        var options = new QqLyricsLookupOptions(true, false, files.Root);
         var initial = await UntilSnapshot(service, options, snapshot => snapshot.HasLyrics && !snapshot.Pending);
         Assert.Contains("original", initial.Lrc);
 
@@ -39,7 +39,7 @@ public sealed class QqLyricsPipelineTests
         var clock = new Clock();
         var resolver = new QqLyricsResolver(appDataDirectory: files.Root, utcNow: clock.Read);
         await using var service = new QqLyricsCoordinator(resolver, () => { }, clock.Read);
-        var options = new QqLyricsLookupOptions(true, true, files.Root);
+        var options = new QqLyricsLookupOptions(true, false, files.Root);
         await UntilSnapshot(service, options, snapshot => snapshot.HasLyrics && !snapshot.Pending);
         File.WriteAllText(files.OriginalPath, "");
         clock.Advance(30);
@@ -55,6 +55,26 @@ public sealed class QqLyricsPipelineTests
         var refreshed = await UntilSnapshot(service, options, snapshot => !snapshot.Pending);
         Assert.Contains("updated", refreshed.Lrc);
         Assert.DoesNotContain("original", refreshed.Lrc);
+    }
+
+    [Fact]
+    public async Task Turning_fuzzy_off_immediately_withdraws_the_actual_resolver_document_and_rechecks_strictly()
+    {
+        using var files = new Files();
+        File.WriteAllText(Path.Combine(files.Root, "Singer - Song - 280 - Album_qm.lrc"), Files.Lrc("fuzzy recording"));
+        var clock = new Clock();
+        var resolver = new QqLyricsResolver(appDataDirectory: files.Root, utcNow: clock.Read);
+        await using var service = new QqLyricsCoordinator(resolver, () => { }, clock.Read);
+        var options = new QqLyricsLookupOptions(true, true, files.Root);
+        var initial = await UntilSnapshot(service, options, snapshot => snapshot.HasLyrics && !snapshot.Pending);
+        Assert.Contains("模糊匹配", initial.Status);
+        Assert.Contains("fuzzy recording", initial.Lrc);
+
+        var strict = options with { AllowFuzzyMatch = false };
+        Assert.False(service.Request(Track, strict).HasLyrics);
+        var withdrawn = await UntilSnapshot(service, strict, snapshot => !snapshot.Pending);
+        Assert.False(withdrawn.HasLyrics);
+        Assert.False(withdrawn.RetainExistingOnMiss);
     }
 
     private static async Task<QqLyricsSnapshot> UntilSnapshot(QqLyricsCoordinator service, QqLyricsLookupOptions options,

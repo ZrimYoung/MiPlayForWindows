@@ -10,7 +10,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
     private readonly string path;
     private readonly Func<bool> webpAvailable;
     private bool enabled = true, preserveOriginal = true, appleMusicHighResolution;
-    private bool qqLyricsEnabled, qqStrictLocalLyrics = true;
+    private bool qqLyricsEnabled, qqAllowFuzzyLyrics;
     private string artworkFormat = "JPEG";
     private int maxDimension = 1024, maxBytes = 256 * 1024, quality = 90;
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -34,7 +34,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
             preserveOriginal = saved.PreserveOriginal;
             appleMusicHighResolution = saved.AppleMusicHighResolution;
             qqLyricsEnabled = saved.QqLyricsEnabled;
-            qqStrictLocalLyrics = saved.QqStrictLocalLyrics;
+            qqAllowFuzzyLyrics = saved.QqAllowFuzzyLyrics;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
     }
@@ -48,7 +48,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
     public bool PreserveOriginal { get => preserveOriginal; set => Set(ref preserveOriginal, value); }
     public bool AppleMusicHighResolution { get => appleMusicHighResolution; set => Set(ref appleMusicHighResolution, value); }
     public bool QqLyricsEnabled { get => qqLyricsEnabled; set => Set(ref qqLyricsEnabled, value); }
-    public bool QqStrictLocalLyrics { get => qqStrictLocalLyrics; set => Set(ref qqStrictLocalLyrics, value); }
+    public bool QqAllowFuzzyLyrics { get => qqAllowFuzzyLyrics; set => Set(ref qqAllowFuzzyLyrics, value); }
     public string SaveStatus { get; private set; } = "";
     internal ArtworkOptions Artwork => new(artworkFormat, maxDimension, maxBytes, quality, preserveOriginal);
 
@@ -73,7 +73,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(temporary, JsonSerializer.Serialize(new Saved(enabled, artworkFormat, maxDimension, maxBytes, quality, preserveOriginal, appleMusicHighResolution, qqLyricsEnabled, qqStrictLocalLyrics)));
+            File.WriteAllText(temporary, JsonSerializer.Serialize(new Saved(enabled, artworkFormat, maxDimension, maxBytes, quality, preserveOriginal, appleMusicHighResolution, qqLyricsEnabled, qqAllowFuzzyLyrics)));
             File.Move(temporary, path, true); SaveStatus = "";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { SaveStatus = "媒体设置未能保存，请检查配置目录。"; }
@@ -81,7 +81,7 @@ public sealed class MediaPreferences : INotifyPropertyChanged
     }
     private sealed record Saved(bool Enabled = true, string ArtworkFormat = "JPEG", int MaxDimension = 1024,
         int MaxBytes = 256 * 1024, int Quality = 90, bool PreserveOriginal = true, bool AppleMusicHighResolution = false,
-        bool QqLyricsEnabled = false, bool QqStrictLocalLyrics = true);
+        bool QqLyricsEnabled = false, bool QqAllowFuzzyLyrics = false);
 }
 
 internal sealed record ArtworkOptions(string Format, int MaxDimension, int MaxBytes, int Quality, bool PreserveOriginal);

@@ -34,7 +34,7 @@ public sealed partial class WindowsMediaBridge
                 qqLyrics.Reset();
                 return new(Status: "");
             }
-            return qqLyrics.Request(track, new(true, Preferences.QqStrictLocalLyrics,
+            return qqLyrics.Request(track, new(true, Preferences.QqAllowFuzzyLyrics,
                 ConfirmedSong: qqBindings.Find(track)));
         }
     }

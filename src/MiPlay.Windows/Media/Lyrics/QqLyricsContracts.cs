@@ -16,7 +16,7 @@ internal sealed record QqLyricsTrack(string SourceId, string Title, string Artis
 internal sealed record QqVerifiedSong(string SongId, string SongMid, string Title, string Artist,
     string Album, double DurationSeconds);
 
-internal sealed record QqLyricsLookupOptions(bool Enabled, bool StrictLocalMatch,
+internal sealed record QqLyricsLookupOptions(bool Enabled, bool AllowFuzzyMatch = false,
     string? CacheDirectory = null, QqVerifiedSong? ConfirmedSong = null);
 
 internal sealed record QqLyricsSnapshot(string Lrc = "", string Status = "QQ 音乐歌词未开启",

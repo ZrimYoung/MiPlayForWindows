@@ -36,13 +36,23 @@ The optional QQ lyrics reader described below uses QQ's own cache or an explicit
 confirmed QQ recording ID. No title-based online search is performed.
 
 QQ lyrics are experimental and default off, including after loading an older
-configuration. The separate strict-local option defaults on and applies only after
-the feature is enabled. It accepts only a native `QQMusic.exe` session with complete
-title, artist, album and duration, a matching filename, matching decoded metadata,
-a bounded timeline, and no conflicting candidate. The cache directory comes from
-QQ's own `WebkitCachePath.ini`; it is read-only and is not discovered by recursively
-scanning disks. A successful local match remains an experimental metadata-based
-association, not proof that Windows exposed QQ's current song ID.
+configuration. Once enabled, local lookup is automatic: a matching confirmed ID
+is tried first, followed by strict local matching. There is no separate switch to
+disable the strict lookup. It accepts only a native `QQMusic.exe` session with
+complete title, artist, album and duration, a matching filename, matching decoded
+metadata, a bounded timeline, and no conflicting candidate. The cache directory
+comes from QQ's own `WebkitCachePath.ini`; it is read-only and is not discovered by
+recursively scanning disks. A local match does not prove that Windows exposed
+QQ's current song ID.
+
+`AllowFuzzyMatch` is a separate, default-off local fallback after strict matching
+fails. Upgrades never derive it from the previous strict-local setting. Both the
+filename and decoded title/artist/album must still match, including version labels;
+only duration proximity and cross-candidate content agreement are relaxed. Valid
+candidates are chosen deterministically by nearest duration, then QRC preference,
+then stable filename order. The status explicitly says fuzzy matching. Original
+timestamps are retained without stretching to the player's duration, and format,
+file-size and protocol limits remain in force.
 
 The user can instead confirm the current recording with a QQ share link, numeric
 song ID or songmid. Only bounded HTTPS QQ redirects and exact-ID QQ requests are
@@ -63,17 +73,20 @@ Lyric reading uses one cancellable background task and one pending replacement.
 Missing results retry about every three seconds; successful results are rechecked
 about every thirty seconds. Cache indexes are reused and lyric decoding never runs
 on the audio capture/encoding thread. Track/source/binding changes or disabling
-revoke old text. A temporary same-recording I/O/network failure may retain already
-verified lyrics; identity, format, or candidate conflicts clear them. Lyric bodies
-remain in the sender's current memory and are not written to app preferences,
-diagnostics or automatic logs. QQ's existing cache files are not changed.
+revoke old text. A temporary same-recording I/O/network failure may retain the
+current lyrics; results that fail the active matching rules or format validation
+clear them. Strict conflicts never become a strict result, but an explicitly
+enabled fuzzy fallback may select a candidate under its documented rules and must
+retain its fuzzy label. Lyric bodies remain in the sender's current memory and
+are not written to app preferences, diagnostics or automatic logs. QQ's existing
+cache files are not changed.
 
 See [Windows QQ lyrics](../../../docs/windows-qq-lyrics.md) for source restrictions,
-usage and the explicit live-probe boundaries. The current-player probe on
-2026-12-03 was strictly rejected, while the user's exact shared recording returned
+usage and the explicit live-probe boundaries. The initial strict current-player
+probe on 2026-12-03 was rejected, while the user's exact shared recording returned
 66 lines / 2771 UTF-8 bytes and passed the existing lyric protocol round trip.
-That source-only result was not the active playback snapshot and does not prove
-speaker display or scrolling synchronization.
+That source-only result was not the active playback snapshot, did not exercise the
+later fuzzy option, and does not prove speaker display or scrolling synchronization.
 
 The optional Apple Music high-resolution switch defaults off, including when
 loading older preferences. It checks only the dedicated `artwork.sqlite` and

@@ -9,7 +9,7 @@ using Windows.Media.Control;
 // Explicit, read-only developer probe. No lyrics, images, audio, account data or player commands are saved.
 if (!args.Contains("--current") && !args.Contains("--reference"))
 {
-    Console.WriteLine("Use --current for QQ's active media snapshot, or --reference <QQ share URL / ID>. Prints counts only.");
+    Console.WriteLine("Use --current for QQ's active media snapshot, or --reference <QQ share URL / ID>. Add --fuzzy to allow title/artist/album matching. Prints counts only.");
     return;
 }
 try
@@ -40,7 +40,7 @@ try
         track = new("QQMusic.exe", song!.Title, song.Artist, song.Album, song.DurationSeconds, "explicit-reference-probe");
     }
     var start = Stopwatch.GetTimestamp();
-    var snapshot = await new QqLyricsResolver(source).ResolveAsync(track, new(true, true, ConfirmedSong: song), lifetime.Token);
+    var snapshot = await new QqLyricsResolver(source).ResolveAsync(track, new(true, args.Contains("--fuzzy"), ConfirmedSong: song), lifetime.Token);
     bool? wireRoundTrip = null;
     if (snapshot.HasLyrics)
     {

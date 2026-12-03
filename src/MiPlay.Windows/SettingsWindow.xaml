@@ -155,8 +155,8 @@
             <ToggleSwitch x:Name="MediaEnabledToggle" Header="读取并投送歌曲信息" OnContent="开启" OffContent="关闭" Toggled="OnMediaEnabledChanged" />
             <TextBlock Text="读取播放器提供的歌名、封面和进度，并显示播放控制。指定应用采集时，只读取该应用的信息。" TextWrapping="Wrap" />
             <ToggleSwitch x:Name="QqLyricsEnabledToggle" Header="读取 QQ 音乐歌词（实验）" OnContent="读取并投送" OffContent="关闭" Toggled="OnQqLyricsEnabledChanged" />
-            <ToggleSwitch x:Name="QqStrictLocalLyricsToggle" Header="允许严格本地匹配" OnContent="匹配无冲突才发送" OffContent="仅使用确认过的歌曲关联" Toggled="OnQqStrictLocalLyricsChanged" />
-            <TextBlock Text="只读 QQ 自身歌词缓存。歌名、歌手、专辑、时长和歌词内容需要通过校验；缓存缺失或候选有冲突时不发送。切歌后自动清除旧歌词。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+            <ToggleSwitch x:Name="QqAllowFuzzyLyricsToggle" Header="允许模糊匹配" OnContent="歌名、歌手、专辑一致即可" OffContent="自动查找，严格校验" Toggled="OnQqAllowFuzzyLyricsChanged" />
+            <TextBlock Text="自动查找 QQ 本地歌词。默认核对完整曲目信息、时长和候选内容；允许模糊匹配后，歌名、歌手、专辑一致即可，优先选择时长最接近的歌词。切歌后自动清除旧歌词。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
             <TextBlock x:Name="QqLyricsStatus" Text="{Binding LyricsStatus}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
             <TextBox x:Name="QqSongReference" Header="确认当前歌曲" PlaceholderText="粘贴 QQ 歌曲分享链接、歌曲 ID 或 songmid" MaxLength="2048" />
             <ContentControl x:Name="QqLyricsAssociationActions" HorizontalContentAlignment="Left">

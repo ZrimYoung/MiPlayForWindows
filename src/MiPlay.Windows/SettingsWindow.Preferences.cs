@@ -32,7 +32,7 @@ public sealed partial class SettingsWindow
         AppleMusicHighResolutionToggle.IsOn = MediaOptions.AppleMusicHighResolution;
         MediaEnabledToggle.IsOn = MediaOptions.Enabled;
         QqLyricsEnabledToggle.IsOn = MediaOptions.QqLyricsEnabled;
-        QqStrictLocalLyricsToggle.IsOn = MediaOptions.QqStrictLocalLyrics;
+        QqAllowFuzzyLyricsToggle.IsOn = MediaOptions.QqAllowFuzzyLyrics;
         QqLyricsStatus.DataContext = QqLyricsAssociationActions.DataContext = application.NowPlaying;
         QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
         ArtworkOutputSummary.DataContext = application.NowPlaying;
@@ -115,7 +115,7 @@ public sealed partial class SettingsWindow
         MediaOptions.QqLyricsEnabled = QqLyricsEnabledToggle.IsOn;
         QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
     });
-    private void OnQqStrictLocalLyricsChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.QqStrictLocalLyrics = QqStrictLocalLyricsToggle.IsOn);
+    private void OnQqAllowFuzzyLyricsChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.QqAllowFuzzyLyrics = QqAllowFuzzyLyricsToggle.IsOn);
 
     private async void OnQqAssociateSong(object sender, RoutedEventArgs args)
     {

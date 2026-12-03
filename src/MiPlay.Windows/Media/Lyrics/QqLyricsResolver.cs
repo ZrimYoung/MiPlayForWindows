@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace MiPlay.Windows.Media.Lyrics;
 
-/// <summary>Reads only QQ's configured lyric directory and accepts complete, unambiguous recordings.</summary>
+/// <summary>Reads only QQ's configured lyric directory, with strict matching before an optional metadata-only fallback.</summary>
 internal sealed class QqLyricsResolver : IQqLyricsResolver
 {
     private const int MaximumDirectoryEntries = 20_000;
@@ -40,7 +40,7 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         cancellationToken.ThrowIfCancellationRequested();
         if (!options.Enabled) return new(Status: "QQ 音乐歌词未开启");
         if (!track.IsQq) return new(Status: "当前来源不是 QQ 音乐");
-        if (!ValidTrack(track)) return new(Status: "等待 QQ 音乐提供完整曲目信息和时长");
+        if (!ValidTrack(track, options.AllowFuzzyMatch)) return new(Status: "等待 QQ 音乐提供完整曲目信息和时长");
 
         QqLyricsSnapshot? exactFailure = null;
         if (options.ConfirmedSong is { } confirmed)
@@ -66,13 +66,10 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
             }
             else exactFailure = new(Status: "明确歌曲 ID 的读取服务暂不可用");
         }
-        if (!options.StrictLocalMatch)
-            return exactFailure ?? new(Status: "等待确认 QQ 分享链接或启用严格本地匹配");
-
         LocalLookup local;
         try
         {
-            local = await Task.Run(() => ReadLocal(track, options.CacheDirectory, cancellationToken), cancellationToken)
+            local = await Task.Run(() => ReadLocal(track, options.CacheDirectory, options.AllowFuzzyMatch, cancellationToken), cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -87,7 +84,7 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         return exactFailure is { RetainExistingOnMiss: true } && !local.DefiniteRejection ? exactFailure : local.Snapshot;
     }
 
-    private LocalLookup ReadLocal(QqLyricsTrack track, string? configuredDirectory, CancellationToken token)
+    private LocalLookup ReadLocal(QqLyricsTrack track, string? configuredDirectory, bool allowFuzzy, CancellationToken token)
     {
         var root = FindCacheDirectory(configuredDirectory);
         if (root is null) return LocalStatus("未找到 QQ 音乐自己的歌词缓存目录");
@@ -97,7 +94,8 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         // Match the entire recording, rather than splitting at separators which can occur in an artist or title.
         var prefix = FilenamePart(track.Artist) + " - " + FilenamePart(track.Title) + " - ";
         var album = " - " + FilenamePart(track.Album);
-        var candidates = new List<string>();
+        var candidates = new List<LocalCandidate>();
+        var strictCandidates = new List<LocalCandidate>();
         foreach (var name in entries)
         {
             token.ThrowIfCancellationRequested();
@@ -107,34 +105,43 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
                 !stem.EndsWith(album, StringComparison.OrdinalIgnoreCase)) continue;
             var numberLength = stem.Length - prefix.Length - album.Length;
             if (numberLength <= 0 || !int.TryParse(stem.AsSpan(prefix.Length, numberLength), NumberStyles.None,
-                    CultureInfo.InvariantCulture, out var seconds) || Math.Abs(seconds - track.DurationSeconds) > 1.05) continue;
-            candidates.Add(name);
-            if (candidates.Count > MaximumCandidates) return LocalStatus("QQ 歌词候选过多，无法确认当前版本", definiteRejection: true);
+                    CultureInfo.InvariantCulture, out var seconds) || seconds is < 0 or > 86400) continue;
+            var candidate = new LocalCandidate(name, seconds, suffix == "_qm.qrc");
+            // Keep each list bounded even if the directory has many recordings. Strict matches still
+            // take precedence when unrelated durations would exceed the fuzzy candidate budget.
+            if (allowFuzzy && candidates.Count <= MaximumCandidates) candidates.Add(candidate);
+            if (track.DurationSeconds > 0 && Math.Abs(seconds - track.DurationSeconds) <= 1.05 && strictCandidates.Count <= MaximumCandidates)
+                strictCandidates.Add(candidate);
         }
+
+        // Decode a stable file at most once in this lookup, including a strict-to-fuzzy fallback.
+        // This temporary map is never persisted and cannot carry a body across track changes.
+        var loaded = new Dictionary<string, LoadedCandidate>(StringComparer.Ordinal);
+        var strict = ReadStrictCandidates(track, root, strictCandidates, loaded, token);
+        if (strict.Snapshot.HasLyrics || !allowFuzzy) return strict;
+        return ReadFuzzyCandidates(track, root, candidates, loaded, token);
+    }
+
+    private LocalLookup ReadStrictCandidates(QqLyricsTrack track, string root, IReadOnlyList<LocalCandidate> candidates,
+        Dictionary<string, LoadedCandidate> loaded, CancellationToken token)
+    {
+        if (candidates.Count > MaximumCandidates) return LocalStatus("QQ 歌词候选过多，无法确认当前版本", definiteRejection: true);
         if (candidates.Count == 0) return LocalStatus("尚未找到完整对应当前歌曲的本地歌词，稍后重试");
 
         QqDecodedLyrics? selected = null;
         var transient = false;
         var rejected = false;
         var decodedCount = 0;
-        foreach (var name in candidates)
+        foreach (var candidate in candidates)
         {
             token.ThrowIfCancellationRequested();
-            try
-            {
-                var bytes = ReadStableFile(Path.Combine(root, name), token);
-                var lyrics = decode(bytes);
-                if (!MetadataMatches(track, lyrics) || !ValidTimeline(track, lyrics)) { rejected = true; continue; }
-                decodedCount++;
-                if (selected is not null && !Equivalent(selected, lyrics))
-                    return LocalStatus("本地歌词候选内容冲突，未发送歌词", definiteRejection: true);
-                if (selected is null || lyrics.WordCount > selected.WordCount) selected = lyrics;
-            }
-            catch (OperationCanceledException) { throw; }
-            catch (InvalidDataException) { rejected = true; }
-            catch (IOException) { transient = true; }
-            catch (Exception error) when (error is FormatException or ArgumentException or OverflowException or RegexMatchTimeoutException)
-            { rejected = true; }
+            var result = LoadCandidate(root, candidate, loaded, token);
+            if (result.Lyrics is not { } lyrics) { transient |= result.Transient; rejected |= !result.Transient; continue; }
+            if (!MetadataMatches(track, lyrics) || !ValidTimeline(track, lyrics)) { rejected = true; continue; }
+            decodedCount++;
+            if (selected is not null && !Equivalent(selected, lyrics))
+                return LocalStatus("本地歌词候选内容冲突，未发送歌词", definiteRejection: true);
+            if (selected is null || lyrics.WordCount > selected.WordCount) selected = lyrics;
         }
 
         // An unreadable or rejected alternative is not evidence that all matching candidates agree.
@@ -143,12 +150,60 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
             return LocalStatus("QQ 歌词多个候选未能完整校验，未发送歌词", definiteRejection: true);
         if (transient) return LocalStatus("QQ 歌词缓存正在更新，稍后重试", transient: true);
         if (selected is null || decodedCount == 0) return LocalStatus("没有可确认的本地歌词");
+        return LocalDocument(selected, fuzzy: false);
+    }
+
+    private LocalLookup ReadFuzzyCandidates(QqLyricsTrack track, string root, IReadOnlyList<LocalCandidate> candidates,
+        Dictionary<string, LoadedCandidate> loaded, CancellationToken token)
+    {
+        if (candidates.Count > MaximumCandidates) return LocalStatus("QQ 歌词候选过多，无法进行模糊匹配", definiteRejection: true);
+        if (candidates.Count == 0) return LocalStatus("尚未找到歌名、歌手和专辑完整一致的本地歌词，稍后重试");
+        var transient = false;
+        var rejected = false;
+        foreach (var candidate in candidates
+            .OrderBy(value => track.DurationSeconds > 0 ? Math.Abs(value.DurationSeconds - track.DurationSeconds) : 0)
+            .ThenByDescending(value => value.IsQrc)
+            .ThenBy(value => value.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(value => value.Name, StringComparer.Ordinal))
+        {
+            token.ThrowIfCancellationRequested();
+            var result = LoadCandidate(root, candidate, loaded, token);
+            if (result.Lyrics is not { } lyrics) { transient |= result.Transient; rejected |= !result.Transient; continue; }
+            // Fuzzy relaxes recording duration and candidate agreement, never the three complete
+            // metadata fields, version labels, format limits, or original absolute time bounds.
+            if (!MetadataMatches(track, lyrics) || !ValidAbsoluteTimeline(lyrics)) { rejected = true; continue; }
+            var document = LocalDocument(lyrics, fuzzy: true);
+            if (document.Snapshot.HasLyrics) return document;
+            rejected = true;
+        }
+        if (!rejected && transient && candidates.Count == 1)
+            return LocalStatus("QQ 歌词缓存正在更新，稍后重试", transient: true);
+        return LocalStatus("QQ 本地歌词未通过完整曲目信息、格式或时间边界校验，未发送歌词", definiteRejection: true);
+    }
+
+    private LoadedCandidate LoadCandidate(string root, LocalCandidate candidate,
+        Dictionary<string, LoadedCandidate> loaded, CancellationToken token)
+    {
+        if (loaded.TryGetValue(candidate.Name, out var cached)) return cached;
+        LoadedCandidate result;
+        try { result = new(decode(ReadStableFile(Path.Combine(root, candidate.Name), token)), false); }
+        catch (OperationCanceledException) { throw; }
+        catch (InvalidDataException) { result = new(null, false); }
+        catch (IOException) { result = new(null, true); }
+        catch (Exception error) when (error is FormatException or ArgumentException or OverflowException or RegexMatchTimeoutException or UnauthorizedAccessException)
+        { result = new(null, false); }
+        loaded.Add(candidate.Name, result);
+        return result;
+    }
+
+    private static LocalLookup LocalDocument(QqDecodedLyrics selected, bool fuzzy)
+    {
         try
         {
             var lrc = selected.ToLrc();
             if (string.IsNullOrWhiteSpace(lrc)) return LocalStatus("QQ 本地歌词没有可发送的时间轴", definiteRejection: true);
-            return new(new(lrc, $"已读取 QQ 本地歌词 · {selected.LineCount} 行 · 严格匹配（实验）", selected.LineCount, selected.WordCount,
-                "QQ 本地缓存", "曲目、专辑、时长和内容严格校验"), false);
+            return new(new(lrc, $"已读取 QQ 本地歌词 · {selected.LineCount} 行 · {(fuzzy ? "模糊匹配" : "严格匹配")}（实验）", selected.LineCount, selected.WordCount,
+                "QQ 本地缓存", fuzzy ? "模糊匹配：歌名、歌手和专辑一致；未严格确认时长及候选内容，时间轴未拉伸" : "曲目、专辑、时长和内容严格校验"), false);
         }
         catch (Exception error) when (error is ArgumentException or InvalidDataException or FormatException)
         { return LocalStatus("歌词超过投送限制或无法安全转换，未发送歌词", definiteRejection: true); }
@@ -233,14 +288,18 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         return result;
     }
 
-    private static bool ValidTrack(QqLyricsTrack track) => new[] { track.Title, track.Artist, track.Album }.All(s =>
-        !string.IsNullOrWhiteSpace(s) && s.Length <= 1024) && double.IsFinite(track.DurationSeconds) && track.DurationSeconds is > 0 and <= 86400;
+    private static bool ValidTrack(QqLyricsTrack track, bool allowFuzzy) => new[] { track.Title, track.Artist, track.Album }.All(s =>
+        !string.IsNullOrWhiteSpace(s) && s.Length <= 1024) && double.IsFinite(track.DurationSeconds) &&
+        track.DurationSeconds is >= 0 and <= 86400 && (track.DurationSeconds > 0 || allowFuzzy);
     private static bool MetadataMatches(QqLyricsTrack track, QqDecodedLyrics lyrics) =>
         Same(track.Title, lyrics.Title) && Same(track.Artist, lyrics.Artist) && Same(track.Album, lyrics.Album);
     private static bool Same(string expected, string? value) => !string.IsNullOrWhiteSpace(value) &&
         string.Equals(Normalize(expected), Normalize(value), StringComparison.OrdinalIgnoreCase);
-    private static bool ValidTimeline(QqLyricsTrack track, QqDecodedLyrics lyrics) => lyrics.LineCount > 0 &&
-        lyrics.LastTimestampMilliseconds <= track.DurationSeconds * 1000 + 1100 && lyrics.Lines.All(line => line.StartMilliseconds >= -300_000);
+    private static bool ValidTimeline(QqLyricsTrack track, QqDecodedLyrics lyrics) => ValidAbsoluteTimeline(lyrics) &&
+        lyrics.LastTimestampMilliseconds <= track.DurationSeconds * 1000 + 1100;
+    private static bool ValidAbsoluteTimeline(QqDecodedLyrics lyrics) => lyrics.LineCount > 0 &&
+        lyrics.LastTimestampMilliseconds <= QqLyricsDecoder.MaximumTimestampMilliseconds &&
+        lyrics.Lines.All(line => line.StartMilliseconds is >= 0 and <= QqLyricsDecoder.MaximumTimestampMilliseconds);
 
     private static bool Equivalent(QqDecodedLyrics first, QqDecodedLyrics second)
     {
@@ -258,5 +317,7 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
     private static LocalLookup LocalStatus(string status, bool definiteRejection = false, bool transient = false) =>
         new(new(Status: status, RetainExistingOnMiss: transient), definiteRejection);
     private sealed record LocalLookup(QqLyricsSnapshot Snapshot, bool DefiniteRejection);
+    private sealed record LocalCandidate(string Name, int DurationSeconds, bool IsQrc);
+    private sealed record LoadedCandidate(QqDecodedLyrics? Lyrics, bool Transient);
     private sealed record DirectoryIndex(string Root, DateTimeOffset Expires, DateTime LastWriteTimeUtc, string[]? Names);
 }

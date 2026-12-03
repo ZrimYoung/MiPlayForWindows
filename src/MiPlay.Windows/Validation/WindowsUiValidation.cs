@@ -802,23 +802,27 @@ internal static class WindowsUiValidation
     {
         settings.SelectCategory("Media");
         var enabled = (ToggleSwitch)settings.RootElement.FindName("QqLyricsEnabledToggle");
-        var strict = (ToggleSwitch)settings.RootElement.FindName("QqStrictLocalLyricsToggle");
-        Check(!enabled.IsOn && strict.IsOn, "QQ 歌词实验默认关闭，开启后默认使用严格本地匹配");
+        var fuzzy = (ToggleSwitch)settings.RootElement.FindName("QqAllowFuzzyLyricsToggle");
+        Check(!enabled.IsOn && !fuzzy.IsOn, "QQ 歌词实验默认关闭，模糊匹配默认关闭，开启歌词后自动严格查找");
+        Check(settings.RootElement.FindName("QqStrictLocalLyricsToggle") is null &&
+            fuzzy.OffContent.ToString()!.Contains("自动查找"), "已移除自动本地查找的独立关闭选项");
         enabled.IsOn = true;
-        strict.IsOn = false;
+        fuzzy.IsOn = true;
         var saved = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
-        Check(saved.QqLyricsEnabled && !saved.QqStrictLocalLyrics && saved.AppleMusicHighResolution,
-            "QQ 歌词与严格匹配开关分别保存，不覆盖 Apple Music 封面设置");
-        strict.IsOn = true;
+        Check(saved.QqLyricsEnabled && saved.QqAllowFuzzyLyrics && saved.AppleMusicHighResolution,
+            "QQ 歌词与模糊匹配开关分别保存，不覆盖 Apple Music 封面设置");
         var previous = model.Snapshot;
         model.Apply(new(new("QQMusic.exe", "合成歌曲", "合成歌手", "合成专辑", 120), "QQ 音乐", 10, true,
-            Lyrics: "[00:00.00]synthetic", LyricsStatus: "已读取 1 行 · 严格本地匹配（实验）", LyricsSource: "QQ 本地缓存", LyricsConfidence: "StrictLocal"));
+            Lyrics: "[00:00.00]synthetic", LyricsStatus: "已读取 1 行 · 模糊匹配（实验）", LyricsSource: "QQ 本地缓存", LyricsConfidence: "FuzzyLocal"));
         await Task.Delay(80);
         var status = (TextBlock)settings.RootElement.FindName("QqLyricsStatus");
         var associate = (Button)settings.RootElement.FindName("QqAssociateSong");
-        Check(status.Text.Contains("严格本地匹配") && model.HasLyrics && associate.IsEnabled,
-            "真实设置窗口显示歌词来源状态，QQ 来源提供关联入口");
+        Check(status.Text.Contains("模糊匹配") && model.HasLyrics && associate.IsEnabled,
+            "真实设置窗口明确显示模糊歌词状态，QQ 来源提供关联入口");
         await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-qq-lyrics.png"));
+        fuzzy.IsOn = false;
+        Check(!new MiPlay.Windows.Media.MediaPreferences(profileDirectory!).QqAllowFuzzyLyrics,
+            "关闭模糊匹配立即保存，自动查找继续使用默认严格匹配");
         model.Apply(previous);
         await Task.Delay(50);
         Check(!associate.IsEnabled && !model.HasLyrics, "切到其他播放器后禁用 QQ 关联并清除显示的歌词状态");

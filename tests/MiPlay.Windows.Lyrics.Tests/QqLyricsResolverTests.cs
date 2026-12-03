@@ -6,7 +6,7 @@ namespace MiPlay.Windows.Lyrics.Tests;
 public sealed class QqLyricsResolverTests
 {
     private static readonly QqLyricsTrack Track = new("QQMusic.exe", "Song", "Singer", "Album", 235.391, "binding");
-    private static readonly QqLyricsLookupOptions Enabled = new(true, true);
+    private static readonly QqLyricsLookupOptions Enabled = new(true, false);
 
     [Fact]
     public async Task Reads_only_the_complete_recording_and_retains_original_millisecond_times()
@@ -230,7 +230,7 @@ public sealed class QqLyricsResolverTests
         using var files = new CacheFixture();
         var verified = new QqVerifiedSong("12345", "00123456789ABC", Track.Title, Track.Artist, Track.Album, 235);
         var semantic = new QqLyricsResolver((_, _, _) => throw new InvalidDataException(), null, files.Root, null);
-        Assert.False((await semantic.ResolveAsync(Track, Enabled with { StrictLocalMatch = false, ConfirmedSong = verified }, default)).RetainExistingOnMiss);
+        Assert.False((await semantic.ResolveAsync(Track, Enabled with { CacheDirectory = files.Cache, ConfirmedSong = verified }, default)).RetainExistingOnMiss);
         files.Lrc("Singer - Song - 235 - Album_qm.lrc", "Song", "Singer", "Album", "[00:01.000]first");
         files.Lrc("Singer - Song - 236 - Album_qm.lrc", "Song", "Singer", "Album", "[00:02.000]second");
         var offline = new QqLyricsResolver((_, _, _) => throw new HttpRequestException(), null, files.Root, null);

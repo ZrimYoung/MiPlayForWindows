@@ -5,7 +5,7 @@ namespace MiPlay.Windows.Lyrics.Tests;
 public sealed class QqLyricsCoordinatorTests
 {
     private static readonly QqLyricsTrack Track = new("QQMusic.exe", "Song", "Singer", "Album", 200, "binding");
-    private static readonly QqLyricsLookupOptions Enabled = new(true, true);
+    private static readonly QqLyricsLookupOptions Enabled = new(true, false);
     private static QqLyricsSnapshot Good(string value) => new($"[00:01.000]{value}\n", "已确认", 1, Source: "QQ 本地缓存");
 
     [Fact]
@@ -168,6 +168,36 @@ public sealed class QqLyricsCoordinatorTests
     }
 
     [Fact]
+    public async Task Turning_fuzzy_off_revokes_the_body_and_rejects_a_late_fuzzy_recheck()
+    {
+        var fake = new HeldResolver();
+        var clock = new TestClock();
+        await using var service = new QqLyricsCoordinator(fake, () => { }, clock.Read);
+        var fuzzy = Enabled with { AllowFuzzyMatch = true };
+        service.Request(Track, fuzzy);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("fuzzy recording") with { Confidence = "模糊匹配" });
+        await UntilSnapshot(service, Track, value => value.HasLyrics, fuzzy);
+
+        clock.Advance(30);
+        Assert.True(service.Request(Track, fuzzy).HasLyrics);
+        await fake.UntilCount(2);
+        var cleared = service.Request(Track, Enabled);
+        Assert.False(cleared.HasLyrics);
+        Assert.True(cleared.Pending);
+        Assert.True(fake[1].Token.IsCancellationRequested);
+        fake[1].Complete(Good("late fuzzy recording"));
+        await fake.UntilCount(3);
+        Assert.False(fake[2].Options.AllowFuzzyMatch);
+        Assert.False(service.Request(Track, Enabled).HasLyrics);
+        fake[2].Complete(new(Status: "严格匹配无结果"));
+        var strict = await UntilSnapshot(service, Track, value => !value.Pending);
+        Assert.False(strict.HasLyrics);
+        Assert.Equal("严格匹配无结果", strict.Status);
+        Assert.Equal(1, fake.PeakActive);
+    }
+
+    [Fact]
     public async Task Oversized_or_unstructured_returned_lyrics_are_not_published()
     {
         var fake = new HeldResolver();
@@ -195,10 +225,10 @@ public sealed class QqLyricsCoordinatorTests
     }
 
     private static async Task<QqLyricsSnapshot> UntilSnapshot(QqLyricsCoordinator service, QqLyricsTrack track,
-        Func<QqLyricsSnapshot, bool> condition)
+        Func<QqLyricsSnapshot, bool> condition, QqLyricsLookupOptions? options = null)
     {
         QqLyricsSnapshot? current = null;
-        await Until(() => condition(current = service.Request(track, Enabled)));
+        await Until(() => condition(current = service.Request(track, options ?? Enabled)));
         return current!;
     }
     private static async Task Until(Func<bool> condition)
@@ -223,7 +253,7 @@ public sealed class QqLyricsCoordinatorTests
         public Task UntilCount(int count) => Until(() => Count >= count);
         public async Task<QqLyricsSnapshot> ResolveAsync(QqLyricsTrack track, QqLyricsLookupOptions options, CancellationToken token)
         {
-            var call = new Call(track, token);
+            var call = new Call(track, options, token);
             var current = Interlocked.Increment(ref active);
             var previous = Volatile.Read(ref peak);
             while (current > previous && Interlocked.CompareExchange(ref peak, current, previous) != previous) previous = Volatile.Read(ref peak);
@@ -232,9 +262,10 @@ public sealed class QqLyricsCoordinatorTests
             finally { Interlocked.Decrement(ref active); }
         }
     }
-    private sealed class Call(QqLyricsTrack track, CancellationToken token)
+    private sealed class Call(QqLyricsTrack track, QqLyricsLookupOptions options, CancellationToken token)
     {
         public QqLyricsTrack Track { get; } = track;
+        public QqLyricsLookupOptions Options { get; } = options;
         public CancellationToken Token { get; } = token;
         public TaskCompletionSource<QqLyricsSnapshot> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Complete(QqLyricsSnapshot result) => Completion.SetResult(result);

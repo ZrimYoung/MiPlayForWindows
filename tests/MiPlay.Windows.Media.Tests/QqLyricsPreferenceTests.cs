@@ -15,18 +15,41 @@ public sealed class QqLyricsPreferenceTests
                 "{\"Enabled\":true,\"ArtworkFormat\":\"PNG\",\"MaxDimension\":512,\"AppleMusicHighResolution\":true}");
             var options = new MediaPreferences(directory);
             Assert.False(options.QqLyricsEnabled);
-            Assert.True(options.QqStrictLocalLyrics);
+            Assert.False(options.QqAllowFuzzyLyrics);
             options.QqLyricsEnabled = true;
-            options.QqStrictLocalLyrics = false;
+            options.QqAllowFuzzyLyrics = true;
             var reloaded = new MediaPreferences(directory);
             Assert.True(reloaded.QqLyricsEnabled);
-            Assert.False(reloaded.QqStrictLocalLyrics);
+            Assert.True(reloaded.QqAllowFuzzyLyrics);
             Assert.Equal("PNG", reloaded.ArtworkFormat);
             Assert.Equal(512, reloaded.MaxDimension);
             Assert.True(reloaded.AppleMusicHighResolution);
             reloaded.ResetArtwork();
             Assert.True(reloaded.QqLyricsEnabled);
-            Assert.False(reloaded.QqStrictLocalLyrics);
+            Assert.True(reloaded.QqAllowFuzzyLyrics);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LegacyLocalMatchSwitchDoesNotEnableFuzzyMatching(bool previousStrict)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "MiPlay-qq-preferences-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "windows-media-preferences.json");
+            File.WriteAllText(path, "{\"QqLyricsEnabled\":true,\"QqStrictLocalLyrics\":" +
+                (previousStrict ? "true" : "false") + ",\"ArtworkFormat\":\"PNG\"}");
+            var options = new MediaPreferences(directory);
+            Assert.True(options.QqLyricsEnabled);
+            Assert.False(options.QqAllowFuzzyLyrics);
+            Assert.Equal("PNG", options.ArtworkFormat);
+            options.QqAllowFuzzyLyrics = true;
+            Assert.True(new MediaPreferences(directory).QqAllowFuzzyLyrics);
+            Assert.DoesNotContain("QqStrictLocalLyrics", File.ReadAllText(path));
         }
         finally { Directory.Delete(directory, true); }
     }
