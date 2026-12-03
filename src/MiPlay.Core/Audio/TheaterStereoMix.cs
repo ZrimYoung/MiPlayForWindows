@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace MiPlay.Core.Audio;
 
 /// <summary>
@@ -7,11 +9,40 @@ namespace MiPlay.Core.Audio;
 public sealed record TheaterStereoMix(IReadOnlyList<TheaterChannel> Left, IReadOnlyList<TheaterChannel> Right,
     bool IsDownmix = false, int DownmixSide = 0)
 {
+    /// <summary>In-memory alternate applied by a playback scene. Saved channel selections remain single matrices.</summary>
+    [JsonIgnore]
+    public TheaterStereoMix? CinemaMix { get; init; }
+
     public static TheaterStereoMix DefaultStereo { get; } = new(
         [TheaterChannel.FrontLeft, TheaterChannel.FrontCenter, TheaterChannel.LowFrequency,
             TheaterChannel.BackLeft, TheaterChannel.SideLeft, TheaterChannel.BackCenter],
         [TheaterChannel.FrontRight, TheaterChannel.FrontCenter, TheaterChannel.LowFrequency,
             TheaterChannel.BackRight, TheaterChannel.SideRight, TheaterChannel.BackCenter], true);
+
+    public TheaterStereoMix Snapshot()
+    {
+        if (CinemaMix?.CinemaMix is not null)
+            throw new ArgumentException("A theater output cannot contain a nested cinema mix.");
+
+        return CopyMatrix(this) with { CinemaMix = CinemaMix is { } cinema ? CopyMatrix(cinema) : null };
+    }
+
+    public bool Matches(TheaterStereoMix other) => SameMatrix(this, other) &&
+        (CinemaMix is null ? other.CinemaMix is null : other.CinemaMix is { } cinema && SameMatrix(CinemaMix, cinema));
+
+    private static TheaterStereoMix CopyMatrix(TheaterStereoMix matrix)
+    {
+        if (matrix.DownmixSide is < -1 or > 1 || matrix.Left is null || matrix.Right is null ||
+            matrix.Left.Concat(matrix.Right).Any(channel => !Enum.IsDefined(channel)))
+            throw new ArgumentException("The theater mix contains an invalid channel selection.");
+
+        return new(Array.AsReadOnly(matrix.Left.ToArray()), Array.AsReadOnly(matrix.Right.ToArray()),
+            matrix.IsDownmix, matrix.DownmixSide);
+    }
+
+    internal static bool SameMatrix(TheaterStereoMix first, TheaterStereoMix second) =>
+        first.IsDownmix == second.IsDownmix && first.DownmixSide == second.DownmixSide &&
+        first.Left.SequenceEqual(second.Left) && first.Right.SequenceEqual(second.Right);
 }
 
 /// <summary>Mixes one input frame using channel indices resolved for its layout.</summary>
@@ -22,6 +53,7 @@ public sealed class TheaterStereoMixer
     private readonly int sourceChannelCount;
     private readonly ChannelRoute[] routes;
     private readonly int mixSide;
+    private readonly TheaterStereoMixer? cinemaMixer;
 
     public TheaterStereoMixer(TheaterStereoMix mix, IReadOnlyList<TheaterChannel> sourceLayout)
     {
@@ -29,6 +61,8 @@ public sealed class TheaterStereoMixer
         ArgumentNullException.ThrowIfNull(mix.Left);
         ArgumentNullException.ThrowIfNull(mix.Right);
         ArgumentNullException.ThrowIfNull(sourceLayout);
+        if (mix.CinemaMix?.CinemaMix is not null)
+            throw new ArgumentException("A theater output cannot contain a nested cinema mix.", nameof(mix));
 
         var sourceIndices = new Dictionary<TheaterChannel, int>(sourceLayout.Count);
         for (var index = 0; index < sourceLayout.Count; index++)
@@ -53,6 +87,40 @@ public sealed class TheaterStereoMixer
 
         routes = sourceLayout.Select((_, index) => new ChannelRoute(index, leftWeights[index], rightWeights[index]))
             .Where(route => route.Left != 0 || route.Right != 0).ToArray();
+        if (mix.CinemaMix is { } cinema && !TheaterStereoMix.SameMatrix(mix, cinema))
+            cinemaMixer = new(cinema, sourceLayout);
+    }
+
+    public void Mix(TheaterAudioBlock block, int frameIndex, out float left, out float right)
+    {
+        int offset = frameIndex * sourceChannelCount;
+        var standard = block.InterleavedSamples.AsSpan(offset, sourceChannelCount);
+        var blend = block.ModeBlend;
+        if (blend is null || cinemaMixer is null && blend.CinemaSamples is null)
+        {
+            Mix(standard, out left, out right);
+            return;
+        }
+
+        var weight = blend.GetCinemaWeight(frameIndex);
+        if (weight == 0)
+        {
+            Mix(standard, out left, out right);
+            return;
+        }
+
+        var cinema = blend.CinemaSamples is { } samples ? samples.AsSpan(offset, sourceChannelCount) : standard;
+        (cinemaMixer ?? this).Mix(cinema, out var cinemaLeft, out var cinemaRight);
+        if (weight == 1)
+        {
+            left = cinemaLeft;
+            right = cinemaRight;
+            return;
+        }
+
+        Mix(standard, out left, out right);
+        left += (cinemaLeft - left) * weight;
+        right += (cinemaRight - right) * weight;
     }
 
     public void Mix(ReadOnlySpan<float> sourceFrame, out float left, out float right)

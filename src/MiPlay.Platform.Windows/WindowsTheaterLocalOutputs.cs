@@ -71,7 +71,7 @@ public sealed class WindowsTheaterLocalOutputs : IDisposable
         // Own the channel lists so later UI edits cannot mutate a running route.
         settings = settings with
         {
-            Mix = settings.Mix with { Left = settings.Mix.Left.ToArray(), Right = settings.Mix.Right.ToArray() },
+            Mix = settings.Mix.Snapshot(),
             DelayMilliseconds = Math.Clamp(settings.DelayMilliseconds, 0, 2_000),
             Volume = Math.Clamp(settings.Volume, 0, 100),
         };
@@ -194,9 +194,7 @@ public sealed class WindowsTheaterLocalOutputs : IDisposable
 
     private static bool SameRoute(WindowsTheaterLocalOutputSettings first, WindowsTheaterLocalOutputSettings second) =>
         StringComparer.OrdinalIgnoreCase.Equals(first.CaptureEndpointId, second.CaptureEndpointId)
-        && first.Mix.IsDownmix == second.Mix.IsDownmix
-        && first.Mix.DownmixSide == second.Mix.DownmixSide
-        && first.Mix.Left.SequenceEqual(second.Mix.Left) && first.Mix.Right.SequenceEqual(second.Mix.Right);
+        && first.Mix.Matches(second.Mix);
 
     private static void DisposeSink(IWindowsTheaterLocalOutput? sink)
     {

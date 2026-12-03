@@ -16,6 +16,9 @@ public sealed partial class TheaterWindow
     private readonly Dictionary<string, string> unifiedFailures = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> unifiedDesired = new(StringComparer.OrdinalIgnoreCase);
     private WindowsTheaterLocalOutputs? unifiedLocals;
+    private TheaterPlaybackScene? unifiedScene;
+    private int? unifiedSceneProcessId;
+    private bool unifiedSceneRoutesSystemOutput;
     private UnifiedPlaybackMode unifiedMode;
     private bool unifiedSession, unifiedBusy, unifiedRequiresApply;
     private string unifiedOnline = "";
@@ -26,6 +29,8 @@ public sealed partial class TheaterWindow
     internal Func<WindowsTheaterLocalOutputSettings, IWindowsTheaterLocalOutput>? UnifiedLocalFactory { get; set; }
     internal Func<string, float, Action<TheaterCaptureReading>?, TheaterCaptureMode, CancellationToken,
         TheaterSurroundMode, bool, IAsyncEnumerable<TheaterAudioBlock>> UnifiedSystemCapture { get; set; } = WindowsTheaterCapture.ReadSystemAsync;
+    internal Func<string, TheaterPlaybackScene, Action<TheaterCaptureReading>, bool,
+        IAsyncEnumerable<TheaterAudioBlock>> UnifiedSceneCapture { get; set; }
     internal Func<XamlRoot?>? UnifiedDialogRoot { get; set; }
     internal Action? ShowUnifiedOwner { get; set; }
     internal bool UnifiedEditorMode { get; set; } = true;
@@ -33,6 +38,7 @@ public sealed partial class TheaterWindow
     bool IUnifiedOutputBackend.IsPlaying => unifiedSession && playback is not null;
     bool IUnifiedOutputBackend.IsBusy => unifiedBusy || audition is not null || calibrating || preview is not null;
     bool IUnifiedOutputBackend.RequiresApply => unifiedRequiresApply;
+    bool IUnifiedOutputBackend.CanSwitchModeInPlace => CanSwitchUnifiedScene;
     string IUnifiedOutputBackend.Status => unifiedRequiresApply ? "声道或输出配置已变化，请应用并重新投放" :
         Error.IsOpen ? Error.Message : !unifiedSession ? "选择输出设备后开始播放" : Status.Text;
 
@@ -118,7 +124,7 @@ public sealed partial class TheaterWindow
             var choices = GetNetworkChoices();
             var snapshot = controller.Snapshot;
             BindCaptureSourceSnapshot(snapshot);
-            var source = SelectUnifiedSource(snapshot, mode, out var captureId);
+            var source = SelectUnifiedSource(snapshot, mode, out var captureId, allowLiveScene: true);
             activeCaptureId = captureId;
             unifiedSession = true;
             EnsureUnifiedLocals();
@@ -140,7 +146,8 @@ public sealed partial class TheaterWindow
         finally { unifiedBusy = false; RaiseUnifiedChanged(); }
     }
 
-    private IAsyncEnumerable<TheaterAudioBlock> SelectUnifiedSource(DesktopSnapshot snapshot, UnifiedPlaybackMode mode, out string? captureId)
+    private IAsyncEnumerable<TheaterAudioBlock> SelectUnifiedSource(DesktopSnapshot snapshot, UnifiedPlaybackMode mode,
+        out string? captureId, bool allowLiveScene = false)
     {
         var generation = ++captureGeneration;
         void Notify(TheaterCaptureReading reading) => OnReading(reading, generation);
@@ -149,9 +156,22 @@ public sealed partial class TheaterWindow
         {
             captureId = null;
             unifiedLocalBlocked = "单应用采集仍会由播放器在电脑直接出声。请切换为虚拟音频设备采集后选择电脑输出，避免重复播放。";
+            if (allowLiveScene)
+            {
+                unifiedScene = new(mode == UnifiedPlaybackMode.Cinema, SurroundStrength, SurroundMode);
+                unifiedSceneProcessId = pid;
+            }
             return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform,
                 new CaptureSelection.Process(pid, app.DisplayName) { StartedAt = app.ProcessStartedAt },
-                SurroundStrength, surround, Notify, ProcessTrackLoudness);
+                SurroundStrength, surround, Notify, ProcessTrackLoudness, scene: allowLiveScene ? unifiedScene : null);
+        }
+        if (allowLiveScene && ResolveUnifiedSceneEndpoint(snapshot) is { } common)
+        {
+            captureId = common.Id;
+            unifiedLocalBlocked = null;
+            unifiedScene = new(mode == UnifiedPlaybackMode.Cinema, SurroundStrength, SurroundMode);
+            unifiedSceneRoutesSystemOutput = common.RouteSystemOutput;
+            return UnifiedSceneCapture(common.Id, unifiedScene, Notify, common.RouteSystemOutput);
         }
         if (mode == UnifiedPlaybackMode.Cinema && SelectedEndpoint is { } endpoint)
         {
@@ -188,6 +208,49 @@ public sealed partial class TheaterWindow
         return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform, selection, SurroundStrength, surround, Notify, ProcessTrackLoudness);
     }
 
+    private (string Id, bool RouteSystemOutput)? ResolveUnifiedSceneEndpoint(DesktopSnapshot snapshot)
+    {
+        if (CaptureFormat.SelectedIndex != (int)TheaterCaptureMode.EndpointFormat || snapshot.AudioSource?.ProcessId is not null)
+            return null;
+
+        var virtualEndpoint = snapshot.AudioRoute is { Mode: DesktopAudioRouteMode.Virtual } route
+            ? route.VirtualEndpointId : null;
+        // The existing direct stereo path supports a specific pre-volume mute. Do not bypass it.
+        if (virtualEndpoint is null && snapshot.MuteLocalOutput) return null;
+
+        var output = virtualEndpoint ?? snapshot.FixedOutputDevice?.Id ??
+            (capturePlatform as IDesktopAudioPlatform)?.GetDefaultOutputDevice().Id;
+        if (output is null || SelectedEndpoint is { } selected &&
+            !string.Equals(selected.Id, output, StringComparison.OrdinalIgnoreCase)) return null;
+        return (output, virtualEndpoint is not null);
+    }
+
+    private bool CanSwitchUnifiedScene => unifiedScene is not null && unifiedSession && !unifiedBusy &&
+        !unifiedRequiresApply && playback is { IsCancellationRequested: false };
+
+    async Task<bool> IUnifiedOutputBackend.TrySwitchModeAsync(IReadOnlyCollection<string> keys, UnifiedPlaybackMode mode)
+    {
+        await unifiedSelectionGate.WaitAsync();
+        try
+        {
+            if (!CanSwitchUnifiedScene || !unifiedDesired.SetEquals(keys) || !Enum.IsDefined(mode)) return false;
+            var snapshot = controller.Snapshot;
+            if (unifiedSceneProcessId is { } processId)
+            {
+                if (snapshot.AudioSource?.ProcessId != processId) return false;
+            }
+            else if (ResolveUnifiedSceneEndpoint(snapshot) is not { } input ||
+                input.RouteSystemOutput != unifiedSceneRoutesSystemOutput ||
+                !string.Equals(input.Id, activeCaptureId, StringComparison.OrdinalIgnoreCase)) return false;
+
+            unifiedScene!.RequestMode(mode == UnifiedPlaybackMode.Cinema);
+            unifiedMode = mode;
+            RaiseUnifiedChanged();
+            return true;
+        }
+        finally { unifiedSelectionGate.Release(); }
+    }
+
     private List<TheaterSpeakerAssignment> BuildUnifiedAssignments(IEnumerable<string> keys, IReadOnlyList<OutputChoice> choices)
     {
         var result = new List<TheaterSpeakerAssignment>();
@@ -209,7 +272,8 @@ public sealed partial class TheaterWindow
 
     private IReadOnlyList<TheaterStereoMix> PreparedUnifiedMixes(IReadOnlyList<OutputChoice> choices)
     {
-        var mixes = new List<TheaterStereoMix> { TheaterStereoMix.DefaultStereo, PairMix(TheaterStereoMix.DefaultStereo, false), PairMix(TheaterStereoMix.DefaultStereo, true) };
+        var defaultMix = UnifiedDefaultMix();
+        var mixes = new List<TheaterStereoMix> { defaultMix, PairMix(defaultMix, false), PairMix(defaultMix, true) };
         foreach (var choice in choices)
         {
             var mix = ResolveUnifiedMix(choice.Key!);
@@ -219,13 +283,20 @@ public sealed partial class TheaterWindow
         return mixes;
     }
 
-    private static TheaterStereoMix PairMix(TheaterStereoMix mix, bool right) =>
-        mix with { DownmixSide = right ? 1 : -1 };
+    private static TheaterStereoMix PairMix(TheaterStereoMix mix, bool right)
+    {
+        var side = right ? 1 : -1;
+        return mix with { DownmixSide = side, CinemaMix = mix.CinemaMix is { } cinema ? cinema with { DownmixSide = side } : null };
+    }
+    private TheaterStereoMix UnifiedDefaultMix() => unifiedScene is null ? TheaterStereoMix.DefaultStereo :
+        TheaterStereoMix.DefaultStereo with { CinemaMix = TheaterStereoMix.DefaultStereo };
+
     private TheaterStereoMix ResolveUnifiedMix(string key)
     {
-        if (unifiedMode == UnifiedPlaybackMode.Standard) return TheaterStereoMix.DefaultStereo;
+        if (unifiedScene is null && unifiedMode == UnifiedPlaybackMode.Standard) return TheaterStereoMix.DefaultStereo;
         var mix = UnifiedSettings(key)?.Mix;
-        return mix is null || (mix.Left.Count == 0 && mix.Right.Count == 0) ? TheaterStereoMix.DefaultStereo : mix;
+        if (mix is null || mix.Left.Count + mix.Right.Count == 0) return UnifiedDefaultMix();
+        return unifiedScene is null ? mix : TheaterStereoMix.DefaultStereo with { CinemaMix = mix };
     }
 
     Task IUnifiedOutputBackend.UpdateSelectionAsync(IReadOnlyCollection<string> keys) => UpdateUnifiedSelectionAsync(keys);
@@ -307,6 +378,9 @@ public sealed partial class TheaterWindow
     {
         unifiedLocals?.Dispose();
         unifiedLocals = null;
+        unifiedScene = null;
+        unifiedSceneProcessId = null;
+        unifiedSceneRoutesSystemOutput = false;
         unifiedSession = unifiedRequiresApply = false;
         unifiedDesired.Clear();
         RaiseUnifiedChanged();
@@ -433,7 +507,7 @@ public sealed partial class TheaterWindow
             var mix = useDefault.IsChecked == true ? TheaterStereoMix.DefaultStereo : new(left.Get(), right.Get());
             ValidateMix(mix, "此设备");
             SaveUnifiedSettings(key, s => s with { Mix = mix });
-            if (unifiedSession && unifiedMode == UnifiedPlaybackMode.Cinema) unifiedRequiresApply = true;
+            if (unifiedSession && (unifiedMode == UnifiedPlaybackMode.Cinema || unifiedScene is not null)) unifiedRequiresApply = true;
             RaiseUnifiedChanged();
         }
         catch (Exception ex) { ShowError(ex.Message); }

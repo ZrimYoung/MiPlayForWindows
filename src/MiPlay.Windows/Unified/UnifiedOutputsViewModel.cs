@@ -77,7 +77,9 @@ public sealed class UnifiedOutputsViewModel : UnifiedObservable, IDisposable
     public bool HasPendingMode => IsPlaying && (mode != activeMode || backend.RequiresApply);
     public string PendingModeHint => HasPendingMode
         ? mode != activeMode
-            ? $"应用后将切换到{ModeName(mode)}并重新投放，设备选择会保留。"
+            ? backend.CanSwitchModeInPlace && !backend.RequiresApply
+                ? $"应用后平滑切换到{ModeName(mode)}。"
+                : $"应用后将切换到{ModeName(mode)}并重新投放，设备选择会保留。"
             : "声道或输出配置已更改。应用后将重新开始，其他设备选择会保留。" : "";
     public string ToggleLabel => IsPlaying ? "停止播放" : "开始播放";
     public string Status => IsBusy ? "正在更新输出…" : HasPendingMode ? $"正在按{ModeName(activeMode)}播放" :
@@ -110,8 +112,13 @@ public sealed class UnifiedOutputsViewModel : UnifiedObservable, IDisposable
         if (!HasPendingMode) return;
         if (!HasPlayableSelection()) throw new InvalidOperationException("请先选择一个在线的输出设备。");
         var requestedMode = mode;
-        await backend.StopAsync();
-        await backend.StartAsync(DesiredSelection(), requestedMode);
+        var selection = DesiredSelection();
+        if (requestedMode == activeMode || backend.RequiresApply ||
+            !await backend.TrySwitchModeAsync(selection, requestedMode))
+        {
+            await backend.StopAsync();
+            await backend.StartAsync(selection, requestedMode);
+        }
         if (backend.IsPlaying) activeMode = requestedMode;
     });
 

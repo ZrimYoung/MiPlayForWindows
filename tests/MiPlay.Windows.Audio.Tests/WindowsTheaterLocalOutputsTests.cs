@@ -160,6 +160,43 @@ public sealed class WindowsTheaterLocalOutputsTests
     }
 
     [Fact]
+    public void LiveSceneChangeKeepsTheLocalSinkAndUsesItsFrozenMatrixOnTheSameTimeline()
+    {
+        var created = new List<FakeSink>();
+        using var outputs = new WindowsTheaterLocalOutputs(settings => Add(created, new(settings)));
+        var cinemaLeft = new List<TheaterChannel> { TheaterChannel.FrontRight };
+        outputs.AddOrUpdate("endpoint", Stereo with { CinemaMix = new(cinemaLeft, [TheaterChannel.FrontLeft]) }, 250, 40);
+        cinemaLeft[0] = TheaterChannel.FrontCenter;
+        var scene = new TheaterPlaybackScene(false, 0, TheaterSurroundMode.Original);
+        var original = scene.Process(Block(50));
+        outputs.Push(original);
+
+        scene.RequestMode(true);
+        outputs.AddOrUpdate("endpoint", Stereo with
+        {
+            CinemaMix = new([TheaterChannel.FrontRight], [TheaterChannel.FrontLeft]),
+        }, 250, 40);
+        var stereoFrame = Block(51);
+        const int transitionFrames = 1_441;
+        var transition = scene.Process(stereoFrame with
+        {
+            InterleavedSamples = Enumerable.Range(0, transitionFrames)
+                .SelectMany(_ => stereoFrame.InterleavedSamples).ToArray(),
+        });
+        outputs.Push(transition);
+
+        var sink = Assert.Single(created);
+        Assert.False(sink.Disposed);
+        Assert.Equal((250, 40), (sink.Delay, sink.Volume));
+        Assert.Equal(new long[] { 50, 51 }, sink.Blocks.Select(block => block.FirstSample));
+        var mixer = new TheaterStereoMixer(sink.Settings.Mix, original.Channels);
+        mixer.Mix(sink.Blocks[1], 0, out var startLeft, out var startRight);
+        mixer.Mix(sink.Blocks[1], transitionFrames - 1, out var endLeft, out var endRight);
+        Assert.Equal((.25f, -.5f), (startLeft, startRight));
+        Assert.Equal((-.5f, .25f), (endLeft, endRight));
+    }
+
+    [Fact]
     public void ReconfigurationControlFailureRetiresOnlyTheFailedSink()
     {
         var created = new List<FakeSink>();

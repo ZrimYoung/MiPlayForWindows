@@ -11,10 +11,12 @@ public interface IUnifiedOutputBackend
     bool IsPlaying { get; }
     bool IsBusy { get; }
     bool RequiresApply { get; }
+    bool CanSwitchModeInPlace => false;
     string Status { get; }
     IReadOnlyList<UnifiedOutputDescriptor> GetOutputs();
     Task RefreshAsync();
     Task StartAsync(IReadOnlyCollection<string> selectedKeys, UnifiedPlaybackMode mode);
+    Task<bool> TrySwitchModeAsync(IReadOnlyCollection<string> selectedKeys, UnifiedPlaybackMode mode) => Task.FromResult(false);
     Task UpdateSelectionAsync(IReadOnlyCollection<string> selectedKeys);
     Task StopAsync();
     int GetVolume(string key);

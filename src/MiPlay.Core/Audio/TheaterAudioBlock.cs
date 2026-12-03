@@ -32,6 +32,8 @@ public sealed record TheaterAudioBlock(
     ]);
 
     public int FrameCount => InterleavedSamples.Length / Channels.Count;
+
+    public TheaterAudioModeBlend? ModeBlend { get; init; }
 }
 
 /// <summary>Maps capture to the 7.1 layout with optional rear ambience derived from the front stereo difference.</summary>
@@ -64,7 +66,14 @@ public sealed class TheaterSurroundProcessor
         rearDelay = gain > 0 ? new float[TheaterAudioBlock.SampleRate / 200] : [];
     }
 
-    public TheaterAudioBlock Process(TheaterAudioBlock input)
+    public TheaterAudioBlock Process(TheaterAudioBlock input) => Process(input, emitAmbience: true, includeDry: false, out _);
+
+    internal TheaterAudioBlock ProcessDry(TheaterAudioBlock input) => Process(input, emitAmbience: false, includeDry: false, out _);
+
+    internal TheaterAudioBlock ProcessWithDry(TheaterAudioBlock input, out TheaterAudioBlock dry) =>
+        Process(input, emitAmbience: true, includeDry: true, out dry);
+
+    private TheaterAudioBlock Process(TheaterAudioBlock input, bool emitAmbience, bool includeDry, out TheaterAudioBlock dry)
     {
         var inputChannels = input.Channels.Count;
         if (inputChannels == 0 || input.InterleavedSamples.Length % inputChannels != 0)
@@ -72,7 +81,7 @@ public sealed class TheaterSurroundProcessor
 
         var layoutChanged = !inputLayout.SequenceEqual(input.Channels);
         if (layoutChanged) UpdateLayout(input.Channels);
-        if (!addAmbience && isCanonical71) return input;
+        if (!addAmbience && isCanonical71) return dry = input;
 
         if (addAmbience && (layoutChanged || input.Discontinuity))
         {
@@ -86,6 +95,7 @@ public sealed class TheaterSurroundProcessor
         var outputChannels = Layout.Count;
         var frames = input.FrameCount;
         var result = new float[checked(frames * outputChannels)];
+        var drySamples = addAmbience && includeDry ? new float[result.Length] : null;
         for (var frame = 0; frame < frames; frame++)
         {
             var source = frame * inputChannels;
@@ -105,6 +115,7 @@ public sealed class TheaterSurroundProcessor
             }
 
             if (!addAmbience) continue;
+            if (drySamples is not null) result.AsSpan(target, outputChannels).CopyTo(drySamples.AsSpan(target));
             var difference = ClampSample(result[target + FrontLeft]) - ClampSample(result[target + FrontRight]);
             // Smooth high-pass near 150 Hz and low-pass near 7 kHz for the rear.
             lowFrequency += .01944f * (difference - lowFrequency);
@@ -114,12 +125,15 @@ public sealed class TheaterSurroundProcessor
             var decorrelated = rearDelay[delayPosition] - RearAllPassFeedback * ambience;
             rearDelay[delayPosition] = ambience + RearAllPassFeedback * decorrelated;
             if (++delayPosition == rearDelay.Length) delayPosition = 0;
+            if (!emitAmbience) continue;
             var mid = .75f * ambience;
             var side = .25f * decorrelated;
             result[target + BackLeft] = AddWithHeadroom(result[target + BackLeft], (mid + side) * leftAmbienceGain);
             result[target + BackRight] = AddWithHeadroom(result[target + BackRight], (mid - side) * rightAmbienceGain);
         }
-        return new(input.FirstSample, Layout, result, input.Discontinuity);
+        var processed = new TheaterAudioBlock(input.FirstSample, Layout, result, input.Discontinuity);
+        dry = drySamples is null ? processed : processed with { InterleavedSamples = drySamples };
+        return processed;
     }
 
     private void UpdateLayout(IReadOnlyList<TheaterChannel> channels)

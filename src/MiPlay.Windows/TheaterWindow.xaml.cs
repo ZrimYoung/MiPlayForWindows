@@ -43,6 +43,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     private readonly DispatcherTimer signalTimeout = new() { Interval = TimeSpan.FromSeconds(1.5) };
     private readonly DispatcherTimer localTimingLog = new() { Interval = TimeSpan.FromSeconds(2) };
     private long captureGeneration;
+    private (long Input, long Drop, long Reopen) lastCaptureTimingCounts;
     internal FrameworkElement RootElement => Root;
 
     internal TheaterWindow(DesktopController controller, string profileDirectory, IAudioSourceCatalog capturePlatform)
@@ -56,6 +57,8 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         InitializeTrackLoudness(profileDirectory);
         ReadSource = ReadProcessedSource;
         UnifiedSystemCapture = ReadProcessedSystemSource;
+        UnifiedSceneCapture = (endpoint, scene, notify, route) => WindowsTheaterCapture.ReadSystemSceneAsync(
+            endpoint, scene, ProcessTrackLoudness, notify, routePlaybackEndpoint: route);
         LayoutHost.Content = speakerLayout;
         signalTimeout.Tick += (_, _) =>
         {
@@ -333,6 +336,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             {
                 var token = playback.Token;
                 activeCaptureId = captureId;
+                lastCaptureTimingCounts = default;
                 if (!beat && audition is null) BeginTrackLoudnessSession();
                 allowLocalToggle = localToggle;
                 calibrating = beat;
@@ -596,26 +600,44 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             (!device.StereoPair || device.Members.Any(side => side.Right == right && side.Id == member.Assignment.SpeakerId)));
     }
 
-    private void OnReading(TheaterCaptureReading reading, long generation) => DispatcherQueue.TryEnqueue(() =>
+    private void OnReading(TheaterCaptureReading reading, long generation)
     {
-        if (closing || generation != captureGeneration || (preview is null && !Casting)) return;
-        signalTimeout.Stop();
-        signalTimeout.Start();
-        lastReading = reading;
-        UpdateInputSummary();
-        UpdateChannelSignals();
-        InputFormat.Text = $"{reading.Channels.Count} 声道 · {reading.SampleRate:N0} Hz · {reading.BitDepth} 位 · " +
-            $"原掩码 0x{(reading.SourceChannelMask ?? reading.ChannelMask):X}" +
-            (reading.LayoutAssumed ? $" · 按 0x{reading.ChannelMask:X} 布局解释（设备未声明）" : "");
-        ChannelLevels.Text = string.Join("    ", reading.Channels.Zip(reading.Peaks,
-            (channel, peak) => $"{ChannelName(channel)} {(peak > .0001f ? $"{20 * Math.Log10(peak):F0} dBFS" : "—")}"));
-        var issues = new List<string>(3);
-        if (reading.InputDiscontinuityFlags > 0) issues.Add($"输入标记 {reading.InputDiscontinuityFlags}");
-        if (reading.DroppedCaptureBlocks > 0) issues.Add($"缓冲丢包 {reading.DroppedCaptureBlocks}");
-        if (reading.CaptureReopenAttempts > 0) issues.Add($"采集重开 {reading.CaptureReopenAttempts}");
-        var reasons = issues.Count > 0 ? $"（{string.Join("、", issues)}）" : "";
-        CaptureDetails.Text = $"采集断续 {reading.Discontinuities}{reasons} · 超满幅样本 {reading.ClippedSamples} · 处理峰值 {reading.MaximumProcessingMilliseconds:F2} ms";
-    });
+        var sampledAt = Stopwatch.GetTimestamp();
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (closing || generation != captureGeneration || (preview is null && !Casting)) return;
+            if (Casting) ReportCaptureTiming(reading, sampledAt);
+            signalTimeout.Stop();
+            signalTimeout.Start();
+            lastReading = reading;
+            UpdateInputSummary();
+            UpdateChannelSignals();
+            InputFormat.Text = $"{reading.Channels.Count} 声道 · {reading.SampleRate:N0} Hz · {reading.BitDepth} 位 · " +
+                $"原掩码 0x{(reading.SourceChannelMask ?? reading.ChannelMask):X}" +
+                (reading.LayoutAssumed ? $" · 按 0x{reading.ChannelMask:X} 布局解释（设备未声明）" : "");
+            ChannelLevels.Text = string.Join("    ", reading.Channels.Zip(reading.Peaks,
+                (channel, peak) => $"{ChannelName(channel)} {(peak > .0001f ? $"{20 * Math.Log10(peak):F0} dBFS" : "—")}"));
+            var issues = new List<string>(3);
+            if (reading.InputDiscontinuityFlags > 0) issues.Add($"输入标记 {reading.InputDiscontinuityFlags}");
+            if (reading.DroppedCaptureBlocks > 0) issues.Add($"缓冲丢包 {reading.DroppedCaptureBlocks}");
+            if (reading.CaptureReopenAttempts > 0) issues.Add($"采集重开 {reading.CaptureReopenAttempts}");
+            var reasons = issues.Count > 0 ? $"（{string.Join("、", issues)}）" : "";
+            CaptureDetails.Text = $"采集断续 {reading.Discontinuities}{reasons} · 超满幅样本 {reading.ClippedSamples} · 处理峰值 {reading.MaximumProcessingMilliseconds:F2} ms";
+        });
+    }
+
+    private void ReportCaptureTiming(TheaterCaptureReading reading, long sampledAt)
+    {
+        var counts = (reading.InputDiscontinuityFlags, reading.DroppedCaptureBlocks, reading.CaptureReopenAttempts);
+        if (lastCaptureTimingCounts == counts && reading.MaximumReadGapMilliseconds < 80 &&
+            reading.MaximumDevicePositionGapMilliseconds < 20 && reading.CaptureWaitTimeouts == 0) return;
+        lastCaptureTimingCounts = counts;
+        var timing = FormattableString.Invariant(
+            $"sampleTicks={sampledAt};tickFrequency={Stopwatch.Frequency};readGapMs={reading.MaximumReadGapMilliseconds:F2};deviceGapMs={reading.MaximumDevicePositionGapMilliseconds:F2};waitTimeouts={reading.CaptureWaitTimeouts}");
+        var details = FormattableString.Invariant(
+            $";inputFlags={reading.InputDiscontinuityFlags};droppedBlocks={reading.DroppedCaptureBlocks};reopens={reading.CaptureReopenAttempts};maxProcessingMs={reading.MaximumProcessingMilliseconds:F2}");
+        group.ReportCaptureTiming(timing + details);
+    }
 
     private static string ChannelName(TheaterChannel channel) => channel switch
     {

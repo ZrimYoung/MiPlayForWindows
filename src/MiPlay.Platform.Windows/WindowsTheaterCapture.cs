@@ -32,6 +32,9 @@ public sealed record TheaterCaptureReading(
     public long InputDiscontinuityFlags { get; init; }
     public long DroppedCaptureBlocks { get; init; }
     public long CaptureReopenAttempts { get; init; }
+    public double MaximumReadGapMilliseconds { get; init; }
+    public double MaximumDevicePositionGapMilliseconds { get; init; }
+    public int CaptureWaitTimeouts { get; init; }
 }
 
 /// <summary>Reads recording PCM or a playback endpoint's raw loopback PCM without a stereo adapter.</summary>
@@ -81,6 +84,18 @@ public static class WindowsTheaterCapture
             ReadProcessedAsync(endpointId, strength, preprocess, reading, mode, token, surroundMode),
             routePlaybackEndpoint ? () => WindowsDefaultRouteCoordinator.Shared.Acquire(endpointId) : null, token);
 
+    public static IAsyncEnumerable<TheaterAudioBlock> ReadSystemSceneAsync(string endpointId, TheaterPlaybackScene scene,
+        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess, Action<TheaterCaptureReading>? reading = null,
+        CancellationToken token = default, bool routePlaybackEndpoint = false)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        ArgumentNullException.ThrowIfNull(preprocess);
+        return ReadWithRouteLeaseAsync(
+            ReadCoreAsync(endpointId, 0, preprocess, reading, TheaterCaptureMode.EndpointFormat, token,
+                TheaterSurroundMode.Original, scene),
+            routePlaybackEndpoint ? () => WindowsDefaultRouteCoordinator.Shared.Acquire(endpointId) : null, token);
+    }
+
     internal static async IAsyncEnumerable<TheaterAudioBlock> ReadWithRouteLeaseAsync(
         IAsyncEnumerable<TheaterAudioBlock> source, Func<IDisposable>? acquire,
         [EnumeratorCancellation] CancellationToken token = default)
@@ -121,7 +136,8 @@ public static class WindowsTheaterCapture
     private static async IAsyncEnumerable<TheaterAudioBlock> ReadCoreAsync(
         string endpointId, float surroundStrength, Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess,
         Action<TheaterCaptureReading>? onReading, TheaterCaptureMode mode,
-        [EnumeratorCancellation] CancellationToken cancellationToken, TheaterSurroundMode surroundMode)
+        [EnumeratorCancellation] CancellationToken cancellationToken, TheaterSurroundMode surroundMode,
+        TheaterPlaybackScene? scene = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
         cancellationToken.ThrowIfCancellationRequested();
@@ -135,7 +151,7 @@ public static class WindowsTheaterCapture
         {
             try
             {
-                CaptureWithRecovery(endpointId, surroundStrength, mode, surroundMode, preprocess, queue.Writer, onReading, stop.Token);
+                CaptureWithRecovery(endpointId, surroundStrength, mode, surroundMode, preprocess, scene, queue.Writer, onReading, stop.Token);
                 queue.Writer.TryComplete();
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -160,7 +176,7 @@ public static class WindowsTheaterCapture
     }
 
     private static void CaptureWithRecovery(string endpointId, float strength, TheaterCaptureMode mode, TheaterSurroundMode surroundMode,
-        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess,
+        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess, TheaterPlaybackScene? scene,
         ChannelWriter<TheaterAudioBlock> output, Action<TheaterCaptureReading>? reading, CancellationToken token)
     {
         var progress = new CaptureProgress();
@@ -170,7 +186,7 @@ public static class WindowsTheaterCapture
             var before = progress.NextSample;
             try
             {
-                Capture(endpointId, strength, mode, surroundMode, preprocess, output, reading, progress, token);
+                Capture(endpointId, strength, mode, surroundMode, preprocess, scene, output, reading, progress, token);
                 return;
             }
             catch (COMException ex) when ((uint)ex.HResult is 0x88890004 or 0x88890010 or 0x88890026)
@@ -191,7 +207,7 @@ public static class WindowsTheaterCapture
     }
 
     private static void Capture(string endpointId, float strength, TheaterCaptureMode mode, TheaterSurroundMode surroundMode,
-        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess,
+        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess, TheaterPlaybackScene? scene,
         ChannelWriter<TheaterAudioBlock> output, Action<TheaterCaptureReading>? onReading, CaptureProgress progress, CancellationToken token)
     {
         using var enumerator = new MMDeviceEnumerator();
@@ -212,12 +228,16 @@ public static class WindowsTheaterCapture
         client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
         var capture = client.AudioCaptureClient;
         var wake = new[] { ready, token.WaitHandle };
-        var surround = new TheaterSurroundProcessor(strength, surroundMode);
+        Func<TheaterAudioBlock, TheaterAudioBlock> process = scene is null
+            ? new TheaterSurroundProcessor(strength, surroundMode).Process : scene.Process;
         var peaks = new float[decoder.Channels.Count];
         var busPeaks = new float[TheaterAudioBlock.Surround71Layout.Count];
         var meter = Stopwatch.StartNew();
         long clippedSamples = 0;
         double maximumProcessing = 0;
+        long? lastPacketReadAt = null, expectedDevicePosition = null;
+        double maximumReadGap = 0, maximumDevicePositionGap = 0;
+        var waitTimeouts = 0;
         client.Start();
         try
         {
@@ -225,14 +245,36 @@ public static class WindowsTheaterCapture
             {
                 var signal = WaitHandle.WaitAny(wake, 500);
                 if (signal == 1) break;
+                if (signal == WaitHandle.WaitTimeout) waitTimeouts++;
                 var exclusivePacket = requested is not null && signal == 0;
                 while (!token.IsCancellationRequested && (requested is null ? capture.GetNextPacketSize() > 0 : exclusivePacket))
                 {
                     exclusivePacket = false;
-                    var samples = capture.GetBuffer(out var frames, out var flags);
+                    var samples = capture.GetBuffer(out var frames, out var flags, out var devicePosition, out _);
                     float[] pcm;
                     try
                     {
+                        if (frames > 0 && onReading is not null)
+                        {
+                            var readAt = Stopwatch.GetTimestamp();
+                            if (lastPacketReadAt is { } last)
+                                maximumReadGap = Math.Max(maximumReadGap, Stopwatch.GetElapsedTime(last, readAt).TotalMilliseconds);
+                            lastPacketReadAt = readAt;
+
+                            if ((flags & AudioClientBufferFlags.TimestampError) == 0 &&
+                                devicePosition >= 0 && devicePosition <= long.MaxValue - frames)
+                            {
+                                if (expectedDevicePosition is { } expected)
+                                {
+                                    var gap = devicePosition - expected;
+                                    // Disregard implausible position jumps from drivers resetting their counters.
+                                    if (gap > 0 && gap <= format.SampleRate * 10L)
+                                        maximumDevicePositionGap = Math.Max(maximumDevicePositionGap, gap * 1000d / format.SampleRate);
+                                }
+                                expectedDevicePosition = devicePosition + frames;
+                            }
+                            else expectedDevicePosition = null;
+                        }
                         pcm = decoder.Decode(samples, frames, (flags & AudioClientBufferFlags.Silent) != 0);
                     }
                     finally
@@ -260,7 +302,7 @@ public static class WindowsTheaterCapture
                     if (normalized.Length > 0)
                     {
                         var source = new TheaterAudioBlock(progress.NextSample, decoder.Channels, normalized, progress.PendingDiscontinuity);
-                        var block = surround.Process(ApplyPreprocess(source, preprocess));
+                        var block = process(ApplyPreprocess(source, preprocess));
                         progress.OutputChannels = block.Channels;
                         if (onReading is not null)
                         {
@@ -280,9 +322,13 @@ public static class WindowsTheaterCapture
                             { BusPeaks = busPeaks.ToArray(), SourceChannelMask = decoder.SourceMask,
                                 LayoutAssumed = decoder.LayoutAssumed, IsLoopback = loopback,
                                 InputDiscontinuityFlags = progress.InputFlags, DroppedCaptureBlocks = progress.DroppedBlocks,
-                                CaptureReopenAttempts = progress.ReopenAttempts });
+                                CaptureReopenAttempts = progress.ReopenAttempts, CaptureWaitTimeouts = waitTimeouts,
+                                MaximumReadGapMilliseconds = maximumReadGap,
+                                MaximumDevicePositionGapMilliseconds = maximumDevicePositionGap });
                         Array.Clear(peaks);
                         Array.Clear(busPeaks);
+                        maximumReadGap = maximumDevicePositionGap = 0;
+                        waitTimeouts = 0;
                         meter.Restart();
                     }
                 }

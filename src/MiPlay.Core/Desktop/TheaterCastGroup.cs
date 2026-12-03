@@ -25,6 +25,9 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
     public void ReportLocalPlaybackTiming(string message) =>
         streamingDiagnostics?.Enqueue("theater-local-clock", message, null);
 
+    public void ReportCaptureTiming(string message) =>
+        streamingDiagnostics?.Enqueue("theater-capture-timing", message, null);
+
     public IReadOnlyList<TheaterMemberStatus> Members
     {
         get
@@ -73,11 +76,11 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             foreach (var mix in layout.Select(a => a.Mix).Concat(preparedMixes ?? []).OfType<TheaterStereoMix>())
             {
                 var frozen = FreezeMix(new("prepared", TheaterSpeakerRole.FrontLeft, Mix: mix)).Mix!;
-                if (!mixes.Values.Any(existing => SameMix(existing, frozen)))
+                if (!mixes.Values.Any(existing => existing.Matches(frozen)))
                     mixes.Add(AudioChannelRoutes.TheaterMixRoute(mixes.Count), frozen);
             }
             var members = layout.Select((assignment, index) => new Member(assignment, receivers[index],
-                assignment.Mix is null ? assignment.Role.ToAudioRoute() : mixes.First(pair => SameMix(pair.Value, assignment.Mix)).Key,
+                assignment.Mix is null ? assignment.Role.ToAudioRoute() : mixes.First(pair => pair.Value.Matches(assignment.Mix)).Key,
                 new CastService(platform, discovery, sessionFactory, () => path))).ToArray();
             foreach (var member in members) member.Service.StatusChanged += OnMemberStatusChanged;
             var run = new Run(members, mixes, path, audioBitRate, cancellationToken);
@@ -86,9 +89,6 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             return run.Startup;
         }
     }
-
-    private static bool SameMix(TheaterStereoMix a, TheaterStereoMix b) =>
-        a.IsDownmix == b.IsDownmix && a.DownmixSide == b.DownmixSide && a.Left.SequenceEqual(b.Left) && a.Right.SequenceEqual(b.Right);
 
     /// <summary>Joins an existing encoded route without restarting the other receivers.</summary>
     public async Task AddMemberAsync(TheaterSpeakerAssignment assignment, Speaker speaker,
@@ -116,7 +116,7 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
                 AudioChannelRoute route;
                 if (assignment.Mix is { } mix)
                 {
-                    var pair = run.Mixes.FirstOrDefault(pair => SameMix(pair.Value, mix));
+                    var pair = run.Mixes.FirstOrDefault(pair => pair.Value.Matches(mix));
                     if (pair.Value is null) throw new InvalidOperationException("声道配置已变化，请应用设置后重新投放。");
                     route = pair.Key;
                 }
@@ -167,9 +167,7 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
     private static TheaterSpeakerAssignment FreezeMix(TheaterSpeakerAssignment assignment)
     {
         if (assignment.Mix is not { } mix) return assignment;
-        if (mix.DownmixSide is < -1 or > 1 || mix.Left is null || mix.Right is null || mix.Left.Concat(mix.Right).Any(channel => !Enum.IsDefined(channel)))
-            throw new ArgumentException("影院立体声混音包含无效声道。", nameof(assignment));
-        return assignment with { Mix = new(Array.AsReadOnly(mix.Left.ToArray()), Array.AsReadOnly(mix.Right.ToArray()), mix.IsDownmix, mix.DownmixSide) };
+        return assignment with { Mix = mix.Snapshot() };
     }
 
     public Task StopAsync()

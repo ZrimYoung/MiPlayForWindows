@@ -13,7 +13,7 @@ internal static class MiPlayTheaterPcmProjection
 {
     private const float FoldGain = 0.70710678f;
     private static readonly PcmFrameFormat Format = PcmFrameFormat.MiPlayAac;
-    private delegate void StereoProjection(ReadOnlySpan<float> sourceFrame, out float left, out float right);
+    private delegate void StereoProjection(TheaterAudioBlock block, int frameIndex, out float left, out float right);
 
     internal static async IAsyncEnumerable<MiPlayTheaterPcmFrame> ProjectAsync(
         IAsyncEnumerable<TheaterAudioBlock> input,
@@ -61,7 +61,7 @@ internal static class MiPlayTheaterPcmProjection
                 var count = Math.Min(Format.SamplesPerFrame - filled, block.FrameCount - offset);
                 foreach (var pair in output)
                 {
-                    WriteStereoPcm(block.InterleavedSamples, block.Channels.Count, offset, count,
+                    WriteStereoPcm(block, offset, count,
                         projections![pair.Key], pair.Value, filled);
                 }
                 offset += count;
@@ -81,16 +81,31 @@ internal static class MiPlayTheaterPcmProjection
     {
         if (mix is not null) return new TheaterStereoMixer(mix, layout).Mix;
         var gains = GetGains(route, layout, hasCenter);
-        return (ReadOnlySpan<float> sourceFrame, out float left, out float right) =>
+        return (TheaterAudioBlock block, int frameIndex, out float left, out float right) =>
         {
-            var mono = 0f;
-            foreach (var gain in gains)
+            var sourceOffset = frameIndex * layout.Length;
+            var blend = block.ModeBlend;
+            if (blend?.CinemaSamples is not { } cinema)
             {
-                var value = sourceFrame[gain.Index];
-                if (float.IsFinite(value)) mono += Math.Clamp(value, -1f, 1f) * gain.Gain;
+                left = right = MixRole(block.InterleavedSamples, sourceOffset, gains);
+                return;
             }
-            left = right = mono;
+
+            var standardValue = MixRole(block.InterleavedSamples, sourceOffset, gains);
+            var cinemaValue = MixRole(cinema, sourceOffset, gains);
+            left = right = standardValue + (cinemaValue - standardValue) * blend.GetCinemaWeight(frameIndex);
         };
+    }
+
+    private static float MixRole(float[] samples, int offset, ChannelGain[] gains)
+    {
+        var mono = 0f;
+        foreach (var gain in gains)
+        {
+            var value = samples[offset + gain.Index];
+            if (float.IsFinite(value)) mono += Math.Clamp(value, -1f, 1f) * gain.Gain;
+        }
+        return mono;
     }
 
     private static ChannelGain[] GetGains(AudioChannelRoute route, TheaterChannel[] layout, bool hasCenter)
@@ -116,12 +131,12 @@ internal static class MiPlayTheaterPcmProjection
     private static (TheaterChannel Channel, float Gain)[] FrontGains(TheaterChannel front, bool hasCenter) =>
         hasCenter ? [(front, 1f)] : [(front, 1f), (TheaterChannel.FrontCenter, FoldGain)];
 
-    private static void WriteStereoPcm(float[] input, int channels, int sourceOffset, int count,
+    private static void WriteStereoPcm(TheaterAudioBlock block, int sourceOffset, int count,
         StereoProjection projection, byte[] output, int destinationOffset)
     {
         for (var frame = 0; frame < count; frame++)
         {
-            projection(input.AsSpan((sourceOffset + frame) * channels, channels), out var left, out var right);
+            projection(block, sourceOffset + frame, out var left, out var right);
             var destination = (destinationOffset + frame) * 4;
             BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(destination, 2), ToPcm(left));
             BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(destination + 2, 2), ToPcm(right));

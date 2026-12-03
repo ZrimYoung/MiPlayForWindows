@@ -89,8 +89,7 @@ public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
             if (mixedFrames.Length < usableFrames) mixedFrames = new TheaterStereoFrame[usableFrames];
             for (var frame = 0; frame < usableFrames; frame++)
             {
-                var first = (skippedFrames + frame) * channels;
-                mixer!.Mix(block.InterleavedSamples.AsSpan(first, channels), out var left, out var right);
+                mixer!.Mix(block, skippedFrames + frame, out var left, out var right);
                 mixedFrames[frame] = new(left, right);
             }
 

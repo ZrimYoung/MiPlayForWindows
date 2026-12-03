@@ -60,6 +60,8 @@ internal static class WindowsUiValidation
             await ValidateTrackLoudnessAsync(window, editor, report);
             await ValidateCaptureDiagnosticsAsync(window, editor);
             var rawCapture = ConfigureSyntheticTheaterCapture(editor);
+            var captureFormat = (ComboBox)editor.RootElement.FindName("CaptureFormat");
+            captureFormat.SelectedIndex = (int)MiPlay.Platform.Windows.TheaterCaptureMode.Exclusive51;
             window.RootElement.UpdateLayout();
             var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
             var theaterEdit = (Button)window.RootElement.FindName("TheaterEdit");
@@ -244,7 +246,7 @@ internal static class WindowsUiValidation
                 firstRawBlock.InterleavedSamples.Take(8).SequenceEqual(Enumerable.Range(1, 8).Select(channel => .01f * channel)) &&
                 localSinks.Values.All(sink => sink.FirstBlock?.Channels.Count == 8) &&
                 audio.SyntheticCaptureCalls == ordinaryCaptureCalls && audio.CaptureCalls == 0,
-                "默认影院系统输入跟随所选播放端，以独立八声道原始PCM进入总线和本地输出，不经过立体声适配器");
+                "影院跟随所选播放端时，模拟八声道PCM进入总线和本地输出，不经过立体声适配器");
             await Until(() => captureDetails.Text.Contains("采集断续 6"));
             Check(captureDetails.Text.Contains("输入标记 1"), "从单应用回到系统音源后，影院播放期间仍更新采集诊断");
             await outputs.StartStopAsync();
@@ -271,6 +273,9 @@ internal static class WindowsUiValidation
                 "取消一个本地设备只释放该设备，另一设备继续播放");
             await outputs.StartStopAsync();
             Check(localSinks.Values.All(sink => sink.Disposed), "停止本地多输出释放全部渲染器和采集");
+            pair.IsSelected = true;
+            await ValidateLiveModeSwitchAsync(editor, outputs, modes, controller, rawCapture, localSinks,
+                pair, localRows.Single(row => row.IsSelected));
             foreach (var row in localRows) row.IsSelected = false;
             pair.IsSelected = true;
             source.SelectedIndex = 0;
@@ -415,9 +420,77 @@ internal static class WindowsUiValidation
     {
         var capture = new SyntheticTheaterCapture();
         editor.UnifiedSystemCapture = capture.ReadAsync;
+        editor.UnifiedSceneCapture = (endpoint, scene, notify, routed) => capture.ReadSceneAsync(endpoint, scene, notify, routed);
         editor.ReadSource = (endpoint, strength, notify, mode, token, surround) =>
             capture.ReadAsync(endpoint, strength, notify, mode, token, surround, false);
         return capture;
+    }
+
+    private static async Task ValidateLiveModeSwitchAsync(TheaterWindow editor, UnifiedOutputsViewModel outputs,
+        SelectorBar modes, DesktopController controller, SyntheticTheaterCapture capture,
+        Dictionary<string, PreviewLocalSink> localSinks, UnifiedOutputRow pairRow, UnifiedOutputRow localRow)
+    {
+        var endpoint = (ComboBox)editor.RootElement.FindName("Endpoint");
+        var format = (ComboBox)editor.RootElement.FindName("CaptureFormat");
+        var previousEndpoint = endpoint.SelectedItem;
+        var previousFormat = format.SelectedIndex;
+        var previousOutput = controller.Snapshot.FixedOutputDevice;
+        var opens = Volatile.Read(ref capture.OpenCalls);
+        var ordinaryOpens = audio!.SyntheticCaptureCalls;
+        controller.SetFixedOutputDevice(audio.GetDefaultOutputDevice());
+        endpoint.SelectedItem = null;
+        format.SelectedIndex = (int)MiPlay.Platform.Windows.TheaterCaptureMode.EndpointFormat;
+        try
+        {
+            // The fake network transport does not subscribe to AAC. Exercise actual synthetic PCM
+            // through the local-only drain, then exercise the network group's lifetime separately.
+            pairRow.IsSelected = false;
+            await outputs.StartStopAsync();
+            Check(outputs.IsPlaying && localSinks.TryGetValue(localRow.Key[6..], out _),
+                $"同一端点启动本地平滑切换验证：{outputs.Error}");
+            var monitor = localSinks[localRow.Key[6..]];
+            await Until(() => !monitor.Disposed && Volatile.Read(ref monitor.Blocks) > 0);
+            var initialSample = Volatile.Read(ref monitor.LastSample);
+
+            modes.SelectedItem = modes.Items[1];
+            Check(outputs.HasPendingMode && !outputs.PendingModeHint.Contains("重新投放"),
+                "相同输入和格式时，普通与影院模式提示可在投送中切换");
+            await outputs.ApplyModeAsync();
+            await Until(() => Volatile.Read(ref monitor.LastCinemaWeight) == 1);
+            modes.SelectedItem = modes.Items[0];
+            await outputs.ApplyModeAsync();
+            await Until(() => Volatile.Read(ref monitor.LastCinemaWeight) == 0);
+            Check(outputs.IsPlaying && !outputs.HasPendingMode && ReferenceEquals(localSinks[localRow.Key[6..]], monitor) &&
+                !monitor.Disposed && !monitor.SampleGap && Volatile.Read(ref monitor.LastSample) > initialSample &&
+                Volatile.Read(ref capture.OpenCalls) == opens + 1 && audio.SyntheticCaptureCalls == ordinaryOpens,
+                "普通与影院来回应用共用一次采集和原电脑音频输出，PCM连续");
+
+            await outputs.StartStopAsync();
+            localRow.IsSelected = false;
+            pairRow.IsSelected = true;
+            var currentSessions = Sessions.Count;
+            await outputs.StartStopAsync();
+            Check(outputs.IsPlaying && Sessions.Count == currentSessions + 2,
+                $"同一端点启动网络平滑切换验证：{outputs.Error}");
+            var pair = Sessions.Skip(currentSessions).ToArray();
+            modes.SelectedItem = modes.Items[1];
+            await outputs.ApplyModeAsync();
+            Check(outputs.IsPlaying && !outputs.HasPendingMode && Sessions.Count == currentSessions + 2 &&
+                pair.All(session => !session.Disposed), "平滑切到影院保留同一立体声组合会话");
+            modes.SelectedItem = modes.Items[0];
+            await outputs.ApplyModeAsync();
+            Check(outputs.IsPlaying && !outputs.HasPendingMode && Sessions.Count == currentSessions + 2 &&
+                pair.All(session => !session.Disposed), "平滑切回普通模式继续复用立体声组合会话");
+        }
+        finally
+        {
+            if (outputs.IsPlaying) await outputs.StartStopAsync();
+            pairRow.IsSelected = true;
+            localRow.IsSelected = true;
+            format.SelectedIndex = previousFormat;
+            endpoint.SelectedItem = previousEndpoint;
+            controller.SetFixedOutputDevice(previousOutput);
+        }
     }
 
     private static async Task ValidateFixedModeActionsAsync(MainWindow window, UnifiedOutputsViewModel outputs, string report)
@@ -824,6 +897,15 @@ internal static class WindowsUiValidation
         internal string? EndpointId;
         internal TheaterAudioBlock? FirstBlock;
 
+        internal async IAsyncEnumerable<TheaterAudioBlock> ReadSceneAsync(string endpoint, TheaterPlaybackScene scene,
+            Action<MiPlay.Platform.Windows.TheaterCaptureReading> notify, bool redirectedPlayback,
+            [EnumeratorCancellation] CancellationToken token = default)
+        {
+            await foreach (var block in ReadAsync(endpoint, 0, notify, MiPlay.Platform.Windows.TheaterCaptureMode.EndpointFormat,
+                token, TheaterSurroundMode.Original, redirectedPlayback).ConfigureAwait(false))
+                yield return scene.Process(block);
+        }
+
         internal async IAsyncEnumerable<TheaterAudioBlock> ReadAsync(string endpoint, float strength,
             Action<MiPlay.Platform.Windows.TheaterCaptureReading>? notify, MiPlay.Platform.Windows.TheaterCaptureMode mode,
             [EnumeratorCancellation] CancellationToken token, TheaterSurroundMode surround, bool redirectedPlayback)
@@ -913,9 +995,20 @@ internal static class WindowsUiValidation
         public int Blocks;
         public long LastSample;
         public bool Disposed;
+        public bool SampleGap;
+        public float LastCinemaWeight;
         public TheaterAudioBlock? FirstBlock;
         public int Volume = settings.Volume, Delay = settings.DelayMilliseconds;
-        public void Push(TheaterAudioBlock block) { FirstBlock ??= block; LastSample = block.FirstSample; Interlocked.Increment(ref Blocks); }
+        private long nextSample;
+        public void Push(TheaterAudioBlock block)
+        {
+            if (FirstBlock is not null && nextSample != block.FirstSample) SampleGap = true;
+            FirstBlock ??= block;
+            nextSample = block.FirstSample + block.FrameCount;
+            Volatile.Write(ref LastSample, block.FirstSample);
+            Volatile.Write(ref LastCinemaWeight, block.ModeBlend?.GetCinemaWeight(block.FrameCount - 1) ?? 0);
+            Interlocked.Increment(ref Blocks);
+        }
         public void SetDelay(int value) => Delay = value;
         public void SetVolume(int value) => Volume = value;
         public void Dispose() => Disposed = true;

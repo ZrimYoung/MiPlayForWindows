@@ -41,16 +41,18 @@ public static class WindowsTheaterApplicationCapture
     public static IAsyncEnumerable<TheaterAudioBlock> ReadProcessedAsync(
         IAudioSourceCatalog platform, CaptureSelection selection, float strength,
         TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
-        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess, CancellationToken token = default)
+        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess, CancellationToken token = default,
+        TheaterPlaybackScene? scene = null)
     {
         ArgumentNullException.ThrowIfNull(preprocess);
-        return ReadCoreAsync(platform, selection, strength, mode, notify, preprocess, token);
+        return ReadCoreAsync(platform, selection, strength, mode, notify, preprocess, token, scene);
     }
 
     private static async IAsyncEnumerable<TheaterAudioBlock> ReadCoreAsync(
         IAudioSourceCatalog platform, CaptureSelection selection, float strength,
         TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
-        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess, [EnumeratorCancellation] CancellationToken token)
+        Func<TheaterAudioBlock, TheaterAudioBlock>? preprocess, [EnumeratorCancellation] CancellationToken token,
+        TheaterPlaybackScene? scene = null)
     {
         await using var buffer = new PcmFrameBuffer(AudioChannelRoute.Stereo, PcmFrameFormat.MiPlayAac, 160);
         await using var capture = platform.CreateCapture(selection);
@@ -64,7 +66,8 @@ public static class WindowsTheaterApplicationCapture
         try
         {
             await capture.StartAsync(buffer, token).ConfigureAwait(false);
-            var surround = new TheaterSurroundProcessor(strength, mode);
+            Func<TheaterAudioBlock, TheaterAudioBlock> process = scene is null
+                ? new TheaterSurroundProcessor(strength, mode).Process : scene.Process;
             TheaterChannel[] stereo = [TheaterChannel.FrontLeft, TheaterChannel.FrontRight];
             var peaks = new float[2];
             var busPeaks = new float[8];
@@ -90,7 +93,7 @@ public static class WindowsTheaterApplicationCapture
                 if (frame.CaptureDiscontinuity) inputFlags++;
                 overruns = dropped;
                 var source = new TheaterAudioBlock(sample, stereo, pcm, gap);
-                var block = surround.Process(WindowsTheaterCapture.ApplyPreprocess(source, preprocess));
+                var block = process(WindowsTheaterCapture.ApplyPreprocess(source, preprocess));
                 sample += block.FrameCount;
                 for (var i = 0; i < block.InterleavedSamples.Length; i++)
                     busPeaks[i % 8] = Math.Max(busPeaks[i % 8], Math.Abs(block.InterleavedSamples[i]));

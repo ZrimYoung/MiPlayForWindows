@@ -146,6 +146,41 @@ public sealed class UnifiedOutputsViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task CompatibleModeChangesApplyToTheExistingPlaybackAndPreserveAllSelectedOutputs()
+    {
+        var backend = Backend(Network("pair") with { StereoPair = true }, Local("monitor"));
+        backend.CanSwitchModeInPlace = true;
+        using var vm = Create(backend);
+        vm.ShowLocalOutputs = true;
+        var pair = Find(vm, "pair");
+        var monitor = Find(vm, "monitor");
+        pair.IsSelected = monitor.IsSelected = true;
+        await vm.StartStopAsync();
+
+        vm.Mode = UnifiedPlaybackMode.Cinema;
+        Assert.True(vm.HasPendingMode);
+        Assert.Empty(backend.ModeSwitches);
+        await vm.ApplyModeAsync();
+        Assert.True(vm.IsPlaying);
+        Assert.Equal("正在按影院模式播放", vm.Status);
+        Assert.False(vm.HasPendingMode);
+
+        vm.Mode = UnifiedPlaybackMode.Standard;
+        await vm.ApplyModeAsync();
+        Assert.False(vm.HasPendingMode);
+        Assert.True(vm.IsPlaying);
+        Assert.Equal("正在按普通模式播放", vm.Status);
+        Assert.Equal((UnifiedPlaybackMode.Standard, "monitor,pair"), Assert.Single(backend.Starts));
+        Assert.Equal(0, backend.Stops);
+        Assert.Empty(backend.Updates);
+        Assert.Equal(new[] { (UnifiedPlaybackMode.Cinema, "monitor,pair"),
+            (UnifiedPlaybackMode.Standard, "monitor,pair") }, backend.ModeSwitches);
+        Assert.True(pair.IsSelected && monitor.IsSelected);
+        Assert.Same(pair, Find(vm, "pair"));
+        Assert.Same(monitor, Find(vm, "monitor"));
+    }
+
+    [Fact]
     public async Task RoutingChangeRequiresApplyEvenWhenModeDidNotChange()
     {
         var backend = Backend(Network("a"));
@@ -314,8 +349,10 @@ public sealed class UnifiedOutputsViewModelTests : IDisposable
         public bool IsPlaying { get; private set; }
         public bool IsBusy { get; set; }
         public bool RequiresApply { get; set; }
+        public bool CanSwitchModeInPlace { get; set; }
         public string Status => "";
         public List<(UnifiedPlaybackMode Mode, string Keys)> Starts { get; } = [];
+        public List<(UnifiedPlaybackMode Mode, string Keys)> ModeSwitches { get; } = [];
         public List<string> Updates { get; } = [];
         public int Stops { get; private set; }
         public Exception? UpdateFailure { get; set; }
@@ -335,6 +372,11 @@ public sealed class UnifiedOutputsViewModelTests : IDisposable
         {
             if (UpdateFailure is not null) throw UpdateFailure;
             Updates.Add(string.Join(',', selectedKeys.Order())); Signal(); return Task.CompletedTask;
+        }
+        public Task<bool> TrySwitchModeAsync(IReadOnlyCollection<string> selectedKeys, UnifiedPlaybackMode mode)
+        {
+            ModeSwitches.Add((mode, string.Join(',', selectedKeys.Order())));
+            return Task.FromResult(CanSwitchModeInPlace);
         }
         public Task StopAsync() { Stops++; IsPlaying = false; Signal(); return Task.CompletedTask; }
         public int GetVolume(string key) => Volumes.GetValueOrDefault(key, 25);
