@@ -32,12 +32,14 @@ application is matched using its OS AppUserModelId or exact executable identifie
 an unavailable or unrecognized identity produces empty metadata rather than using
 an unrelated player. GSMTC identifies the source application, not a PID, so it does
 not prove which of several instances of the same application owns a session.
-The optional QQ lyrics reader described below uses QQ's own cache or an explicitly
-confirmed QQ recording ID. No title-based online search is performed.
+The optional QQ lyrics reader uses QQ's own cache, confirmed recording mappings,
+an opt-in read-only current-song ID adapter, and QQ-only candidate search. A search
+match is always labeled separately from a verified current native ID.
 
 QQ lyrics are experimental and default off, including after loading an older
 configuration. Once enabled, local lookup is automatic: a matching confirmed ID
-is tried first, followed by strict local matching. There is no separate switch to
+is tried first, followed by an enabled current-ID adapter, strict local matching,
+QQ candidate search, and optional fuzzy local fallback. There is no separate switch to
 disable the strict lookup. It accepts only a native `QQMusic.exe` session with
 complete title, artist, album and duration, a matching filename, matching decoded
 metadata, a bounded timeline, and no conflicting candidate. The cache directory
@@ -60,6 +62,23 @@ allowed, without account cookies or credentials. Returned IDs and recording meta
 are checked, and the live binding is rechecked before saving. This web interface is
 not a stable public SDK. A late reply or a different recording cannot overwrite the
 current song's lyrics.
+
+The read-only native identity adapter defaults off. It requires one same-user
+QQ process, a unique disk PE code pattern and explicit initializer layout, matching
+relocated runtime code, bounded stable song fields, matching SMTC metadata, and QQ
+exact-ID metadata verification. The process is rechecked after network waits. It
+does not scan arbitrary remote memory, write memory, inject code, or read QQ account
+structures. Unknown layouts fail closed. The known QQ 22.71 build passed one stable
+live read/API cross-check; this does not certify all QQ builds or track transitions.
+
+QQ-only online search defaults on within the lyric feature and is independently
+switchable. At most eight candidates are scored without stripping version labels;
+only one unambiguous strong title/artist/album/duration match can auto-fetch lyrics.
+Otherwise the user chooses a displayed version. One-time selection stays in memory;
+remembered corrections save only a recording fingerprint, IDs and an explicit-selection
+flag. They may intentionally override current tags and are labeled as user choices,
+never native identity proof. Search refresh retains the playing lyric body and stale
+UI selections are revoked when the recording or source changes.
 
 QQ PC QRC masking and custom DES/zlib are decoded in C#, with bounded input and
 decompressed output. Original line/word times are retained internally; the current

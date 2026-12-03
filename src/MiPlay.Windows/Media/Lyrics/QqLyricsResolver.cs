@@ -10,8 +10,12 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
     private const int MaximumDirectoryEntries = 20_000;
     private const int MaximumCandidates = 16;
     private const int MaximumFileBytes = 512 * 1024;
+    private const int MaximumOnlineCandidates = 8;
     private readonly Func<ReadOnlyMemory<byte>, QqDecodedLyrics> decode;
     private readonly Func<QqLyricsTrack, QqVerifiedSong, CancellationToken, Task<QqLyricsSnapshot>>? exactLookup;
+    private readonly Func<string, CancellationToken, Task<QqVerifiedSong>>? resolveReference;
+    private readonly Func<QqLyricsTrack, CancellationToken, Task<IReadOnlyList<QqLyricsCandidate>>>? searchCandidates;
+    private readonly IQqCurrentSongIdentitySource? identitySource;
     private readonly string appData;
     private readonly Func<DateTimeOffset> now;
     private readonly object indexGate = new();
@@ -19,14 +23,23 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
 
     public QqLyricsResolver(QqExactLyricsSource? exactSource = null,
         Func<ReadOnlyMemory<byte>, QqDecodedLyrics>? decoder = null, string? appDataDirectory = null,
-        Func<DateTimeOffset>? utcNow = null)
-        : this(exactSource is null ? null : new Func<QqLyricsTrack, QqVerifiedSong, CancellationToken, Task<QqLyricsSnapshot>>(exactSource.GetLyricsAsync), decoder, appDataDirectory, utcNow) { }
+        Func<DateTimeOffset>? utcNow = null, IQqCurrentSongIdentitySource? identitySource = null)
+        : this(exactSource is null ? null : new Func<QqLyricsTrack, QqVerifiedSong, CancellationToken, Task<QqLyricsSnapshot>>(exactSource.GetLyricsAsync),
+            decoder, appDataDirectory, utcNow,
+            exactSource is null ? null : exactSource.ResolveReferenceAsync,
+            exactSource is null ? null : exactSource.SearchCandidatesAsync, identitySource) { }
 
     internal QqLyricsResolver(Func<QqLyricsTrack, QqVerifiedSong, CancellationToken, Task<QqLyricsSnapshot>>? exactLookup,
         Func<ReadOnlyMemory<byte>, QqDecodedLyrics>? decoder, string? appDataDirectory,
-        Func<DateTimeOffset>? utcNow)
+        Func<DateTimeOffset>? utcNow,
+        Func<string, CancellationToken, Task<QqVerifiedSong>>? resolveReference = null,
+        Func<QqLyricsTrack, CancellationToken, Task<IReadOnlyList<QqLyricsCandidate>>>? searchCandidates = null,
+        IQqCurrentSongIdentitySource? identitySource = null)
     {
         this.exactLookup = exactLookup;
+        this.resolveReference = resolveReference;
+        this.searchCandidates = searchCandidates;
+        this.identitySource = identitySource;
         decode = decoder ?? QqLyricsDecoder.Decode;
         appData = appDataDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         now = utcNow ?? (() => DateTimeOffset.UtcNow);
@@ -40,56 +53,259 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         cancellationToken.ThrowIfCancellationRequested();
         if (!options.Enabled) return new(Status: "QQ 音乐歌词未开启");
         if (!track.IsQq) return new(Status: "当前来源不是 QQ 音乐");
-        if (!ValidTrack(track, options.AllowFuzzyMatch)) return new(Status: "等待 QQ 音乐提供完整曲目信息和时长");
+        var identityStatus = options.ReadCurrentSongId ? "本机当前歌曲编号尚未取得" : "本机当前歌曲编号读取未开启";
+        if (options.ReadCurrentSongId && (!string.IsNullOrWhiteSpace(options.SelectedSongId) || options.ConfirmedSong is not null))
+        {
+            var preflight = await ReadMappingPreflightAsync(track, cancellationToken).ConfigureAwait(false);
+            identityStatus = preflight.Status;
+            if (preflight.CurrentTrackMismatch)
+                return new(Status: "QQ 当前歌曲已变化，等待系统媒体信息更新", IdentityStatus: identityStatus, RevokeExisting: true);
+        }
+        if (!string.IsNullOrWhiteSpace(options.SelectedSongId))
+        {
+            var selected = await ReadSelectedAsync(track, options.SelectedSongId, cancellationToken).ConfigureAwait(false);
+            return await SupplementCandidatesAsync(track, options, selected,
+                identityStatus + "；" + (selected.HasLyrics ? "已使用用户手动选定的 QQ 歌曲映射" : "未能取得用户手动选定歌曲的歌词"), cancellationToken).ConfigureAwait(false);
+        }
+        if (!ValidSearchTrack(track)) return new(Status: "等待 QQ 音乐提供有效曲目信息和时长", IdentityStatus: identityStatus);
 
         QqLyricsSnapshot? exactFailure = null;
         if (options.ConfirmedSong is { } confirmed)
         {
             if (!QqExactLyricsSource.MatchesTrack(track, confirmed))
-                return new(Status: "已确认的 QQ 歌曲与当前播放信息不一致");
-            if (exactLookup is not null)
+                return new(Status: "已确认的 QQ 歌曲与当前播放信息不一致", IdentityStatus: identityStatus);
+            var exact = await ReadLyricsAsync(track, confirmed, cancellationToken).ConfigureAwait(false);
+            if (exact.HasLyrics)
+                return await SupplementCandidatesAsync(track, options, exact, identityStatus + "；已使用当前曲目确认的 QQ 歌曲映射", cancellationToken).ConfigureAwait(false);
+            exactFailure = exact;
+        }
+        if (options.ReadCurrentSongId)
+        {
+            var native = await ReadNativeAsync(track, cancellationToken).ConfigureAwait(false);
+            identityStatus = native.Status;
+            if (native.CurrentTrackMismatch)
+                return new(Status: "QQ 当前歌曲已变化，等待系统媒体信息更新", IdentityStatus: identityStatus, RevokeExisting: true);
+            if (native.Snapshot is { } nativeLyrics)
             {
-                try
-                {
-                    var exact = await exactLookup(track, confirmed, cancellationToken).ConfigureAwait(false);
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (exact.HasLyrics) return exact;
-                    exactFailure = exact;
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch (Exception error) when (error is InvalidDataException or FormatException or OverflowException or RegexMatchTimeoutException)
-                { exactFailure = new(Status: "QQ 歌词响应未通过曲目或时间轴校验，未发送歌词"); }
-                catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException or OperationCanceledException)
-                {
-                    exactFailure = new(Status: "QQ 歌曲 ID 获取暂时不可用，稍后重试", RetainExistingOnMiss: true);
-                }
+                if (nativeLyrics.HasLyrics)
+                    return await SupplementCandidatesAsync(track, options, nativeLyrics, identityStatus, cancellationToken).ConfigureAwait(false);
+                exactFailure ??= nativeLyrics;
             }
-            else exactFailure = new(Status: "明确歌曲 ID 的读取服务暂不可用");
         }
-        LocalLookup local;
-        try
+
+        var local = ValidTrack(track, options.AllowFuzzyMatch)
+            ? await ReadLocalAsync(track, options, cancellationToken).ConfigureAwait(false)
+            : new LocalRead(LocalStatus("等待 QQ 音乐提供完整曲目信息和时长"), null);
+        if (local.Strict.Snapshot.HasLyrics)
+            return await SupplementCandidatesAsync(track, options, local.Strict.Snapshot, identityStatus, cancellationToken).ConfigureAwait(false);
+
+        var search = options.SearchQqOnline
+            ? await SearchAsync(track, cancellationToken).ConfigureAwait(false)
+            : new CandidateSearch([], "QQ 在线候选搜索未开启");
+        QqLyricsSnapshot? automatic = null;
+        var strong = search.Candidates.Where(candidate => candidate.StrongMatch).ToArray();
+        if (strong.Length == 1)
         {
-            local = await Task.Run(() => ReadLocal(track, options.CacheDirectory, options.AllowFuzzyMatch, cancellationToken), cancellationToken)
-                .ConfigureAwait(false);
+            var candidate = strong[0];
+            automatic = await ReadLyricsAsync(TrackForSong(track, candidate.Song), candidate.Song, cancellationToken).ConfigureAwait(false);
+            if (automatic.HasLyrics)
+                return Attach(automatic with { Status = $"已按唯一强匹配候选读取 QQ 歌词 · {automatic.LineCount} 行",
+                    Source = "QQ 在线候选 · QQ 自家接口", Confidence = "QQ 候选匹配；不是本机当前歌曲编号的证明" }, identityStatus, search);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            local = LocalStatus("QQ 歌词目录暂时不可读，稍后重试", definiteRejection: error is not IOException,
-                transient: error is IOException);
-        }
-        if (local.Snapshot.HasLyrics) return local.Snapshot;
+
+        var fallback = local.Strict;
+        if (options.AllowFuzzyMatch && local.State is { } state)
+            fallback = await Task.Run(() => ReadFuzzyCandidates(track, state.Root, state.FuzzyCandidates, state.Loaded, cancellationToken), cancellationToken).ConfigureAwait(false);
+        if (fallback.Snapshot.HasLyrics) return Attach(fallback.Snapshot, identityStatus, search);
         // Missing local files do not revoke a same-recording document previously verified by exact ID.
         // A conflicting or unsafe local candidate does, even if the online service is only temporarily down.
-        return exactFailure is { RetainExistingOnMiss: true } && !local.DefiniteRejection ? exactFailure : local.Snapshot;
+        var final = exactFailure is { RetainExistingOnMiss: true } && !fallback.DefiniteRejection ? exactFailure : automatic ?? fallback.Snapshot;
+        if (!final.HasLyrics && fallback.DefiniteRejection)
+            final = final with { RetainExistingOnMiss = false };
+        if (search.Candidates.Count > 0 && automatic is null)
+            final = final with { Status = $"找到 {search.Candidates.Count} 个 QQ 候选，请手动选择对应版本" };
+        if (!final.HasLyrics && search.Transient && !fallback.DefiniteRejection)
+            final = final with { RetainExistingOnMiss = true };
+        return Attach(final, identityStatus, search);
     }
 
-    private LocalLookup ReadLocal(QqLyricsTrack track, string? configuredDirectory, bool allowFuzzy, CancellationToken token)
+    private async Task<QqLyricsSnapshot> ReadSelectedAsync(QqLyricsTrack track, string selectedId, CancellationToken token)
+    {
+        if (!IsSongKey(selectedId)) return new(Status: "手动选定的 QQ 歌曲编号无效，未发送歌词");
+        if (resolveReference is null) return new(Status: "QQ 歌曲信息核验服务暂不可用");
+        try
+        {
+            var song = await BoundedAsync(cancellation => resolveReference(selectedId, cancellation), token).ConfigureAwait(false);
+            if (!SongKeyMatches(selectedId, song) || !ValidSong(song))
+                return new(Status: "手动选定歌曲的 QQ 编号或曲目信息未通过核验");
+            var result = await ReadLyricsAsync(TrackForSong(track, song), song, token).ConfigureAwait(false);
+            return result.HasLyrics ? result with { Status = $"已读取手动选定的 QQ 歌词 · {result.LineCount} 行",
+                Source = "手动选定 · QQ 自家接口", Confidence = "用户手动选定 QQ 歌曲；允许覆盖当前媒体标签" } : result;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception error) when (SemanticFailure(error))
+        { return new(Status: "手动选定的 QQ 歌曲未通过核验，未发送歌词"); }
+        catch (Exception error) when (TransientFailure(error))
+        { return new(Status: "手动选定的 QQ 歌曲暂时不可读，稍后重试", RetainExistingOnMiss: true); }
+    }
+
+    private async Task<NativeLookup> ReadMappingPreflightAsync(QqLyricsTrack track, CancellationToken token)
+    {
+        if (identitySource is null) return new(null, "当前 QQ 版本未提供可用的只读歌曲编号适配");
+        try
+        {
+            var read = await BoundedAsync(cancellation => identitySource.ReadAsync(track, cancellation), token, 5).ConfigureAwait(false);
+            if (read.CurrentTrackMismatch || read.Identity is { } identity && !NativeMatchesTrack(track, identity))
+                return new(null, "QQ 本机播放状态与系统媒体曲目信息不一致，等待更新", true);
+            // This guard compares the player state to SMTC, never to the user's chosen ID.
+            // A correction can intentionally map different API metadata and remains authoritative.
+            return new(null, read.Identity is null ? CleanStatus(read.Status) : "QQ 本机播放状态与系统媒体信息一致；保留用户歌曲映射");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception) { return new(null, "QQ 本机播放状态预检暂不可用，继续使用用户歌曲映射"); }
+    }
+
+    private async Task<NativeLookup> ReadNativeAsync(QqLyricsTrack track, CancellationToken token)
+    {
+        if (identitySource is null) return new(null, "当前 QQ 版本未提供可用的只读歌曲编号适配");
+        try
+        {
+            var first = await BoundedAsync(cancellation => identitySource.ReadAsync(track, cancellation), token, 5).ConfigureAwait(false);
+            if (first.CurrentTrackMismatch) return new(null, CleanStatus(first.Status), true);
+            if (first.Identity is not { } identity) return new(null, CleanStatus(first.Status));
+            if (!NativeMatchesTrack(track, identity)) return new(null, "QQ 本机播放状态与系统媒体曲目信息不一致，等待更新", true);
+            if (resolveReference is null) return new(null, "已读取本机编号，但 QQ 曲目信息核验服务暂不可用");
+            var song = await BoundedAsync(cancellation => resolveReference(identity.SongId, cancellation), token).ConfigureAwait(false);
+            if (!SongKeyMatches(identity.SongId, song) || !QqExactLyricsSource.MatchesTrack(track, song))
+                return new(null, "QQ 本机编号与 QQ 接口返回的完整曲目信息不一致，未采用");
+            var second = await BoundedAsync(cancellation => identitySource.ReadAsync(track, cancellation), token, 5).ConfigureAwait(false);
+            if (second.CurrentTrackMismatch || !SameNativeIdentity(track, identity, second.Identity))
+                return new(null, "QQ 本机歌曲或进程已改变，已丢弃过期编号", true);
+            var lyrics = await ReadLyricsAsync(track, song, token).ConfigureAwait(false);
+            if (!lyrics.HasLyrics) return new(lyrics, "QQ 本机歌曲编号已核验，歌词暂时未取得");
+            // SMTC updates can lag QQ's own state. Recheck after network waits as well as relying
+            // on the coordinator generation, so a stale native ID never becomes current proof.
+            var final = await BoundedAsync(cancellation => identitySource.ReadAsync(track, cancellation), token, 5).ConfigureAwait(false);
+            if (final.CurrentTrackMismatch || !SameNativeIdentity(track, identity, final.Identity))
+                return new(null, "QQ 本机歌曲或进程已改变，已丢弃过期歌词", true);
+            return new(lyrics with { Status = $"已按 QQ 当前歌曲编号读取歌词 · {lyrics.LineCount} 行",
+                Source = "QQ 当前歌曲编号 · QQ 自家接口", Confidence = "本机当前歌曲编号、进程和 QQ 接口完整曲目信息已核验" },
+                "已只读核验 QQ 当前歌曲编号和完整曲目信息");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception error) when (SemanticFailure(error) || error is UnauthorizedAccessException or NotSupportedException or System.ComponentModel.Win32Exception)
+        { return new(null, "QQ 本机歌曲编号未通过只读核验，已改用其他歌词来源"); }
+        catch (Exception error) when (TransientFailure(error))
+        { return new(new(Status: "QQ 当前歌曲编号核验暂时不可用，稍后重试", RetainExistingOnMiss: true), "QQ 本机歌曲编号暂时不可用，已改用其他歌词来源"); }
+    }
+
+    private async Task<QqLyricsSnapshot> ReadLyricsAsync(QqLyricsTrack track, QqVerifiedSong song, CancellationToken token)
+    {
+        if (exactLookup is null) return new(Status: "明确歌曲 ID 的读取服务暂不可用");
+        try { return await BoundedAsync(cancellation => exactLookup(track, song, cancellation), token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception error) when (SemanticFailure(error))
+        { return new(Status: "QQ 歌词响应未通过曲目或时间轴校验，未发送歌词"); }
+        catch (Exception error) when (TransientFailure(error))
+        { return new(Status: "QQ 歌曲 ID 获取暂时不可用，稍后重试", RetainExistingOnMiss: true); }
+    }
+
+    private async Task<QqLyricsSnapshot> SupplementCandidatesAsync(QqLyricsTrack track, QqLyricsLookupOptions options,
+        QqLyricsSnapshot current, string identityStatus, CancellationToken token)
+    {
+        if (!options.SearchQqOnline || options.CandidateSearchRevision <= 0 || !ValidSearchTrack(track))
+            return current with { IdentityStatus = CleanStatus(identityStatus) };
+        // Explicit correction searches may enrich any successful source. An error or ambiguous
+        // search is supplementary information and cannot revoke that source's lyric body.
+        return Attach(current, identityStatus, await SearchAsync(track, token).ConfigureAwait(false));
+    }
+
+    private async Task<CandidateSearch> SearchAsync(QqLyricsTrack track, CancellationToken token)
+    {
+        if (searchCandidates is null) return new([], "QQ 在线候选搜索服务暂不可用");
+        try
+        {
+            var found = await BoundedAsync(cancellation => searchCandidates(track, cancellation), token).ConfigureAwait(false);
+            if (found is null || found.Count > MaximumOnlineCandidates)
+                return new([], "QQ 在线候选数量或格式未通过校验");
+            var safe = found.Where(candidate => candidate is not null && ValidSong(candidate.Song))
+                .GroupBy(candidate => candidate.Song.SongId, StringComparer.Ordinal)
+                .Select(group =>
+                {
+                    var preferred = group.OrderByDescending(value => value.Score).ThenBy(value => value.Song.SongMid, StringComparer.Ordinal).First();
+                    var unambiguous = group.All(value => value.Song == preferred.Song);
+                    return preferred with { Score = Math.Clamp(preferred.Score, 0, 100), MatchSummary = CleanStatus(preferred.MatchSummary),
+                        StrongMatch = unambiguous && group.Any(value => value.StrongMatch) && QqSongCandidateMatcher.IsStrongMatch(track, preferred.Song) };
+                }).ToArray();
+            return new(Array.AsReadOnly(safe), safe.Length == 0 ? "QQ 在线暂未找到可用候选" : $"已找到 {safe.Length} 个 QQ 在线候选，可手动纠正版本");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception error) when (SemanticFailure(error))
+        { return new([], "QQ 在线候选响应未通过校验"); }
+        catch (Exception error) when (TransientFailure(error))
+        { return new([], "QQ 在线候选暂时不可用，稍后重试", true); }
+    }
+
+    private static QqLyricsSnapshot Attach(QqLyricsSnapshot result, string identityStatus, CandidateSearch search) =>
+        result with { Candidates = search.Candidates, IdentityStatus = CleanStatus(identityStatus + "；" + search.Status) };
+    private static QqLyricsTrack TrackForSong(QqLyricsTrack original, QqVerifiedSong song) => original with
+    { Title = song.Title, Artist = song.Artist, Album = song.Album, DurationSeconds = song.DurationSeconds };
+    private static bool IsSongKey(string value) =>
+        value.Length is >= 1 and <= 12 && value[0] is >= '1' and <= '9' && value.All(char.IsAsciiDigit) ||
+        value.Length == 14 && value.All(char.IsAsciiLetterOrDigit);
+    private static bool SongKeyMatches(string key, QqVerifiedSong song) =>
+        string.Equals(key, song.SongId, StringComparison.Ordinal) || string.Equals(key, song.SongMid, StringComparison.Ordinal);
+    private static bool ValidSong(QqVerifiedSong song) => song is not null &&
+        new[] { song.Title, song.Artist, song.Album }.All(value => value is not null && value.Length <= 1024) &&
+        QqExactLyricsSource.MatchesTrack(new("QQMusic.exe", song.Title, song.Artist, song.Album, song.DurationSeconds, ""), song);
+    private static bool NativeMatchesTrack(QqLyricsTrack track, QqCurrentSongIdentity identity) =>
+        identity.ProcessId > 0 && identity.ProcessStartUtcTicks > 0 && IsSongKey(identity.SongId) &&
+        Same(track.Title, identity.Title) && Same(track.Artist, identity.Artist) && Same(track.Album, identity.Album) &&
+        double.IsFinite(identity.DurationSeconds) && identity.DurationSeconds is >= 0 and <= 86400 &&
+        track.DurationSeconds > 0 && (identity.DurationSeconds == 0 || Math.Abs(track.DurationSeconds - identity.DurationSeconds) <= 1.05);
+    private static bool SameNativeIdentity(QqLyricsTrack track, QqCurrentSongIdentity expected, QqCurrentSongIdentity? actual) => actual is not null &&
+        NativeMatchesTrack(track, actual) &&
+        expected.SongId == actual.SongId && expected.ProcessId == actual.ProcessId && expected.ProcessStartUtcTicks == actual.ProcessStartUtcTicks &&
+        Same(expected.Title, actual.Title) && Same(expected.Artist, actual.Artist) && Same(expected.Album, actual.Album) &&
+        // QQ reports 0 while ended/paused. Unknown-to-known timing alone is not a new identity;
+        // any known duration must still match SMTC, and the API independently verifies its duration.
+        (expected.DurationSeconds == 0 || actual.DurationSeconds == 0 || Math.Abs(expected.DurationSeconds - actual.DurationSeconds) <= 0.001);
+    private static bool SemanticFailure(Exception error) => error is InvalidDataException or FormatException or ArgumentException or OverflowException or RegexMatchTimeoutException;
+    private static bool TransientFailure(Exception error) => error is IOException or HttpRequestException or TimeoutException or OperationCanceledException;
+    private static string CleanStatus(string value)
+    {
+        var text = (value ?? "").Replace('\r', ' ').Replace('\n', ' ').Replace('\0', ' ').Trim();
+        return text.Length > 512 ? text[..512] : text;
+    }
+    private static async Task<T> BoundedAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken token, int seconds = 15)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
+        try { return await operation(timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { throw new TimeoutException("QQ 歌词操作超过有界等待时间。"); }
+    }
+
+    private async Task<LocalRead> ReadLocalAsync(QqLyricsTrack track, QqLyricsLookupOptions options, CancellationToken token)
+    {
+        try
+        {
+            return await Task.Run(() => ReadStrictLocal(track, options.CacheDirectory, options.AllowFuzzyMatch, token), token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return new(LocalStatus("QQ 歌词目录暂时不可读，稍后重试", definiteRejection: error is not IOException,
+                transient: error is IOException), null);
+        }
+    }
+
+    private LocalRead ReadStrictLocal(QqLyricsTrack track, string? configuredDirectory, bool allowFuzzy, CancellationToken token)
     {
         var root = FindCacheDirectory(configuredDirectory);
-        if (root is null) return LocalStatus("未找到 QQ 音乐自己的歌词缓存目录");
+        if (root is null) return new(LocalStatus("未找到 QQ 音乐自己的歌词缓存目录"), null);
         var entries = GetIndex(root, token);
-        if (entries is null) return LocalStatus("QQ 歌词目录项目过多，已停止自动匹配", definiteRejection: true);
+        if (entries is null) return new(LocalStatus("QQ 歌词目录项目过多，已停止自动匹配", definiteRejection: true), null);
 
         // Match the entire recording, rather than splitting at separators which can occur in an artist or title.
         var prefix = FilenamePart(track.Artist) + " - " + FilenamePart(track.Title) + " - ";
@@ -118,8 +334,7 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
         // This temporary map is never persisted and cannot carry a body across track changes.
         var loaded = new Dictionary<string, LoadedCandidate>(StringComparer.Ordinal);
         var strict = ReadStrictCandidates(track, root, strictCandidates, loaded, token);
-        if (strict.Snapshot.HasLyrics || !allowFuzzy) return strict;
-        return ReadFuzzyCandidates(track, root, candidates, loaded, token);
+        return new(strict, allowFuzzy ? new(root, candidates, loaded) : null);
     }
 
     private LocalLookup ReadStrictCandidates(QqLyricsTrack track, string root, IReadOnlyList<LocalCandidate> candidates,
@@ -291,6 +506,9 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
     private static bool ValidTrack(QqLyricsTrack track, bool allowFuzzy) => new[] { track.Title, track.Artist, track.Album }.All(s =>
         !string.IsNullOrWhiteSpace(s) && s.Length <= 1024) && double.IsFinite(track.DurationSeconds) &&
         track.DurationSeconds is >= 0 and <= 86400 && (track.DurationSeconds > 0 || allowFuzzy);
+    private static bool ValidSearchTrack(QqLyricsTrack track) => !string.IsNullOrWhiteSpace(track.Title) &&
+        new[] { track.Title, track.Artist, track.Album }.All(value => value is not null && value.Length <= 1024) &&
+        double.IsFinite(track.DurationSeconds) && track.DurationSeconds is >= 0 and <= 86400;
     private static bool MetadataMatches(QqLyricsTrack track, QqDecodedLyrics lyrics) =>
         Same(track.Title, lyrics.Title) && Same(track.Artist, lyrics.Artist) && Same(track.Album, lyrics.Album);
     private static bool Same(string expected, string? value) => !string.IsNullOrWhiteSpace(value) &&
@@ -317,6 +535,10 @@ internal sealed class QqLyricsResolver : IQqLyricsResolver
     private static LocalLookup LocalStatus(string status, bool definiteRejection = false, bool transient = false) =>
         new(new(Status: status, RetainExistingOnMiss: transient), definiteRejection);
     private sealed record LocalLookup(QqLyricsSnapshot Snapshot, bool DefiniteRejection);
+    private sealed record LocalRead(LocalLookup Strict, LocalReadState? State);
+    private sealed record LocalReadState(string Root, IReadOnlyList<LocalCandidate> FuzzyCandidates, Dictionary<string, LoadedCandidate> Loaded);
+    private sealed record NativeLookup(QqLyricsSnapshot? Snapshot, string Status, bool CurrentTrackMismatch = false);
+    private sealed record CandidateSearch(IReadOnlyList<QqLyricsCandidate> Candidates, string Status, bool Transient = false);
     private sealed record LocalCandidate(string Name, int DurationSeconds, bool IsQrc);
     private sealed record LoadedCandidate(QqDecodedLyrics? Lyrics, bool Transient);
     private sealed record DirectoryIndex(string Root, DateTimeOffset Expires, DateTime LastWriteTimeUtc, string[]? Names);

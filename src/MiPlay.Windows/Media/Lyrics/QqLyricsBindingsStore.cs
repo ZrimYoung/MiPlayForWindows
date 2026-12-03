@@ -12,17 +12,39 @@ internal sealed class QqLyricsBindingsStore(string directory)
     public QqVerifiedSong? Find(QqLyricsTrack track)
     {
         lock (gate)
-            return bindings.TryGetValue(track.Fingerprint, out var binding)
+            return bindings.TryGetValue(track.Fingerprint, out var binding) && !binding.UserSelected
                 ? new(binding.SongId, binding.SongMid, track.Title, track.Artist, track.Album, track.DurationSeconds) : null;
+    }
+
+    public string? FindSelectedSongId(QqLyricsTrack track)
+    {
+        lock (gate)
+            return bindings.TryGetValue(track.Fingerprint, out var binding) && binding.UserSelected ? binding.SongId : null;
     }
 
     public void Confirm(QqLyricsTrack track, QqVerifiedSong song)
     {
         if (!QqExactLyricsSource.MatchesTrack(track, song))
             throw new ArgumentException("QQ 歌曲关联无效。");
+        SaveBinding(track, new(song.SongId, song.SongMid));
+    }
+
+    // The user has explicitly chosen a displayed QQ candidate for this recording.
+    // Its labels can differ; retain only the scoped fingerprint and selected QQ ID.
+    public void ConfirmSelection(QqLyricsTrack track, QqVerifiedSong song)
+    {
+        if (!track.IsQq || string.IsNullOrWhiteSpace(track.Title) || !ValidId(song.SongId) || !ValidMid(song.SongMid) ||
+            !QqExactLyricsSource.MatchesTrack(new("QQMusic.exe", song.Title, song.Artist, song.Album,
+                song.DurationSeconds, "selected"), song))
+            throw new ArgumentException("QQ 歌词候选关联无效。");
+        SaveBinding(track, new(song.SongId, song.SongMid, true));
+    }
+
+    private void SaveBinding(QqLyricsTrack track, Binding value)
+    {
         lock (gate)
         {
-            var next = new Dictionary<string, Binding>(bindings) { [track.Fingerprint] = new(song.SongId, song.SongMid) };
+            var next = new Dictionary<string, Binding>(bindings) { [track.Fingerprint] = value };
             while (next.Count > 256) next.Remove(next.Keys.First());
             Save(next);
             bindings.Clear();
@@ -64,5 +86,5 @@ internal sealed class QqLyricsBindingsStore(string directory)
 
     private static bool ValidId(string? value) => value is { Length: >= 1 and <= 12 } && value[0] != '0' && value.All(char.IsAsciiDigit);
     private static bool ValidMid(string? value) => value is { Length: 14 } && value.All(char.IsAsciiLetterOrDigit);
-    private sealed record Binding(string SongId, string SongMid);
+    private sealed record Binding(string SongId, string SongMid, bool UserSelected = false);
 }

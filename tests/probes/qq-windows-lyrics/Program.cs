@@ -9,7 +9,7 @@ using Windows.Media.Control;
 // Explicit, read-only developer probe. No lyrics, images, audio, account data or player commands are saved.
 if (!args.Contains("--current") && !args.Contains("--reference"))
 {
-    Console.WriteLine("Use --current for QQ's active media snapshot, or --reference <QQ share URL / ID>. Add --fuzzy to allow title/artist/album matching. Prints counts only.");
+    Console.WriteLine("Use --current for QQ's active media snapshot, or --reference <QQ share URL / ID>. Add --fuzzy, --native-id, --no-search, --no-local-cache, or --search-candidates. Prints IDs, counts and hashes only.");
     return;
 }
 try
@@ -40,7 +40,13 @@ try
         track = new("QQMusic.exe", song!.Title, song.Artist, song.Album, song.DurationSeconds, "explicit-reference-probe");
     }
     var start = Stopwatch.GetTimestamp();
-    var snapshot = await new QqLyricsResolver(source).ResolveAsync(track, new(true, args.Contains("--fuzzy"), ConfirmedSong: song), lifetime.Token);
+    var nativeId = args.Contains("--native-id");
+    var noLocalCache = args.Contains("--no-local-cache");
+    var cache = noLocalCache ? Path.Combine(AppContext.BaseDirectory, "missing-probe-cache-" + Guid.NewGuid().ToString("N")) : null;
+    var snapshot = await new QqLyricsResolver(source, identitySource: nativeId ? new QqNativeIdentityReader() : null)
+        .ResolveAsync(track, new(true, args.Contains("--fuzzy"), CacheDirectory: cache, ConfirmedSong: song,
+            ReadCurrentSongId: nativeId, SearchQqOnline: !args.Contains("--no-search"),
+            CandidateSearchRevision: args.Contains("--search-candidates") ? 1 : 0), lifetime.Token);
     bool? wireRoundTrip = null;
     if (snapshot.HasLyrics)
     {
@@ -54,11 +60,14 @@ try
     {
         timestamp = DateTimeOffset.Now,
         source = snapshot.Source, snapshot.Status, snapshot.Confidence,
+        snapshot.IdentityStatus,
+        candidates = snapshot.Candidates?.Select(value => new { value.Song.SongId, value.Song.SongMid, value.Score, value.StrongMatch }).ToArray(),
         snapshot.HasLyrics, snapshot.LineCount, snapshot.WordCount,
         utf8Bytes = Encoding.UTF8.GetByteCount(snapshot.Lrc),
         lyricSha256 = snapshot.HasLyrics ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(snapshot.Lrc))) : "",
         elapsedMilliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds,
         isCurrentPlaybackSnapshot = current, explicitSongId = song?.SongId,
+        nativeReadRequested = nativeId, localCacheAllowed = !noLocalCache, onlineSearchAllowed = !args.Contains("--no-search"),
         currentTrackHash = track.Fingerprint, durationSeconds = track.DurationSeconds,
         lyricWireRoundTrip = wireRoundTrip,
         audioCaptured = false, playerControlled = false, lyricsBodyPersisted = false

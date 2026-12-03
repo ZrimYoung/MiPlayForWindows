@@ -16,17 +16,25 @@ public sealed class QqLyricsPreferenceTests
             var options = new MediaPreferences(directory);
             Assert.False(options.QqLyricsEnabled);
             Assert.False(options.QqAllowFuzzyLyrics);
+            Assert.False(options.QqReadCurrentSongId);
+            Assert.True(options.QqOnlineLyricsSearch);
             options.QqLyricsEnabled = true;
             options.QqAllowFuzzyLyrics = true;
+            options.QqReadCurrentSongId = true;
+            options.QqOnlineLyricsSearch = false;
             var reloaded = new MediaPreferences(directory);
             Assert.True(reloaded.QqLyricsEnabled);
             Assert.True(reloaded.QqAllowFuzzyLyrics);
+            Assert.True(reloaded.QqReadCurrentSongId);
+            Assert.False(reloaded.QqOnlineLyricsSearch);
             Assert.Equal("PNG", reloaded.ArtworkFormat);
             Assert.Equal(512, reloaded.MaxDimension);
             Assert.True(reloaded.AppleMusicHighResolution);
             reloaded.ResetArtwork();
             Assert.True(reloaded.QqLyricsEnabled);
             Assert.True(reloaded.QqAllowFuzzyLyrics);
+            Assert.True(reloaded.QqReadCurrentSongId);
+            Assert.False(reloaded.QqOnlineLyricsSearch);
         }
         finally { Directory.Delete(directory, true); }
     }
@@ -46,6 +54,8 @@ public sealed class QqLyricsPreferenceTests
             var options = new MediaPreferences(directory);
             Assert.True(options.QqLyricsEnabled);
             Assert.False(options.QqAllowFuzzyLyrics);
+            Assert.False(options.QqReadCurrentSongId);
+            Assert.True(options.QqOnlineLyricsSearch);
             Assert.Equal("PNG", options.ArtworkFormat);
             options.QqAllowFuzzyLyrics = true;
             Assert.True(new MediaPreferences(directory).QqAllowFuzzyLyrics);

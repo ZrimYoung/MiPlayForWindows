@@ -64,7 +64,7 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
         artworkEnhancer = new(artworkResolver, () => Signal());
         qqExactSource = new();
         qqBindings = new(profileDirectory);
-        qqLyrics = new(new QqLyricsResolver(qqExactSource), () => Signal());
+        qqLyrics = new(new QqLyricsResolver(qqExactSource, identitySource: new QqNativeIdentityReader()), () => Signal());
         ViewModel.SetExecutor(ExecuteAsync);
     }
 
@@ -121,7 +121,8 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
             else
             {
                 controller.UpdateMedia(null);
-                current = current with { Lyrics = "", LyricsStatus = "", LyricsSource = "", LyricsConfidence = "" };
+                current = current with { Lyrics = "", LyricsStatus = "", LyricsSource = "", LyricsConfidence = "",
+                    LyricsCandidates = null, LyricsIdentityStatus = "" };
                 Post(current);
                 if (enhancementChanged)
                 {
@@ -313,7 +314,8 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
             controls.IsNextEnabled, controls.IsPlaybackPositionEnabled, artwork?.Bytes,
             artwork is null ? "当前没有可用封面" : artwork.Summary + (artworkOrigin.Length == 0 ? "" : " · " + artworkOrigin),
             commandStatus, busy, ArtworkSourceStatus: artworkSourceStatus,
-            Lyrics: lyrics.Lrc, LyricsStatus: lyrics.Status, LyricsSource: lyrics.Source, LyricsConfidence: lyrics.Confidence);
+            Lyrics: lyrics.Lrc, LyricsStatus: lyrics.Status, LyricsSource: lyrics.Source, LyricsConfidence: lyrics.Confidence,
+            LyricsCandidates: lyrics.Candidates, LyricsIdentityStatus: lyrics.IdentityStatus);
     }
 
     private void Publish(MediaPresentation value, double rate, long revision)

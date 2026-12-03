@@ -803,14 +803,22 @@ internal static class WindowsUiValidation
         settings.SelectCategory("Media");
         var enabled = (ToggleSwitch)settings.RootElement.FindName("QqLyricsEnabledToggle");
         var fuzzy = (ToggleSwitch)settings.RootElement.FindName("QqAllowFuzzyLyricsToggle");
+        var nativeId = (ToggleSwitch)settings.RootElement.FindName("QqReadCurrentSongIdToggle");
+        var online = (ToggleSwitch)settings.RootElement.FindName("QqOnlineLyricsSearchToggle");
         Check(!enabled.IsOn && !fuzzy.IsOn, "QQ 歌词实验默认关闭，模糊匹配默认关闭，开启歌词后自动严格查找");
+        Check(!nativeId.IsOn && online.IsOn, "QQ 进程只读识别默认关闭，启用歌词后允许 QQ 同源候选搜索");
         Check(settings.RootElement.FindName("QqStrictLocalLyricsToggle") is null &&
             fuzzy.OffContent.ToString()!.Contains("自动查找"), "已移除自动本地查找的独立关闭选项");
         enabled.IsOn = true;
         fuzzy.IsOn = true;
+        nativeId.IsOn = true;
+        online.IsOn = false;
         var saved = new MiPlay.Windows.Media.MediaPreferences(profileDirectory!);
         Check(saved.QqLyricsEnabled && saved.QqAllowFuzzyLyrics && saved.AppleMusicHighResolution,
             "QQ 歌词与模糊匹配开关分别保存，不覆盖 Apple Music 封面设置");
+        Check(saved.QqReadCurrentSongId && !saved.QqOnlineLyricsSearch, "只读识别和在线候选搜索分别保存");
+        nativeId.IsOn = false;
+        online.IsOn = true;
         var previous = model.Snapshot;
         model.Apply(new(new("QQMusic.exe", "合成歌曲", "合成歌手", "合成专辑", 120), "QQ 音乐", 10, true,
             Lyrics: "[00:00.00]synthetic", LyricsStatus: "已读取 1 行 · 模糊匹配（实验）", LyricsSource: "QQ 本地缓存", LyricsConfidence: "FuzzyLocal"));
@@ -820,12 +828,39 @@ internal static class WindowsUiValidation
         Check(status.Text.Contains("模糊匹配") && model.HasLyrics && associate.IsEnabled,
             "真实设置窗口明确显示模糊歌词状态，QQ 来源提供关联入口");
         await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-qq-lyrics.png"));
+        var choices = new MiPlay.Windows.Media.Lyrics.QqLyricsCandidate[]
+        {
+            new(new("123456", "001AbCd123EfGh", "合成歌曲", "合成歌手", "原版专辑", 120), 92, "歌名、歌手一致；专辑不同", false),
+            new(new("123457", "001AbCd123EfGi", "合成歌曲", "合成歌手", "合成专辑", 121), 100, "歌名、歌手、专辑和时长一致", true)
+        };
+        var withCandidates = model.Snapshot with { CommandToken = "synthetic-candidate-binding", LyricsCandidates = choices,
+            LyricsIdentityStatus = "合成只读状态；未访问真实 QQ 进程" };
+        model.Apply(withCandidates);
+        var candidatePanel = (ContentControl)settings.RootElement.FindName("QqCandidatePanel");
+        ((Expander)candidatePanel.Content).IsExpanded = true;
+        var candidateChoice = (ComboBox)settings.RootElement.FindName("QqLyricsCandidateChoice");
+        await Task.Delay(80);
+        Check(candidateChoice.Items.Count == 2, "候选列表呈现版本、时长与匹配依据");
+        candidateChoice.SelectedIndex = 0;
+        var chosen = candidateChoice.SelectedItem;
+        var once = (Button)settings.RootElement.FindName("QqUseCandidateOnce");
+        var remember = (Button)settings.RootElement.FindName("QqRememberCandidate");
+        Check(once.IsEnabled && remember.IsEnabled, "选择候选后提供本次使用和使用并记住");
+        model.Apply(withCandidates with { Position = 11 });
+        await Task.Delay(50);
+        Check(ReferenceEquals(candidateChoice.SelectedItem, chosen), "普通进度刷新不重置已选歌词候选");
+        await Task.Delay(160);
+        candidatePanel.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = 0.1 });
+        await Task.Delay(100);
+        await SaveImageAsync(settings.RootElement, Path.Combine(Path.GetDirectoryName(report)!, "settings-qq-candidates.png"));
         fuzzy.IsOn = false;
         Check(!new MiPlay.Windows.Media.MediaPreferences(profileDirectory!).QqAllowFuzzyLyrics,
             "关闭模糊匹配立即保存，自动查找继续使用默认严格匹配");
         model.Apply(previous);
         await Task.Delay(50);
         Check(!associate.IsEnabled && !model.HasLyrics, "切到其他播放器后禁用 QQ 关联并清除显示的歌词状态");
+        Check(candidateChoice.Items.Count == 0 && !once.IsEnabled && !remember.IsEnabled,
+            "切歌或来源变化撤回旧候选和操作入口");
         enabled.IsOn = false;
         Check(!new MiPlay.Windows.Media.MediaPreferences(profileDirectory!).QqLyricsEnabled,
             "关闭歌词实验开关立即保存，原生界面验证不请求真实缓存或 QQ 网络接口");

@@ -209,6 +209,102 @@ public sealed class QqLyricsCoordinatorTests
     }
 
     [Fact]
+    public async Task Correction_search_revisions_keep_the_body_and_only_the_latest_candidate_list_can_publish()
+    {
+        var fake = new HeldResolver();
+        await using var service = new QqLyricsCoordinator(fake, () => { });
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("playing body"));
+        var original = await UntilSnapshot(service, Track, value => value.HasLyrics);
+        var firstSearch = Enabled with { CandidateSearchRevision = 1 };
+        Assert.Equal(original.Lrc, service.Request(Track, firstSearch).Lrc);
+        await fake.UntilCount(2);
+        var latestSearch = Enabled with { CandidateSearchRevision = 2 };
+        Assert.Equal(original.Lrc, service.Request(Track, latestSearch).Lrc);
+        Assert.True(fake[1].Token.IsCancellationRequested);
+        var old = new QqLyricsCandidate(new("123", "00123456789ABC", "old candidate", "Singer", "Album", 200), 70, "old", false);
+        var current = old with { Song = old.Song with { SongId = "456", Title = "current candidate" } };
+        fake[1].Complete(new(Status: "old search", Candidates: [old]));
+        await fake.UntilCount(3);
+        Assert.Equal(original.Lrc, service.Request(Track, latestSearch).Lrc);
+        fake[2].Complete(Good("must not replace current body") with { Candidates = [current], IdentityStatus = "new candidates" });
+        var final = await UntilSnapshot(service, Track, value => !value.Pending, latestSearch);
+        Assert.Equal(original.Lrc, final.Lrc);
+        Assert.Equal(original.Status, final.Status);
+        Assert.Equal("current candidate", Assert.Single(final.Candidates!).Song.Title);
+        Assert.Equal("new candidates", final.IdentityStatus);
+
+        var disabledOnline = latestSearch with { SearchQqOnline = false };
+        var revoked = service.Request(Track, disabledOnline);
+        Assert.False(revoked.HasLyrics);
+        Assert.Null(revoked.Candidates);
+        await fake.UntilCount(4);
+        fake[3].Complete(new(Status: "online disabled"));
+        await UntilSnapshot(service, Track, value => !value.Pending, disabledOnline);
+    }
+
+    [Theory]
+    [InlineData("NaN")]
+    [InlineData("Infinity")]
+    [InlineData("negative duration")]
+    [InlineData("zero duration")]
+    [InlineData("over day")]
+    [InlineData("negative score")]
+    [InlineData("over score")]
+    [InlineData("bad ID")]
+    [InlineData("zero ID")]
+    [InlineData("oversized ID")]
+    [InlineData("bad MID")]
+    public async Task Invalid_candidate_values_are_rejected_before_the_UI_can_construct_a_duration(string kind)
+    {
+        var fake = new HeldResolver();
+        await using var service = new QqLyricsCoordinator(fake, () => { });
+        var song = new QqVerifiedSong("123", "00123456789ABC", "Song", "Singer", "Album", 200);
+        song = kind switch
+        {
+            "NaN" => song with { DurationSeconds = double.NaN },
+            "Infinity" => song with { DurationSeconds = double.PositiveInfinity },
+            "negative duration" => song with { DurationSeconds = -1 },
+            "zero duration" => song with { DurationSeconds = 0 },
+            "over day" => song with { DurationSeconds = 86401 },
+            "bad ID" => song with { SongId = "../123" },
+            "zero ID" => song with { SongId = "0" },
+            "oversized ID" => song with { SongId = "1234567890123" },
+            "bad MID" => song with { SongMid = "wrong" },
+            _ => song
+        };
+        var score = kind == "negative score" ? -1 : kind == "over score" ? 101 : 100;
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("must not publish") with { Candidates = [new(song, score, "invalid test", true)] });
+        var rejected = await UntilSnapshot(service, Track, value => !value.Pending);
+        Assert.False(rejected.HasLyrics);
+        Assert.Null(rejected.Candidates);
+        Assert.Contains("校验未通过", rejected.Status);
+    }
+
+    [Fact]
+    public async Task Explicit_revocation_wins_over_correction_retention_and_invalid_payload_fields()
+    {
+        var fake = new HeldResolver();
+        await using var service = new QqLyricsCoordinator(fake, () => { });
+        service.Request(Track, Enabled);
+        await fake.UntilCount(1);
+        fake[0].Complete(Good("old body"));
+        await UntilSnapshot(service, Track, value => value.HasLyrics);
+        var correction = Enabled with { CandidateSearchRevision = 1 };
+        Assert.True(service.Request(Track, correction).HasLyrics);
+        await fake.UntilCount(2);
+        fake[1].Complete(Good("invalid body\0") with { RetainExistingOnMiss = true, RevokeExisting = true, IdentityStatus = "known native change" });
+        var revoked = await UntilSnapshot(service, Track, value => !value.Pending, correction);
+        Assert.False(revoked.HasLyrics);
+        Assert.True(revoked.RevokeExisting);
+        Assert.False(revoked.RetainExistingOnMiss);
+        Assert.Null(revoked.Candidates);
+    }
+
+    [Fact]
     public async Task Reset_discards_late_completion_and_dispose_never_notifies_after_shutdown()
     {
         var fake = new HeldResolver();

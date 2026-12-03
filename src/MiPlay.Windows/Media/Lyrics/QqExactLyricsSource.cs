@@ -7,10 +7,10 @@ using System.Text.RegularExpressions;
 namespace MiPlay.Windows.Media.Lyrics;
 
 /// <summary>
-/// Fetches one explicitly identified QQ recording. No search, account access, cookies or
-/// player control. This is an optional fallback; QQ does not promise this web interface.
+/// Fetches explicitly identified QQ recordings and bounded same-source search candidates.
+/// No account access, cookies or player control; QQ does not promise this web interface.
 /// </summary>
-internal sealed class QqExactLyricsSource : IDisposable
+internal sealed partial class QqExactLyricsSource : IDisposable
 {
     private const int MaximumResponseBytes = 1024 * 1024;
     private const int MaximumLyricBytes = 64 * 1024;
@@ -21,8 +21,10 @@ internal sealed class QqExactLyricsSource : IDisposable
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly HttpClient client;
     private readonly TimeSpan deadline;
+    private readonly Func<DateTimeOffset> utcNow;
 
-    public QqExactLyricsSource(HttpMessageHandler? handler = null, TimeSpan? deadline = null)
+    public QqExactLyricsSource(HttpMessageHandler? handler = null, TimeSpan? deadline = null,
+        Func<DateTimeOffset>? utcNow = null)
     {
         if (handler is HttpClientHandler http)
         {
@@ -46,6 +48,7 @@ internal sealed class QqExactLyricsSource : IDisposable
         }) { Timeout = Timeout.InfiniteTimeSpan };
         this.deadline = deadline is { } requested && requested > TimeSpan.Zero && requested <= TimeSpan.FromSeconds(30)
             ? requested : TimeSpan.FromSeconds(15);
+        this.utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
     }
 
     public async Task<QqVerifiedSong> ResolveReferenceAsync(string reference, CancellationToken cancellationToken)

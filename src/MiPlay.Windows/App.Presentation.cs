@@ -18,6 +18,9 @@ public partial class App
     internal Task<string> ConfirmQqLyricsReferenceAsync(string reference, CancellationToken token = default) =>
         mediaBridge!.ConfirmQqLyricsReferenceAsync(reference, token);
     internal string ForgetCurrentQqLyricsReference() => mediaBridge!.ForgetCurrentQqLyricsReference();
+    internal string SearchQqLyricsCandidates(string commandToken) => mediaBridge!.SearchQqLyricsCandidates(commandToken);
+    internal Task<string> SelectQqLyricsCandidateAsync(QqLyricsCandidateItem candidate, bool remember) =>
+        mediaBridge!.SelectQqLyricsCandidateAsync(candidate.SongId, candidate.CommandToken, remember);
 
     private void InitializePresentation(DesktopController controller)
     {

@@ -155,9 +155,30 @@
             <ToggleSwitch x:Name="MediaEnabledToggle" Header="读取并投送歌曲信息" OnContent="开启" OffContent="关闭" Toggled="OnMediaEnabledChanged" />
             <TextBlock Text="读取播放器提供的歌名、封面和进度，并显示播放控制。指定应用采集时，只读取该应用的信息。" TextWrapping="Wrap" />
             <ToggleSwitch x:Name="QqLyricsEnabledToggle" Header="读取 QQ 音乐歌词（实验）" OnContent="读取并投送" OffContent="关闭" Toggled="OnQqLyricsEnabledChanged" />
+            <ToggleSwitch x:Name="QqReadCurrentSongIdToggle" Header="只读识别 QQ 当前歌曲编号（实验）" OnContent="读取当前歌曲编号" OffContent="关闭" Toggled="OnQqReadCurrentSongIdChanged" />
+            <TextBlock Text="只读 QQ 进程中的歌曲编号和曲目信息，不修改播放器。不支持当前版本时自动使用其他歌词来源。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+            <TextBlock x:Name="QqLyricsIdentityStatus" Text="{Binding LyricsIdentityStatus}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+            <ToggleSwitch x:Name="QqOnlineLyricsSearchToggle" Header="在线搜索 QQ 歌词候选" OnContent="自动搜索并显示候选" OffContent="使用本地缓存或已知歌曲编号" Toggled="OnQqOnlineLyricsSearchChanged" />
             <ToggleSwitch x:Name="QqAllowFuzzyLyricsToggle" Header="允许模糊匹配" OnContent="歌名、歌手、专辑一致即可" OffContent="自动查找，严格校验" Toggled="OnQqAllowFuzzyLyricsChanged" />
             <TextBlock Text="自动查找 QQ 本地歌词。默认核对完整曲目信息、时长和候选内容；允许模糊匹配后，歌名、歌手、专辑一致即可，优先选择时长最接近的歌词。切歌后自动清除旧歌词。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
             <TextBlock x:Name="QqLyricsStatus" Text="{Binding LyricsStatus}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+            <ContentControl x:Name="QqCandidatePanel" HorizontalContentAlignment="Stretch">
+              <Expander Header="QQ 歌词候选与纠错" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                <StackPanel Spacing="12">
+                  <ContentControl x:Name="QqCandidateSearchHost" HorizontalContentAlignment="Left">
+                    <Button x:Name="QqSearchCandidates" Content="搜索或刷新候选" Click="OnQqSearchCandidates" IsEnabled="{Binding CanAssociateQqLyrics}" />
+                  </ContentControl>
+                  <ComboBox x:Name="QqLyricsCandidateChoice" Header="候选版本" ItemsSource="{Binding QqLyricsCandidates}" HorizontalAlignment="Stretch" MaxDropDownHeight="360" SelectionChanged="OnQqCandidateSelectionChanged">
+                    <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding DisplayText}" TextWrapping="Wrap" /></DataTemplate></ComboBox.ItemTemplate>
+                  </ComboBox>
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="QqUseCandidateOnce" Content="本次使用" Click="OnQqUseCandidateOnce" IsEnabled="False" />
+                    <Button x:Name="QqRememberCandidate" Content="使用并记住" Click="OnQqRememberCandidate" IsEnabled="False" />
+                  </StackPanel>
+                  <TextBlock Text="候选分数用于比较版本，不代表取得了播放器的当前歌曲编号。记住关联只保存歌曲指纹和 QQ 编号，不保存歌词正文。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+                </StackPanel>
+              </Expander>
+            </ContentControl>
             <TextBox x:Name="QqSongReference" Header="确认当前歌曲" PlaceholderText="粘贴 QQ 歌曲分享链接、歌曲 ID 或 songmid" MaxLength="2048" />
             <ContentControl x:Name="QqLyricsAssociationActions" HorizontalContentAlignment="Left">
               <StackPanel Orientation="Horizontal" Spacing="8">

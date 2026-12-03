@@ -33,8 +33,13 @@ public sealed partial class SettingsWindow
         MediaEnabledToggle.IsOn = MediaOptions.Enabled;
         QqLyricsEnabledToggle.IsOn = MediaOptions.QqLyricsEnabled;
         QqAllowFuzzyLyricsToggle.IsOn = MediaOptions.QqAllowFuzzyLyrics;
+        QqReadCurrentSongIdToggle.IsOn = MediaOptions.QqReadCurrentSongId;
+        QqOnlineLyricsSearchToggle.IsOn = MediaOptions.QqOnlineLyricsSearch;
         QqLyricsStatus.DataContext = QqLyricsAssociationActions.DataContext = application.NowPlaying;
+        QqLyricsIdentityStatus.DataContext = QqCandidatePanel.DataContext = application.NowPlaying;
         QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
+        QqCandidatePanel.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
+        QqCandidateSearchHost.IsEnabled = MediaOptions.QqOnlineLyricsSearch;
         ArtworkOutputSummary.DataContext = application.NowPlaying;
         ArtworkSourceStatus.DataContext = application.NowPlaying;
         UpdateArtworkFormatHint();
@@ -109,13 +114,60 @@ public sealed partial class SettingsWindow
     {
         MediaOptions.Enabled = MediaEnabledToggle.IsOn;
         QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
+        QqCandidatePanel.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
     });
     private void OnQqLyricsEnabledChanged(object sender, RoutedEventArgs args) => SavePreference(() =>
     {
         MediaOptions.QqLyricsEnabled = QqLyricsEnabledToggle.IsOn;
         QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
+        QqCandidatePanel.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
     });
     private void OnQqAllowFuzzyLyricsChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.QqAllowFuzzyLyrics = QqAllowFuzzyLyricsToggle.IsOn);
+    private void OnQqReadCurrentSongIdChanged(object sender, RoutedEventArgs args) => SavePreference(() => MediaOptions.QqReadCurrentSongId = QqReadCurrentSongIdToggle.IsOn);
+    private void OnQqOnlineLyricsSearchChanged(object sender, RoutedEventArgs args) => SavePreference(() =>
+    {
+        MediaOptions.QqOnlineLyricsSearch = QqOnlineLyricsSearchToggle.IsOn;
+        QqCandidateSearchHost.IsEnabled = MediaOptions.QqOnlineLyricsSearch;
+    });
+
+    private void OnQqCandidateSelectionChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (QqUseCandidateOnce is null || QqRememberCandidate is null) return;
+        QqUseCandidateOnce.IsEnabled = QqRememberCandidate.IsEnabled = QqLyricsCandidateChoice.SelectedItem is QqLyricsCandidateItem;
+    }
+    private void OnQqSearchCandidates(object sender, RoutedEventArgs args)
+    {
+        try
+        {
+            QqLyricsAssociationNotice.Message = application.SearchQqLyricsCandidates(application.NowPlaying.TrackIdentity);
+            QqLyricsAssociationNotice.Severity = InfoBarSeverity.Informational;
+        }
+        catch (Exception ex)
+        { QqLyricsAssociationNotice.Message = ex.Message; QqLyricsAssociationNotice.Severity = InfoBarSeverity.Error; }
+        QqLyricsAssociationNotice.IsOpen = true;
+    }
+    private async void OnQqUseCandidateOnce(object sender, RoutedEventArgs args) => await UseQqCandidateAsync(false);
+    private async void OnQqRememberCandidate(object sender, RoutedEventArgs args) => await UseQqCandidateAsync(true);
+    private async Task UseQqCandidateAsync(bool remember)
+    {
+        if (QqLyricsCandidateChoice.SelectedItem is not QqLyricsCandidateItem candidate) return;
+        QqCandidatePanel.IsEnabled = QqLyricsAssociationActions.IsEnabled = false;
+        try
+        {
+            QqLyricsAssociationNotice.Message = await application.SelectQqLyricsCandidateAsync(candidate, remember);
+            QqLyricsAssociationNotice.Severity = InfoBarSeverity.Success;
+        }
+        catch (Exception ex)
+        {
+            QqLyricsAssociationNotice.Message = ex is OperationCanceledException ? "候选确认已取消或超时，请重试。" : ex.Message;
+            QqLyricsAssociationNotice.Severity = InfoBarSeverity.Error;
+        }
+        finally
+        {
+            QqCandidatePanel.IsEnabled = QqLyricsAssociationActions.IsEnabled = MediaOptions.Enabled && MediaOptions.QqLyricsEnabled;
+            QqLyricsAssociationNotice.IsOpen = true;
+        }
+    }
 
     private async void OnQqAssociateSong(object sender, RoutedEventArgs args)
     {

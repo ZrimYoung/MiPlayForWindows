@@ -3,6 +3,7 @@ using System.Windows.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using MiPlay.Windows.ViewModels;
+using MiPlay.Windows.Media.Lyrics;
 using global::Windows.Storage.Streams;
 
 namespace MiPlay.Windows.Media;
@@ -12,7 +13,23 @@ internal sealed record MediaPresentation(MediaTrack? Track = null, string Source
     bool Playing = false, bool Previous = false, bool PlayPause = false, bool Next = false, bool Seek = false,
     byte[]? Artwork = null, string ArtworkSummary = "当前没有封面", string Status = "正在读取系统媒体信息…", bool Busy = false,
     string CommandToken = "", string ArtworkSourceStatus = "", string Lyrics = "", string LyricsStatus = "",
-    string LyricsSource = "", string LyricsConfidence = "");
+    string LyricsSource = "", string LyricsConfidence = "", IReadOnlyList<QqLyricsCandidate>? LyricsCandidates = null,
+    string LyricsIdentityStatus = "");
+
+public sealed class QqLyricsCandidateItem
+{
+    internal QqLyricsCandidateItem(QqLyricsCandidate candidate, string commandToken)
+    {
+        SongId = candidate.Song.SongId;
+        CommandToken = commandToken;
+        var song = candidate.Song;
+        var time = TimeSpan.FromSeconds(song.DurationSeconds);
+        DisplayText = $"{song.Title} · {song.Artist}\n{song.Album} · {(int)time.TotalMinutes}:{time.Seconds:00} · 匹配分 {candidate.Score}/100\n{candidate.MatchSummary}";
+    }
+    public string SongId { get; }
+    internal string CommandToken { get; }
+    public string DisplayText { get; }
+}
 
 /// <summary>UI state shared by the main window and tray; playback state always comes from Windows.</summary>
 public sealed class NowPlayingViewModel : ObservableModel
@@ -25,6 +42,9 @@ public sealed class NowPlayingViewModel : ObservableModel
     private CancellationTokenSource? artworkLoad;
     private ImageSource? artwork;
     private long imageRevision;
+    private IReadOnlyList<QqLyricsCandidate>? lyricCandidatesSource;
+    private string lyricCandidatesToken = "";
+    private IReadOnlyList<QqLyricsCandidateItem> qqLyricsCandidates = [];
     public NowPlayingViewModel()
     {
         previous = new(() => _ = ExecuteAsync(MediaAction.Previous), () => CanPrevious);
@@ -53,6 +73,8 @@ public sealed class NowPlayingViewModel : ObservableModel
     public string LyricsStatus => state.LyricsStatus;
     public string LyricsSource => state.LyricsSource;
     public string LyricsConfidence => state.LyricsConfidence;
+    public string LyricsIdentityStatus => state.LyricsIdentityStatus;
+    public IReadOnlyList<QqLyricsCandidateItem> QqLyricsCandidates => qqLyricsCandidates;
     public bool HasLyricsStatus => state.LyricsStatus.Length != 0;
     public bool HasLyrics => state.Lyrics.Length != 0;
     public bool CanAssociateQqLyrics => state.Track?.SourceId.Equals("QQMusic.exe", StringComparison.OrdinalIgnoreCase) == true;
@@ -76,8 +98,17 @@ public sealed class NowPlayingViewModel : ObservableModel
             nameof(HasMedia), nameof(IsPlaying), nameof(PlayPauseLabel), nameof(PlayPauseGlyph), nameof(PositionSeconds), nameof(DurationSeconds),
             nameof(PositionLabel), nameof(DurationLabel), nameof(Status), nameof(ArtworkSummary), nameof(ArtworkSourceStatus),
             nameof(LyricsStatus), nameof(LyricsSource), nameof(LyricsConfidence), nameof(HasLyricsStatus), nameof(HasLyrics), nameof(CanAssociateQqLyrics),
+            nameof(LyricsIdentityStatus),
             nameof(CanPrevious), nameof(CanPlayPause), nameof(CanNext), nameof(CanSeek) }) Notify(property);
         previous.Refresh(); playPause.Refresh(); next.Refresh();
+        // Keep a selected candidate stable during ordinary one-second progress updates.
+        if (!ReferenceEquals(lyricCandidatesSource, value.LyricsCandidates) || lyricCandidatesToken != TrackIdentity)
+        {
+            lyricCandidatesSource = value.LyricsCandidates;
+            lyricCandidatesToken = TrackIdentity;
+            qqLyricsCandidates = value.LyricsCandidates?.Select(candidate => new QqLyricsCandidateItem(candidate, TrackIdentity)).ToArray() ?? [];
+            Notify(nameof(QqLyricsCandidates));
+        }
         if (ReferenceEquals(encodedArtworkBytes, value.Artwork)) return;
         encodedArtworkBytes = value.Artwork;
         artworkLoad?.Cancel();

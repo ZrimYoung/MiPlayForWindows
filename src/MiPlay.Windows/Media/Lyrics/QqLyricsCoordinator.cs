@@ -13,7 +13,7 @@ internal sealed class QqLyricsCoordinator(IQqLyricsResolver resolver, Action cha
     private QqLyricsSnapshot snapshot = new();
     private CancellationTokenSource? active;
     private Task? worker;
-    private bool running, pending, disposed;
+    private bool running, pending, disposed, correctionSearch;
     private long generation;
     private DateTimeOffset retryAfter;
 
@@ -33,16 +33,22 @@ internal sealed class QqLyricsCoordinator(IQqLyricsResolver resolver, Action cha
                 var next = new RequestKey(track, options);
                 if (key != next)
                 {
+                    // A correction search only refreshes candidate choices. Keep the currently
+                    // playing body while it runs; other option changes still revoke immediately.
+                    correctionSearch = snapshot.HasLyrics && key is { } previous && previous.Track == next.Track &&
+                        previous.Options.CandidateSearchRevision != next.Options.CandidateSearchRevision &&
+                        previous.Options with { CandidateSearchRevision = 0 } == next.Options with { CandidateSearchRevision = 0 };
                     generation++;
                     key = next;
                     pending = true;
                     retryAfter = DateTimeOffset.MinValue;
-                    snapshot = new(Status: "正在读取 QQ 歌词…", Pending: true);
+                    snapshot = correctionSearch ? snapshot with { Pending = true } : new(Status: "正在读取 QQ 歌词…", Pending: true);
                     cancel = active;
                 }
                 else if (!pending && active is null && now() >= retryAfter)
                 {
                     pending = true;
+                    correctionSearch = false;
                     snapshot = snapshot with { Status = snapshot.HasLyrics ? "正在复核 QQ 歌词…" : "正在重试 QQ 歌词…", Pending = true };
                 }
                 if (pending && !running) { running = true; worker = Task.Run(PumpAsync); }
@@ -65,6 +71,7 @@ internal sealed class QqLyricsCoordinator(IQqLyricsResolver resolver, Action cha
         generation++;
         key = null;
         pending = false;
+        correctionSearch = false;
         snapshot = new(Status: status);
         retryAfter = DateTimeOffset.MinValue;
         return active;
@@ -77,19 +84,27 @@ internal sealed class QqLyricsCoordinator(IQqLyricsResolver resolver, Action cha
             RequestKey request;
             long revision;
             CancellationTokenSource cancellation;
+            bool candidatesOnly;
             lock (gate)
             {
                 if (disposed || !pending || key is null) { running = false; return; }
                 request = key;
                 revision = generation;
                 pending = false;
+                candidatesOnly = correctionSearch;
+                correctionSearch = false;
                 active = cancellation = new();
             }
             QqLyricsSnapshot response;
             try
             {
                 response = await resolver.ResolveAsync(request.Track, request.Options, cancellation.Token).ConfigureAwait(false);
-                if (!Valid(response)) response = new(Status: "歌词校验未通过，未发送歌词");
+                // A positive native mismatch invalidates the request's track itself. Honor that
+                // signal before body/candidate validation and before correction-search retention.
+                if (response is { RevokeExisting: true })
+                    response = new(Status: "QQ 当前歌曲已变化，等待系统媒体信息更新", RevokeExisting: true,
+                        IdentityStatus: response.IdentityStatus is { Length: <= 512 } text ? text : "本机播放状态与系统媒体信息不一致");
+                else if (!Valid(response)) response = new(Status: "歌词校验未通过，未发送歌词");
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { response = new(); }
             catch (Exception error) when (error is InvalidDataException or FormatException or OverflowException or RegexMatchTimeoutException)
@@ -104,10 +119,15 @@ internal sealed class QqLyricsCoordinator(IQqLyricsResolver resolver, Action cha
                 active = null;
                 if (!disposed && !cancellation.IsCancellationRequested && generation == revision && key == request)
                 {
-                    if (!response.HasLyrics && response.RetainExistingOnMiss && snapshot.HasLyrics)
-                        snapshot = snapshot with { Status = response.Status + "；保留当前已验证歌词", Pending = false };
+                    if (response.RevokeExisting)
+                        snapshot = response with { Pending = false, RetainExistingOnMiss = false };
+                    else if (candidatesOnly && snapshot.HasLyrics)
+                        snapshot = snapshot with { Candidates = response.Candidates ?? [], IdentityStatus = response.IdentityStatus, Pending = false };
+                    else if (!response.HasLyrics && response.RetainExistingOnMiss && snapshot.HasLyrics)
+                        snapshot = snapshot with { Status = response.Status + "；保留当前已验证歌词", Candidates = response.Candidates ?? snapshot.Candidates,
+                            IdentityStatus = response.IdentityStatus, Pending = false };
                     else snapshot = response with { Pending = false };
-                    retryAfter = now().AddSeconds(response.HasLyrics ? 30 : 3);
+                    retryAfter = now().AddSeconds(candidatesOnly && snapshot.HasLyrics || response.HasLyrics ? 30 : 3);
                     notify = true;
                 }
             }
@@ -122,7 +142,15 @@ internal sealed class QqLyricsCoordinator(IQqLyricsResolver resolver, Action cha
 
     private static bool Valid(QqLyricsSnapshot result) => result is not null && result.Lrc is not null &&
         result.Status is not null && result.Status.Length <= 512 && result.Lrc.IndexOf('\0') < 0 &&
-        Encoding.UTF8.GetByteCount(result.Lrc) <= 16 * 1024 && (!result.HasLyrics || result.LineCount > 0);
+        Encoding.UTF8.GetByteCount(result.Lrc) <= 16 * 1024 && (!result.HasLyrics || result.LineCount > 0) &&
+        result.IdentityStatus is not null && result.IdentityStatus.Length <= 512 &&
+        (result.Candidates is null || result.Candidates.Count <= 8 && result.Candidates.All(ValidCandidate));
+    private static bool ValidCandidate(QqLyricsCandidate candidate) => candidate is not null && candidate.Song is { } song &&
+        candidate.Score is >= 0 and <= 100 && candidate.MatchSummary is not null && candidate.MatchSummary.Length <= 512 &&
+        song.SongId is { Length: > 0 and <= 12 } && song.SongId[0] is >= '1' and <= '9' && song.SongId.All(char.IsAsciiDigit) &&
+        song.SongMid is { Length: 14 } && song.SongMid.All(char.IsAsciiLetterOrDigit) &&
+        double.IsFinite(song.DurationSeconds) && song.DurationSeconds is > 0 and <= 86400 &&
+        new[] { song.Title, song.Artist, song.Album }.All(value => value is not null && value.Length <= 1024);
     private static void Cancel(CancellationTokenSource? cancellation)
     { try { cancellation?.Cancel(); } catch (Exception error) when (error is ObjectDisposedException or AggregateException) { } }
 

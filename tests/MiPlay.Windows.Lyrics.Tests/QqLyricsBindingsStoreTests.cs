@@ -5,6 +5,25 @@ namespace MiPlay.Windows.Lyrics.Tests;
 public sealed class QqLyricsBindingsStoreTests
 {
     [Fact]
+    public void ExplicitCandidateCorrectionKeepsOnlyIdsAndDoesNotMasqueradeAsMetadataVerification()
+    {
+        WithDirectory(directory =>
+        {
+            var track = new QqLyricsTrack("QQMusic.exe", "private title", "private artist", "private compilation", 235, "1");
+            var selected = new QqVerifiedSong("123456", "001AbCd123EfGh", track.Title, track.Artist, "private original album", 238);
+            var store = new QqLyricsBindingsStore(directory);
+            store.ConfirmSelection(track, selected);
+            var reloaded = new QqLyricsBindingsStore(directory);
+            Assert.Null(reloaded.Find(track));
+            Assert.Equal(selected.SongId, reloaded.FindSelectedSongId(track));
+            Assert.Null(reloaded.FindSelectedSongId(track with { Title = "next recording" }));
+            Assert.DoesNotContain("private", File.ReadAllText(Path.Combine(directory, "windows-qq-lyrics-bindings.json")));
+            reloaded.Remove(track);
+            Assert.Null(new QqLyricsBindingsStore(directory).FindSelectedSongId(track));
+        });
+    }
+
+    [Fact]
     public void ConfirmedIdSurvivesRestartWithoutPersistingSongMetadataOrBodies()
     {
         WithDirectory(directory =>

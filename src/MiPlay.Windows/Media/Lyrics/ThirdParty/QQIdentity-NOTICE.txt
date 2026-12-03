@@ -1,0 +1,22 @@
+QQ native current-song identity compatibility reference
+
+The independently written bounded PE parser, external read-only reader and
+current-song structure decoder in QqNativeIdentity*.cs refer to these public
+QQMusic x86 structure offsets and instruction signatures:
+
+Project: Kxnrl/NetEase-Cloud-Music-DiscordRPC
+Reference revision: d3b77c679379aff1294cc83a285ad4f695376ad6
+https://github.com/Kxnrl/NetEase-Cloud-Music-DiscordRPC/blob/d3b77c679379aff1294cc83a285ad4f695376ad6/Vanessa/Players/Tencent.cs
+https://github.com/Kxnrl/NetEase-Cloud-Music-DiscordRPC/blob/d3b77c679379aff1294cc83a285ad4f695376ad6/Vanessa/Win32Api/Memory.cs
+License: MIT, copyright (c) 2018 Kyle; retained in QQIdentity-LICENSE.txt.
+
+Only public format constants/structure knowledge are used. This implementation
+adds bounded PE32 executable-section matching, operand and runtime-code checks,
+same-user/unique-process and module-path checks, process-birth/cache invalidation,
+bounded UTF-8 reads, repeated snapshots and independent media-metadata checks.
+It does not use the reference's process scanning/reader implementation as a
+runtime dependency and does not implement DLL side-loading, hooking or writes.
+
+QQMusic.dll and QQMusic are trademarks/software of their respective owners.
+This private layout is not a supported Tencent interface. Unknown layouts fail
+closed and require a separately verified compatibility change.

@@ -16,12 +16,28 @@ internal sealed record QqLyricsTrack(string SourceId, string Title, string Artis
 internal sealed record QqVerifiedSong(string SongId, string SongMid, string Title, string Artist,
     string Album, double DurationSeconds);
 
+internal sealed record QqLyricsCandidate(QqVerifiedSong Song, int Score, string MatchSummary, bool StrongMatch);
+
+internal sealed record QqCurrentSongIdentity(string SongId, string Title, string Artist, string Album,
+    double DurationSeconds, int ProcessId, long ProcessStartUtcTicks, string Source = "QQ 只读播放状态");
+
+internal sealed record QqIdentityReadResult(QqCurrentSongIdentity? Identity = null, string Status = "未读取 QQ 当前歌曲编号",
+    bool CurrentTrackMismatch = false);
+
+internal interface IQqCurrentSongIdentitySource
+{
+    Task<QqIdentityReadResult> ReadAsync(QqLyricsTrack track, CancellationToken cancellationToken);
+}
+
 internal sealed record QqLyricsLookupOptions(bool Enabled, bool AllowFuzzyMatch = false,
-    string? CacheDirectory = null, QqVerifiedSong? ConfirmedSong = null);
+    string? CacheDirectory = null, QqVerifiedSong? ConfirmedSong = null,
+    bool ReadCurrentSongId = false, bool SearchQqOnline = true, long CandidateSearchRevision = 0,
+    string? SelectedSongId = null);
 
 internal sealed record QqLyricsSnapshot(string Lrc = "", string Status = "QQ 音乐歌词未开启",
     int LineCount = 0, int WordCount = 0, string Source = "", string Confidence = "", bool Pending = false,
-    bool RetainExistingOnMiss = false)
+    bool RetainExistingOnMiss = false, IReadOnlyList<QqLyricsCandidate>? Candidates = null,
+    string IdentityStatus = "", bool RevokeExisting = false)
 {
     public bool HasLyrics => !string.IsNullOrEmpty(Lrc);
 }
