@@ -119,10 +119,7 @@ internal static class WindowsUiValidation
                 ((Button)window.QuickControl.RootElement.FindName("QuickApplyOutputsButton")).Visibility == Visibility.Collapsed,
                 "切回当前模式隐藏主窗和浮窗应用按钮，保留选择与现有播放");
             var pairOptions = Find<ToggleButton>(picker).Single(button => button.Name == "OutputOptions" && ReferenceEquals(button.DataContext, pair));
-            ((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)new Microsoft.UI.Xaml.Automation.Peers.ToggleButtonAutomationPeer(pairOptions)).Toggle();
-            await Until(() => pairOptions.IsChecked == true);
-            window.RootElement.UpdateLayout();
-            await Task.Delay(80);
+            await ValidateOutputMotionAsync(picker, pairOptions, window.RootElement, "主窗口");
             var volume = Find<Slider>(picker).Single(slider => slider.Name == "OutputVolume" && ReferenceEquals(slider.DataContext, pair));
             volume.Value = 41;
             await Until(() => initialSessions.All(session => session.ReceiverVolume == 41));
@@ -457,9 +454,7 @@ internal static class WindowsUiValidation
             var options = Find<ToggleButton>(picker).First(control => control.Name == "OutputOptions");
             var details = Find<FrameworkElement>(picker).Single(control => control.Name == "OutputDetails" &&
                 ReferenceEquals(control.DataContext, options.DataContext));
-            options.IsChecked = true;
-            quick.RootElement.UpdateLayout();
-            await Until(() => details.Visibility == Visibility.Visible && details.ActualWidth > 0);
+            await ValidateOutputMotionAsync(picker, options, quick.RootElement, "托盘浮窗");
             var delay = Find<DelayEditor>(details).Single();
             ValidateCompactOutput(options, delay, quick.RootElement, "托盘浮窗");
             Check(FitsWidth(options, quick.RootElement) && FitsWidth(delay, quick.RootElement) &&
@@ -523,6 +518,53 @@ internal static class WindowsUiValidation
 
     private static global::Windows.Foundation.Rect Bounds(FrameworkElement element, FrameworkElement root) =>
         element.TransformToVisual(root).TransformBounds(new(0, 0, element.ActualWidth, element.ActualHeight));
+
+    private static async Task ValidateOutputMotionAsync(UnifiedOutputsControl picker, ToggleButton options, FrameworkElement root, string surface)
+    {
+        var reveal = Find<OutputRevealPanel>(picker).Single(element => element.Name == "OutputReveal" &&
+            ReferenceEquals(element.DataContext, options.DataContext));
+        var next = Find<ToggleButton>(picker).First(button => button.Name == "OutputOptions" && !ReferenceEquals(button, options));
+        var peer = (Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)new Microsoft.UI.Xaml.Automation.Peers.ToggleButtonAutomationPeer(options);
+        var motionEnabled = new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        root.UpdateLayout();
+        var nextCollapsed = Bounds(next, root).Top;
+        var expanded = await TraceToggleAsync(true);
+        var expandedHeight = reveal.ActualHeight;
+        Check(reveal.Visibility == Visibility.Visible && expandedHeight > 32 && Bounds(next, root).Top > nextCollapsed + 32,
+            $"{surface}展开设备详情会推开下一行并完整显示控件");
+        var collapsed = await TraceToggleAsync(false);
+        Check(reveal.Visibility == Visibility.Collapsed && Math.Abs(Bounds(next, root).Top - nextCollapsed) < 1,
+            $"{surface}收起后释放详情占用的空间");
+        if (motionEnabled)
+        {
+            Check(expanded.Any(IsInMotion) && collapsed.Any(IsInMotion), $"{surface}展开和收起均经过中间高度");
+        }
+
+        peer.Toggle();
+        await Until(() => options.IsChecked == true);
+        peer.Toggle();
+        await Until(() => options.IsChecked == false);
+        await TraceToggleAsync(true);
+        Check(reveal.Visibility == Visibility.Visible && Math.Abs(reveal.ActualHeight - expandedHeight) < 1,
+            $"{surface}快速反向切换后，详情停在最终展开状态");
+
+        bool IsInMotion(double height) => height > 1 && height < expandedHeight - 1;
+
+        async Task<List<double>> TraceToggleAsync(bool expandedState)
+        {
+            var samples = new List<double>();
+            void RecordHeight(object? sender, object args) => samples.Add(reveal.ActualHeight);
+            root.LayoutUpdated += RecordHeight;
+            try
+            {
+                peer.Toggle();
+                await Until(() => options.IsChecked == expandedState && !reveal.IsAnimating);
+                root.UpdateLayout();
+                return samples;
+            }
+            finally { root.LayoutUpdated -= RecordHeight; }
+        }
+    }
 
     private static void ValidateCompactOutput(ToggleButton options, DelayEditor delay, FrameworkElement root, string surface)
     {

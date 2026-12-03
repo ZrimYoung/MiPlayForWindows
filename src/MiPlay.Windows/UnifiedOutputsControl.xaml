@@ -49,25 +49,26 @@
               <FontIcon Glyph="&#xE70D;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
             </ToggleButton>
           </Grid>
-          <StackPanel x:Name="OutputDetails" Margin="42,2,0,10" Spacing="4"
-                      Visibility="{Binding IsChecked, ElementName=OutputOptions, Converter={StaticResource VisibleWhenTrue}}">
-            <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
-                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                       Visibility="{Binding HasDetail, Converter={StaticResource VisibleWhenTrue}}" />
-            <Grid ColumnSpacing="8">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="48" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-              <TextBlock x:Name="OutputVolumeLabel" Text="音量" VerticalAlignment="Center" />
-              <Slider x:Name="OutputVolume" Grid.Column="1" VerticalAlignment="Center" Value="{Binding Volume, Mode=TwoWay}"
-                      IsEnabled="{Binding CanAdjust}" Minimum="0" Maximum="100" StepFrequency="1" AutomationProperties.Name="输出音量" />
-            </Grid>
-            <local:DelayEditor x:Name="OutputDelay" Header="延迟" Compact="True" Value="{Binding Delay, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}" />
-            <Grid ColumnSpacing="8" Visibility="{Binding IsCinemaMode, Converter={StaticResource VisibleWhenTrue}}">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-              <TextBlock Text="{Binding ChannelSummary}" TextWrapping="Wrap" VerticalAlignment="Center"
-                         Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-              <Button Grid.Column="1" Content="编辑声道" Command="{Binding EditChannelsCommand}" IsEnabled="{Binding CanEditChannels}" />
-            </Grid>
-          </StackPanel>
+          <local:OutputRevealPanel x:Name="OutputReveal">
+            <StackPanel x:Name="OutputDetails" Margin="42,2,0,10" Spacing="4">
+              <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                         Visibility="{Binding HasDetail, Converter={StaticResource VisibleWhenTrue}}" />
+              <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="48" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                <TextBlock x:Name="OutputVolumeLabel" Text="音量" VerticalAlignment="Center" />
+                <Slider x:Name="OutputVolume" Grid.Column="1" VerticalAlignment="Center" Value="{Binding Volume, Mode=TwoWay}"
+                        IsEnabled="{Binding CanAdjust}" Minimum="0" Maximum="100" StepFrequency="1" AutomationProperties.Name="输出音量" />
+              </Grid>
+              <local:DelayEditor x:Name="OutputDelay" Header="延迟" Compact="True" Value="{Binding Delay, Mode=TwoWay}" IsEnabled="{Binding CanAdjust}" />
+              <Grid ColumnSpacing="8" Visibility="{Binding IsCinemaMode, Converter={StaticResource VisibleWhenTrue}}">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding ChannelSummary}" TextWrapping="Wrap" VerticalAlignment="Center"
+                           Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Button Grid.Column="1" Content="编辑声道" Command="{Binding EditChannelsCommand}" IsEnabled="{Binding CanEditChannels}" />
+              </Grid>
+            </StackPanel>
+          </local:OutputRevealPanel>
         </StackPanel>
       </Border>
     </DataTemplate>
