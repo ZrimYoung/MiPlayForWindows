@@ -55,6 +55,9 @@ jobs:
       - name: Native media metadata and artwork tests
         if: runner.os == 'macOS'
         run: bash tests/test-mac-media.sh
+      - name: QQ lyric framing and timeline state (synthetic)
+        if: runner.os == 'macOS'
+        run: bash tests/test-qq-lyrics-state.sh
       - name: Package local test build
         run: python scripts/package-desktop.py ${{ matrix.platform }}
       - name: Native Mac service lifecycle without audio capture

@@ -1084,6 +1084,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                     maximumInterReceiverSendSkewMilliseconds = Math.Max(
                         maximumInterReceiverSendSkewMilliseconds,
                         synchronizedSend.SendCompletionSkewMilliseconds);
+                    if (!synchronizedSend.TimelineRebased)
+                        sharedSubscription.PublishLocalPlaybackReference(mediaMonotonicMicroseconds,
+                            packetizer.NextMediaPosition90Khz - MiPlayWfdAudioPacketizer.TimestampStep90Khz);
                     if (synchronizedSend.TimelineRebased)
                     {
                         // The shared output clock accounts for pre-write fixes

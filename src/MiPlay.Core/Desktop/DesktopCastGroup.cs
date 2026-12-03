@@ -7,7 +7,8 @@ namespace MiPlay.Desktop.Services;
 
 /// <summary>Owns the encoder across receiver retries, joins and departures.</summary>
 internal sealed class DesktopCastGroup(IDesktopAudioPlatform platform,
-    IAacEncoderFactory? encoderFactory = null, Func<bool>? prepareChannelRoutes = null) : IAsyncDisposable
+    IAacEncoderFactory? encoderFactory = null, Func<bool>? prepareChannelRoutes = null,
+    IDesktopLocalPlayback? localPlayback = null) : IAsyncDisposable
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly HashSet<Entry> entries = [];
@@ -28,6 +29,8 @@ internal sealed class DesktopCastGroup(IDesktopAudioPlatform platform,
                     encoderFactory: encoderFactory ?? new FfmpegAacEncoderFactory(
                         OperatingSystem.IsWindows() ? "aac_mf" : "aac"),
                     drainBeforeMediaReady: true, disposeWhenEmpty: false, audioBitRate: request.AudioBitRate, startupParticipantCount: 1).ConfigureAwait(false);
+                if (localPlayback is not null && request.Selection is CaptureSelection.InputDevice)
+                    group.LocalPlaybackReference = localPlayback.UpdateReference;
                 current = new(group, request.AudioBitRate);
                 entries.Add(current);
             }

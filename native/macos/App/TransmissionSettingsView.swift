@@ -122,7 +122,10 @@ struct TransmissionSettingsView: View {
                     switch pane {
                     case .appearance: AppearanceSettingsView()
                     case .source: AudioSourceSettings(engine: engine)
-                    case .casting: audioSection
+                    case .casting:
+                        audioSection
+                        loudnessSection
+                        LocalOutputSettings(engine: engine)
                     case .routing:
                         if engine.snapshot.speakers.contains(where: { $0.groupId?.isEmpty != false }) {
                             ChannelRoutingSettings(engine: engine)
@@ -167,6 +170,31 @@ struct TransmissionSettingsView: View {
                 Text("DLNA 可连接更多接收设备，采用单独的传输路径，不支持 MiPlay 同步和实时延迟调节。")
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Label("音频", systemImage: "waveform") }
+    }
+    @ViewBuilder private var loudnessSection: some View {
+        if let options = engine.snapshot.loudness {
+            Section("响度均衡") {
+                Toggle("统一每首歌的响度", isOn: Binding(get: { options.enabled }, set: {
+                    engine.send("loudness", value: ["enabled": $0, "targetLufs": options.targetLufs])
+                })).disabled(!engine.connected)
+                if options.enabled {
+                    LabeledContent("目标响度") {
+                        let targets = Array(-30 ... -10)
+                        SettingsChoice(labels: targets.map { "\($0) LUFS" }, values: targets.map(String.init),
+                            selection: Binding(get: { String(Int(options.targetLufs)) }, set: {
+                                if let target = Int($0) {
+                                    engine.send("loudness", value: ["enabled": true, "targetLufs": target])
+                                }
+                            }), enabled: engine.connected, accessibilityLabel: "目标响度").frame(width: 150)
+                    }
+                    if let status = engine.snapshot.loudnessStatus, let learned = status.learnedLufs {
+                        LabeledContent("当前歌曲", value: String(format: "已测 %.1f LUFS，增益 %+.1f dB", learned, status.gainDb))
+                    }
+                    Text("完整投放一首歌后记录响度，再次播放时使用固定增益。系统混音中也会包含其他应用的声音。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
     private var artworkSection: some View {
         Section {
@@ -287,6 +315,10 @@ private struct MediaPreferencesSection: View {
             Toggle("显示系统媒体信息", isOn: $media.enabled)
             Toggle("投送 Apple Music 歌词（实验）", isOn: $media.lyricsEnabled)
             if media.lyricsEnabled { Text(media.lyricsStatus).font(.caption).foregroundStyle(.secondary) }
+            Toggle("投送 QQ 实时逐句歌词（实验）", isOn: $media.qqLyricsEnabled)
+            Text("直接读取 QQ 自身正在播放的歌词句和时间，不联网搜索；无需保持 QQ 歌词页打开。")
+                .font(.caption).foregroundStyle(.secondary)
+            if media.qqLyricsEnabled { Text(media.qqLyricsStatus).font(.caption).foregroundStyle(.secondary) }
         } header: { Label("媒体信息", systemImage: "music.note") }
     }
 }
@@ -452,5 +484,89 @@ private struct ChannelRoutingSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Label("声道分配", systemImage: "hifispeaker.2") }
         }
+    }
+}
+
+private struct LocalOutputSettings: View {
+    @ObservedObject var engine: EngineClient
+    private var available: [DesktopAudioSourceItem] {
+        (engine.snapshot.outputDevices ?? []).filter { $0.physicalOutput == true }
+    }
+    private var outputs: [DesktopLocalOutput] { engine.snapshot.localOutputs ?? [] }
+    private var activeMode: Bool { engine.snapshot.audioSource?.mode == "input" && engine.snapshot.synchronizedPlayback }
+
+    var body: some View {
+        if engine.snapshot.localOutputs != nil {
+            Section("本机同步输出") {
+                Text("在「输入来源」选用 BlackHole，并开启多音箱同步投放。将播放器或系统的输出设为该 BlackHole 设备后，可在这里选择同时出声的本机扬声器。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if activeMode {
+                    ForEach(available) { device in
+                        let configured = outputs.first(where: { $0.deviceId == device.id })
+                        Toggle(device.displayName, isOn: Binding(get: { configured != nil }, set: { enabled in
+                            var updated = outputs.filter { $0.deviceId != device.id }
+                            if enabled { updated.append(.init(deviceId: device.id)) }
+                            submit(updated)
+                        })).disabled(!engine.connected || (configured == nil && outputs.count >= 4))
+                        if let configured {
+                            LocalDeviceControls(output: configured, name: device.displayName) { value in
+                                submit(outputs.map { $0.id == value.id ? value : $0 })
+                            }.disabled(!engine.connected)
+                        }
+                    }
+                    ForEach(outputs.filter { output in !available.contains(where: { $0.id == output.id }) }) { output in
+                        HStack {
+                            Text("已保存的输出已离线").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("移除") { submit(outputs.filter { $0.id != output.id }) }
+                                .disabled(!engine.connected)
+                        }
+                    }
+                    if available.isEmpty {
+                        Button("刷新本机设备") { engine.send("audioSources") }.disabled(!engine.connected)
+                    }
+                    if let status = engine.snapshot.localPlaybackStatus, !status.isEmpty {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func submit(_ outputs: [DesktopLocalOutput]) {
+        engine.send("localOutputs", value: outputs.map(\.commandValue))
+    }
+}
+
+private struct LocalDeviceControls: View {
+    let output: DesktopLocalOutput
+    let name: String
+    let submit: (DesktopLocalOutput) -> Void
+    @State private var volume = 0.0
+    @State private var dragging = false
+    var body: some View {
+        LabeledContent("音量") {
+            Slider(value: $volume, in: 0...100, step: 1, onEditingChanged: { editing in
+                dragging = editing
+                if !editing {
+                    var updated = output
+                    updated.volume = Int(volume.rounded())
+                    submit(updated)
+                }
+            }).controlSize(.small).accessibilityLabel("\(name)音量")
+            Text("\(Int(volume.rounded()))%").monospacedDigit().foregroundStyle(.secondary)
+                .frame(width: 37, alignment: .trailing)
+        }
+        .onAppear { volume = Double(output.volume) }
+        .onChange(of: output.volume) { _, value in
+            if !dragging { volume = Double(value) }
+        }
+        Stepper("延迟微调  \(output.delayMilliseconds) ms", value: Binding(get: {
+            output.delayMilliseconds
+        }, set: { value in
+            var updated = output
+            updated.delayMilliseconds = value
+            submit(updated)
+        }), in: -500...500, step: 10)
     }
 }

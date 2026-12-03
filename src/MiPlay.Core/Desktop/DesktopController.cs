@@ -16,7 +16,9 @@ public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool S
     IReadOnlyList<AudioSourceItem>? CandidateProcesses = null, bool DlnaEnabled = false,
     IReadOnlyList<AudioSourceItem>? InputDevices = null,
     int? MasterVolume = null, bool CanAdjustMasterVolume = false,
-    bool CanControlPlayback = false, bool PlaybackPaused = false, bool PlaybackControlBusy = false);
+    bool CanControlPlayback = false, bool PlaybackPaused = false, bool PlaybackControlBusy = false,
+    DesktopLoudnessOptions? Loudness = null, DesktopLoudnessStatus? LoudnessStatus = null,
+    IReadOnlyList<DesktopLocalOutput>? LocalOutputs = null, string? LocalPlaybackStatus = null);
 
 /// <summary>UI-independent multi-speaker commands, persistence and continuous discovery.</summary>
 public sealed class DesktopController : IAsyncDisposable
@@ -27,6 +29,8 @@ public sealed class DesktopController : IAsyncDisposable
     private readonly DesktopStore store;
     private readonly DesktopCastGroup group;
     private readonly MiPlayMediaState mediaState = new();
+    private readonly DesktopTrackLoudness? loudness;
+    private readonly IDesktopLocalPlayback? localPlayback;
     public void UpdateMedia(MiPlayMediaSnapshot? media) => mediaState.Update(media);
     private readonly Func<ICastSession>? sessionFactory;
     private readonly Func<string>? encoderPath;
@@ -57,13 +61,14 @@ public sealed class DesktopController : IAsyncDisposable
     public DesktopController(IDesktopAudioPlatform platform, ISpeakerDiscovery discovery, DesktopStore store,
         Func<ICastSession>? sessionFactory = null, Func<string>? encoderPath = null,
         TimeSpan? scanInterval = null, TimeSpan? offlineAfter = null, Func<DateTimeOffset>? now = null,
-        TimeSpan? retryDelay = null)
+        TimeSpan? retryDelay = null, bool supportsTrackLoudness = false, IDesktopLocalPlayback? localPlayback = null)
     {
+        this.localPlayback = localPlayback;
         this.platform = new(platform); this.discovery = discovery; this.store = store;
         if (discovery is SpeakerDiscovery networkDiscovery)
             networkDiscovery.CanReadIdentity = id => { lock (sync) return !entries.TryGetValue(id, out var e) ||
                 !e.Wanted || e.Status.State == DesktopCastState.WaitingForDevice; };
-        group = new(this.platform, prepareChannelRoutes: () => { lock (sync) return settings?.Speakers?.Values.Any(p => p.ChannelRoute != "Stereo" && string.IsNullOrEmpty(p.GroupId)) == true; });
+        group = new(this.platform, prepareChannelRoutes: () => { lock (sync) return settings?.Speakers?.Values.Any(p => p.ChannelRoute != "Stereo" && string.IsNullOrEmpty(p.GroupId)) == true; }, localPlayback: localPlayback);
         this.sessionFactory = sessionFactory;
         this.encoderPath = encoderPath;
         this.scanInterval = scanInterval ?? TimeSpan.FromSeconds(2);
@@ -74,6 +79,29 @@ public sealed class DesktopController : IAsyncDisposable
         if (!MiPlayAudioQuality.IsSupported(settings.AudioBitRate)) settings = settings with { AudioBitRate = 256_000 };
         settings = settings with { Speakers = settings.Speakers ?? new(), MuteLocalOutput = settings.MuteLocalOutput && platform.SupportsLocalMute && settings.AudioSource?.Mode != "input",
             AudioSource = settings.AudioSource is { Mode: "system" or "input" } saved ? saved : new() };
+        if (supportsTrackLoudness)
+            loudness = new(Path.Combine(store.DirectoryPath, "track-loudness.json"), settings.Loudness ?? new());
+        settings = settings with { LocalOutputs = NormalizeLocalOutputs(settings.LocalOutputs ?? []) };
+        localPlayback?.Configure(settings.LocalOutputs);
+        if (loudness is not null || localPlayback is not null)
+        {
+            this.platform.ProcessCapturedFrame = (frame, selection) =>
+            {
+                if (loudness?.Enabled == true) loudness.Process(frame, mediaState.Read(), selection switch
+                {
+                    CaptureSelection.Process process => "process:" + process.DisplayName,
+                    CaptureSelection.SystemMix system => "system:" + system.EndpointId,
+                    CaptureSelection.InputDevice input => "input:" + input.EndpointId,
+                    _ => "",
+                });
+                localPlayback?.Write(frame, selection);
+            };
+            this.platform.CaptureReleased = () =>
+            {
+                localPlayback?.EndCapture();
+                return loudness?.EndCapture() ?? Task.CompletedTask;
+            };
+        }
         if (discovery is SpeakerDiscovery allDiscovery) allDiscovery.DlnaEnabled = settings.DlnaEnabled;
         foreach (var (id, value) in settings.Speakers)
         {
@@ -105,7 +133,9 @@ public sealed class DesktopController : IAsyncDisposable
                     settings.SynchronizedPlayback, settings.AudioBitRate, settings.AudioSource, outputDevices, candidateProcesses, settings.DlnaEnabled, inputDevices,
                     volumeTargets.Length == 0 ? null : volumeTargets.Max(t => t.Volume), volumeTargets.Length > 0,
                     playbackTargets.Length > 0 && !HasStartingMiPlayLocked(),
-                    playbackTargets.Length > 0 && playbackTargets.All(e => e.Service.ReceiverPaused), playbackControlBusy);
+                    playbackTargets.Length > 0 && playbackTargets.All(e => e.Service.ReceiverPaused), playbackControlBusy,
+                    loudness is null ? null : (settings.Loudness ?? new DesktopLoudnessOptions()).Validated(), loudness?.Status,
+                    localPlayback is null ? null : settings.LocalOutputs, localPlayback?.Status);
             }
         }
     }
@@ -368,6 +398,7 @@ public sealed class DesktopController : IAsyncDisposable
                 playbackControlBusy = true;
                 foreach (var target in targets) target.Service.RequestPlaybackPause(paused);
             }
+            localPlayback?.EndCapture();
             Publish();
             var identities = new HashSet<object>(ReferenceEqualityComparer.Instance);
             var controls = targets.Where(e => identities.Add(e.Service.PlaybackControlIdentity!)).ToArray();
@@ -540,6 +571,45 @@ public sealed class DesktopController : IAsyncDisposable
         }
         finally { lock (sync) modeChanging = false; configurationGate.Release(); Publish(); }
     }
+    public void SetLocalOutputs(DesktopLocalOutput[] devices)
+    {
+        if (localPlayback is null) throw new NotSupportedException("此平台未启用本机同步输出。");
+        if (devices.Length > 4) throw new ArgumentException("最多可选择 4 个本机输出。");
+        var normalized = NormalizeLocalOutputs(devices);
+        if (normalized.Length != devices.Length) throw new ArgumentException("本机输出设备设置无效。");
+        lock (sync)
+        {
+            foreach (var device in normalized)
+                if (!outputDevices.Any(output => output.Id == device.DeviceId && output.PhysicalOutput) &&
+                    settings.LocalOutputs?.Any(existing => existing.DeviceId == device.DeviceId) != true)
+                    throw new ArgumentException("请选择实际的本机音频输出设备。");
+            settings = settings with { LocalOutputs = normalized };
+            SaveSettings();
+            localPlayback.Configure(normalized);
+        }
+        Publish();
+    }
+
+    private static DesktopLocalOutput[] NormalizeLocalOutputs(DesktopLocalOutput[] devices) =>
+        devices.Where(device => device?.DeviceId is { Length: > 0 and <= 1024 })
+            .DistinctBy(device => device.DeviceId).Take(4)
+            .Select(device => device with { Volume = Math.Clamp(device.Volume, 0, 100),
+                DelayMilliseconds = Math.Clamp(device.DelayMilliseconds, -500, 500) }).ToArray();
+
+    public void SetLoudness(DesktopLoudnessOptions options)
+    {
+        if (loudness is null) throw new NotSupportedException("此平台未启用逐曲响度均衡。");
+        options = options.Validated();
+        lock (sync)
+        {
+            if (settings.Loudness == options) return;
+            settings = settings with { Loudness = options };
+            SaveSettings();
+            loudness.SetOptions(options);
+        }
+        Publish();
+    }
+
     public async Task SetDlnaEnabledAsync(bool enabled)
     {
         await configurationGate.WaitAsync(lifetime.Token).ConfigureAwait(false);

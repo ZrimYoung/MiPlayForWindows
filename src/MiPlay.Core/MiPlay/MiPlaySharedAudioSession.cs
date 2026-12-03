@@ -77,6 +77,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         Capture = capture;
     }
 
+    internal Action<ulong, ulong>? LocalPlaybackReference { get; set; }
+
     private PcmFrameBuffer SourceBuffer { get; }
     internal SwitchableAudioCaptureSource Capture { get; }
     internal bool IsAvailable { get { lock (gate) return disposed == 0 && startupFailure is null; } }
@@ -893,6 +895,13 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
                 MiPlayWfdMediaClock.ConvertStopwatchTicksToMicroseconds(
                     Stopwatch.GetTimestamp(), Stopwatch.Frequency),
                 allowForwardGap: state.IsLateJoin && joiningLive);
+        }
+
+        internal void PublishLocalPlaybackReference(ulong sourceUs, ulong writtenPts90Khz)
+        {
+            if (owner.LocalPlaybackReference is not { } publish) return;
+            var groupOffsetUs = owner.timeOffsetState.GetCurrent();
+            publish(sourceUs, groupOffsetUs + (ulong)((UInt128)writtenPts90Khz * 100 / 9));
         }
 
         internal uint RecoverOutputAfterSend(long completedAccessUnitIndex, ulong completedMicroseconds) =>

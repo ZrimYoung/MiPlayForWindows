@@ -51,6 +51,7 @@ struct DesktopAudioSourceItem: Codable, Identifiable, Equatable {
     var channels: Int? = nil
     var sampleRate: Double? = nil
     var virtualDevice: Bool? = nil
+    var physicalOutput: Bool? = nil
     var inputLabel: String { channels.map { "\(displayName) · \($0) 声道" } ?? displayName }
 }
 struct AudioCaptureFormat: Codable {

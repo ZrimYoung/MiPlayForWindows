@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     let engine: EngineClient
@@ -209,6 +210,11 @@ if CommandLine.arguments.contains("--media-check") {
         }
     }
     let highResolutionCheck = CommandLine.arguments.contains("--high-resolution-artwork-check")
+    let qqLyricsCheck = CommandLine.arguments.contains("--qq-lyrics-check")
+    if qqLyricsCheck {
+        UserDefaults.standard.setVolatileDomain(["readQQMusicLyrics": true, "readAppleMusicLyrics": false,
+            "showSystemMedia": true], forName: UserDefaults.argumentDomain)
+    }
     if highResolutionCheck {
         var options = ArtworkOptions(); options.maxDimension = 2048; options.maxBytes = 256 * 1024; options.format = .webp
         if let index = CommandLine.arguments.firstIndex(of: "--artwork-byte-limit"), CommandLine.arguments.count > index + 1,
@@ -217,15 +223,26 @@ if CommandLine.arguments.contains("--media-check") {
             "readAppleMusicLyrics": false, ArtworkOptions.preferenceKey: options.dictionary], forName: UserDefaults.argumentDomain)
     }
     let monitor = NowPlayingMonitor()
+    var qqLyricUpdates = 0, qqMaximumBytes = 0
+    let qqObservation = qqLyricsCheck ? monitor.$item.sink { item in
+        if item?.bundleIdentifier == "com.tencent.QQMusicMac", let lyrics = item?.lyrics, !lyrics.isEmpty {
+            qqLyricUpdates += 1; qqMaximumBytes = max(qqMaximumBytes, lyrics.utf8.count)
+        }
+    } : nil
     monitor.start()
-    RunLoop.main.run(until: Date().addingTimeInterval(highResolutionCheck ? 25 : 7))
+    RunLoop.main.run(until: Date().addingTimeInterval(highResolutionCheck ? 25 : (qqLyricsCheck ? 20 : 7)))
     if highResolutionCheck { print("Direct cover: \(monitor.highResolutionArtworkStatus)") }
+    if qqLyricsCheck {
+        let lyrics = monitor.item?.lyrics ?? ""
+        print("QQ lyrics: sourceQQ=\(monitor.item?.bundleIdentifier == "com.tencent.QQMusicMac"); bytes=\(lyrics.utf8.count); timedLines=\(lyrics.split(separator: "\n").count); updates=\(qqLyricUpdates); maximumBytes=\(qqMaximumBytes); status=\(monitor.qqLyricsStatus)")
+    }
     print("Media query: \(monitor.availability); title=\(monitor.item != nil); artwork=\(monitor.item?.artwork != nil); album=\(monitor.item?.album.isEmpty == false); duration=\(monitor.item?.duration != nil); position=\(monitor.item?.elapsed != nil)")
     if let data = Data(base64Encoded: monitor.item?.artworkBase64 ?? ""),
        let bitmap = NSBitmapImageRep(data: data) {
         print("Forwarded cover: \(bitmap.pixelsWide)x\(bitmap.pixelsHigh) pixels; \(data.count) image bytes; \(monitor.item?.artworkSummary ?? "")")
     }
     monitor.stop()
+    qqObservation?.cancel()
     RunLoop.main.run(until: Date().addingTimeInterval(1.2))
     exit(0)
 }

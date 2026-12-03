@@ -74,6 +74,23 @@ struct DesktopDiagnostic: Codable {
         }
     }
 }
+struct DesktopLoudnessOptions: Codable {
+    var enabled: Bool
+    var targetLufs: Double
+}
+struct DesktopLoudnessStatus: Codable {
+    var gainDb: Double
+    var learnedLufs: Double?
+}
+struct DesktopLocalOutput: Codable, Identifiable, Equatable {
+    var deviceId: String
+    var volume = 70
+    var delayMilliseconds = 0
+    var id: String { deviceId }
+    var commandValue: [String: Any] {
+        ["deviceId": deviceId, "volume": volume, "delayMilliseconds": delayMilliseconds]
+    }
+}
 struct DesktopSnapshot: Codable {
     var revision: Int64 = 0
     var speakers: [SpeakerCard] = []
@@ -93,6 +110,10 @@ struct DesktopSnapshot: Codable {
     var canControlPlayback: Bool? = nil
     var playbackPaused: Bool? = nil
     var playbackControlBusy: Bool? = nil
+    var localOutputs: [DesktopLocalOutput]? = nil
+    var localPlaybackStatus: String? = nil
+    var loudness: DesktopLoudnessOptions? = nil
+    var loudnessStatus: DesktopLoudnessStatus? = nil
     var captureDescription: String {
         guard let source = audioSource else { return "此 Mac 正在播放的所有声音" }
         if source.mode == "input" {

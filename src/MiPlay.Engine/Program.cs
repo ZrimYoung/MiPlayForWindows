@@ -18,8 +18,9 @@ void Send(object value)
     }
 }
 using var platform = new MacAudioPlatform();
+await using var localPlayback = new MacLocalPlayback();
 await using var controller = new DesktopController(platform, new SpeakerDiscovery(),
-    new DesktopStore(Environment.GetEnvironmentVariable("MIPLAY_PROFILE_DIRECTORY")));
+    new DesktopStore(Environment.GetEnvironmentVariable("MIPLAY_PROFILE_DIRECTORY")), supportsTrackLoudness: true, localPlayback: localPlayback);
 controller.Changed += (_, snapshot) => Send(new { @event = "snapshot", snapshot });
 Send(new { @event = "snapshot", snapshot = controller.Snapshot });
 controller.StartDiscovery();
@@ -51,6 +52,8 @@ async Task HandleAsync(string line)
             case "audioSources": await controller.RefreshAudioSourcesAsync(); break;
             case "channelRoute": await controller.SetChannelRouteAsync(Id(), root.GetProperty("value").GetString() ?? ""); break;
             case "dlnaEnabled": await controller.SetDlnaEnabledAsync(root.GetProperty("value").GetBoolean()); break;
+            case "localOutputs": controller.SetLocalOutputs(root.GetProperty("value").Deserialize<DesktopLocalOutput[]>(json) ?? throw new ArgumentException("缺少本机输出设置。")); break;
+            case "loudness": controller.SetLoudness(root.GetProperty("value").Deserialize<DesktopLoudnessOptions>(json) ?? throw new ArgumentException("缺少响度设置。")); break;
             case "media": controller.UpdateMedia(root.GetProperty("value").Deserialize<MiPlayMediaSnapshot>(json)); break;
             case "scan": await controller.RefreshAsync(); break;
             case "stopAll": await controller.StopAllAsync(); break;

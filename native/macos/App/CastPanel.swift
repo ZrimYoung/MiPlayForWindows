@@ -19,9 +19,10 @@ struct CastPanel: View {
     @ObservedObject private var media: NowPlayingMonitor
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showsHistory = false
     init(engine: EngineClient) { self.engine = engine; self.media = engine.media }
     private var selectedCount: Int { engine.snapshot.speakers.filter(\.selected).count }
-    private var speakerSections: [SpeakerSection] { SpeakerSection.group(engine.snapshot.speakers) }
+    private var speakerSections: SpeakerSections { SpeakerSections(engine.snapshot.speakers) }
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             header
@@ -42,11 +43,16 @@ struct CastPanel: View {
                 CastRouteControls(engine: engine)
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        if engine.snapshot.speakers.isEmpty { emptyState }
-                        ForEach(speakerSections) { section in
-                            if let groupId = section.cards.first?.groupId, !groupId.isEmpty {
-                                StereoGroupRow(cards: section.cards, groupId: groupId, engine: engine)
-                            } else if let card = section.cards.first { SpeakerRow(card: card, engine: engine) }
+                        if speakerSections.available.isEmpty { emptyState }
+                        ForEach(speakerSections.available) { section in
+                            speakerRow(section)
+                        }
+                        if !speakerSections.history.isEmpty {
+                            SpeakerHistory(isExpanded: $showsHistory, count: speakerSections.history.count) {
+                                ForEach(speakerSections.history) { section in
+                                    speakerRow(section)
+                                }
+                            }
                         }
                     }.padding(2)
                 }.scrollIndicators(.hidden)
@@ -66,6 +72,15 @@ struct CastPanel: View {
         .frame(minWidth: 420, maxWidth: .infinity, minHeight: 610, maxHeight: .infinity)
         .background(PlaybackBackground(media: engine.media)).tint(accent)
         .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: selectedCount)
+    }
+    @ViewBuilder private func speakerRow(_ section: SpeakerSection) -> some View {
+        if let card = section.cards.first {
+            if card.groupId?.isEmpty == false {
+                CompactSpeakerRow(cards: section.cards, engine: engine, showsDelay: true)
+            } else {
+                SpeakerRow(card: card, engine: engine)
+            }
+        }
     }
     private var header: some View {
         HStack(alignment: .center, spacing: 10) {
@@ -89,7 +104,7 @@ struct CastPanel: View {
                 .font(.system(size: 18, weight: .regular)).foregroundStyle(.secondary).frame(width: 26)
             VStack(alignment: .leading, spacing: 4) {
                 Text(engine.snapshot.audioSource?.mode == "input" ? "驱动模式" : "本机同时出声").font(.system(size: 12, weight: .medium))
-                Text(engine.snapshot.audioSource?.mode == "input" ? "本机播放由系统音频路由决定" : engine.snapshot.muteLocalOutput ? "仅音箱播放 · 停止后恢复本机" : "关闭可尝试静音本机，仅在音箱播放")
+                Text(engine.snapshot.audioSource?.mode == "input" ? driverPlaybackStatus : engine.snapshot.muteLocalOutput ? "仅音箱播放 · 停止后恢复本机" : "关闭可尝试静音本机，仅在音箱播放")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
@@ -102,6 +117,13 @@ struct CastPanel: View {
         }.padding(.horizontal, 15).padding(.vertical, 13)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 15))
             .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.04), lineWidth: 0.5))
+    }
+    private var driverPlaybackStatus: String {
+        if engine.snapshot.localOutputs?.isEmpty == false && engine.snapshot.synchronizedPlayback {
+            let status = engine.snapshot.localPlaybackStatus ?? ""
+            return status.isEmpty ? "本机输出将在投放时跟随音箱组" : status
+        }
+        return "本机播放由系统音频路由决定"
     }
     private var emptyState: some View {
         VStack(spacing: 12) {
@@ -138,19 +160,45 @@ struct SpeakerSection: Identifiable {
     }
 }
 
-private struct StereoGroupRow: View {
-    let cards: [SpeakerCard]
-    let groupId: String
-    @ObservedObject var engine: EngineClient
-    var body: some View { CompactSpeakerRow(cards: cards, engine: engine, showsDelay: true) }
+struct SpeakerSections {
+    private(set) var available: [SpeakerSection] = []
+    private(set) var history: [SpeakerSection] = []
+
+    init(_ cards: [SpeakerCard]) {
+        for section in SpeakerSection.group(cards) {
+            if section.cards.contains(where: { $0.online || $0.selected }) {
+                available.append(section)
+            } else {
+                history.append(section)
+            }
+        }
+    }
+}
+
+struct SpeakerHistory<Rows: View>: View {
+    @Binding var isExpanded: Bool
+    let count: Int
+    @ViewBuilder let rows: () -> Rows
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(spacing: 6, content: rows).padding(.top, 6)
+        } label: {
+            HStack(spacing: 6) {
+                Label("历史设备", systemImage: "clock")
+                    .font(.system(size: 11, weight: .medium))
+                Text("\(count)").font(.caption).monospacedDigit()
+            }
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8).padding(.vertical, 7)
+    }
 }
 
 private struct SpeakerRow: View {
     let card: SpeakerCard
     @ObservedObject var engine: EngineClient
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expanded = false
     @State private var volume = 30.0
     @State private var draggingVolume = false
     @State private var hovering = false
@@ -209,25 +257,8 @@ private struct SpeakerRow: View {
                     Text(card.volume == nil && !draggingVolume ? "—" : "\(Int(volume))%")
                         .font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
                 }
-                if card.isDlna {
-                    Text("DLNA 不支持 MiPlay 同步或实时延迟调节")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                } else {
-                HStack {
-                    Image(systemName: "timer").font(.system(size: 10))
-                    Text("播放延迟").font(.system(size: 10))
-                    Spacer()
-                    Button {
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) { expanded.toggle() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("\(card.delayMilliseconds) ms").monospacedDigit()
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .semibold))
-                        }.font(.system(size: 10, weight: .medium)).padding(.horizontal, 9).padding(.vertical, 5)
-                            .background(.primary.opacity(0.045), in: Capsule())
-                    }.buttonStyle(.plain).help("调节这台音箱的延迟")
-                }.foregroundStyle(.secondary)
-                if expanded { delayControls.transition(.opacity.combined(with: .move(edge: .top))) }
+                if !card.isDlna {
+                    RouteDelay(cards: [card], engine: engine)
                 }
             }
         }
@@ -238,11 +269,10 @@ private struct SpeakerRow: View {
         .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(card.selected ? accent.opacity(scheme == .dark ? 0.27 : 0.19) : .primary.opacity(0.055), lineWidth: 0.75))
         .shadow(color: .black.opacity(card.selected ? (scheme == .dark ? 0.12 : 0.035) : 0), radius: 10, x: 0, y: 4)
         .onHover { hovering = $0 }
-        .onAppear { volume = Double(card.volume ?? 30); expanded = engine.preview && CommandLine.arguments.contains("--expanded") && card.id == "art" }
+        .onAppear { volume = Double(card.volume ?? 30) }
         .onChange(of: card.volume) { _, value in if !draggingVolume, let value { volume = Double(value) } }
 
     }
-    private var delayControls: some View { RouteDelay(cards: [card], engine: engine) }
 
 }
 

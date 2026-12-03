@@ -17,6 +17,7 @@
 #include <libproc.h>
 #include <unistd.h>
 #include "MiPlayAudio.h"
+#include "MiPlayLocalOutput.h"
 #include "MiPlayPcmAdapter.h"
 
 namespace {
@@ -509,7 +510,8 @@ int mp_outputs_json(char *json, int capacity) {
             if (ObjectList(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput).empty()) continue;
             NSString *uid = StringProperty(device, kAudioDevicePropertyDeviceUID);
             NSString *name = StringProperty(device, kAudioObjectPropertyName);
-            if (uid.length) [result addObject:@{@"id": uid, @"name": name.length ? name : uid}];
+            if (uid.length) [result addObject:@{@"id": uid, @"name": name.length ? name : uid,
+                @"physicalOutput": @(mp_local_transport_supported(UInt32Property(device, kAudioDevicePropertyTransportType)))}];
         }
         return CopyJSON(result, json, capacity);
     }
@@ -1101,6 +1103,8 @@ void TestInputStateChanges() {
     std::puts("Direct input: explicit UID required, device loss/stream replacement/format faults wake reader, IO lifecycle target PASS");
 }
 
+void mp_test_local_output();
+
 int main() {
     @autoreleasepool {
         for (unsigned channels : {2u, 6u, 8u, 16u, 32u})
@@ -1110,6 +1114,7 @@ int main() {
         TestRawFormatsAndWait();
         TestInputCallbackAndChannelPeaks();
         TestInputStateChanges();
+        mp_test_local_output();
     }
     return 0;
 }

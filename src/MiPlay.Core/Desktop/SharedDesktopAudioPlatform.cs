@@ -16,6 +16,8 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
     private CancellationTokenSource? lifetime;
     private Task? pump;
     private bool muted, disposed;
+    internal Action<PcmFrameRead, CaptureSelection>? ProcessCapturedFrame { get; set; }
+    internal Func<Task>? CaptureReleased { get; set; }
     public bool SupportsLocalMute => inner.SupportsLocalMute;
     public bool SupportsInputCapture => inner.SupportsInputCapture;
     public event EventHandler? Suspending { add => inner.Suspending += value; remove => inner.Suspending -= value; }
@@ -91,6 +93,7 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
                 // The group encoder owns pacing and recovery silence. The tap
                 // hub only transfers real capture, including short arrival bursts.
                 var frame = await source.ReadCapturedFrameAsync(token).ConfigureAwait(false);
+                ProcessCapturedFrame?.Invoke(frame, capture!.Selection);
                 lock (sync)
                     foreach (var destination in subscribers.Values.Distinct())
                         destination.Write(frame.Bytes, frame.PresentationTimeMicroseconds,
@@ -120,6 +123,7 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
     private async Task ReleaseCaptureAsync()
     {
         lifetime?.Cancel();
+        if (pump is not null) await pump.ConfigureAwait(false);
         if (capture is not null)
         {
             capture.CaptureFailed -= OnFailure;
@@ -127,7 +131,7 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
             Volatile.Write(ref lastCaptureHealth, capture.Health);
             capture = null;
         }
-        if (pump is not null) await pump.ConfigureAwait(false);
+        if (lifetime is not null && CaptureReleased is { } released) await released().ConfigureAwait(false);
         if (buffer is not null) await buffer.DisposeAsync().ConfigureAwait(false);
         lifetime?.Dispose(); lifetime = null; pump = null; buffer = null;
     }

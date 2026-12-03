@@ -8,7 +8,8 @@ namespace MiPlay.Desktop;
 public sealed record SpeakerPreferences(string Name = "", string Model = "", int? Volume = null, int DelayMilliseconds = 1000,
     string GroupId = "", string GroupName = "", string Channel = "", string ChannelRoute = "Stereo", string Transport = "MiPlay");
 public sealed record DesktopSettings(string? LastSpeakerId = null, bool MuteLocalOutput = false,
-    Dictionary<string, SpeakerPreferences>? Speakers = null, bool SynchronizedPlayback = true, int AudioBitRate = 256_000, DesktopAudioSource? AudioSource = null, bool DlnaEnabled = false);
+    Dictionary<string, SpeakerPreferences>? Speakers = null, bool SynchronizedPlayback = true, int AudioBitRate = 256_000, DesktopAudioSource? AudioSource = null, bool DlnaEnabled = false,
+    DesktopLoudnessOptions? Loudness = null, DesktopLocalOutput[]? LocalOutputs = null);
 
 public sealed class DesktopStore
 {

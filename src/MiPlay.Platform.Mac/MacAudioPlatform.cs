@@ -79,6 +79,7 @@ public sealed class MacAudioPlatform : IDesktopAudioPlatform, IRawAudioSourceCat
                 channels.TryGetInt32(out var channelCount) ? channelCount : null,
             SampleRate = value.TryGetProperty("sampleRate", out var rate) && rate.ValueKind == JsonValueKind.Number &&
                 rate.TryGetDouble(out var sampleRate) && double.IsFinite(sampleRate) && sampleRate > 0 ? sampleRate : null,
+            PhysicalOutput = value.TryGetProperty("physicalOutput", out var physicalOutput) && physicalOutput.ValueKind == JsonValueKind.True,
             VirtualDevice = value.TryGetProperty("virtualDevice", out var virtualDevice) && virtualDevice.ValueKind == JsonValueKind.True
         }).Where(item => !virtualInputsOnly || IsSupportedInput(item)).ToArray();
     }

@@ -5,14 +5,17 @@ struct MenuBarPanel: View {
     @ObservedObject var engine: EngineClient
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var sections: [SpeakerSection] { SpeakerSection.group(engine.snapshot.speakers) }
+    @State private var showsHistory = false
+    private var sections: SpeakerSections { SpeakerSections(engine.snapshot.speakers) }
     private var listHeight: CGFloat {
-        if sections.isEmpty { return 114 }
-        return min(392, sections.reduce(CGFloat(0)) { height, section in
+        let visibleRows = sections.available + (showsHistory ? sections.history : [])
+        let emptyStateHeight: CGFloat = sections.available.isEmpty ? 116 : 0
+        let historyHeaderHeight: CGFloat = sections.history.isEmpty ? 0 : 36
+        return min(392, visibleRows.reduce(emptyStateHeight + historyHeaderHeight) { height, section in
             height + 54 + (section.cards.contains(where: \.selected) ? 24 : 0) +
                 (section.cards.contains(where: \.selected) && !section.cards.allSatisfy(\.selected) &&
                     !section.cards.contains(where: { $0.selected && $0.isRecovering }) ? 28 : 0)
-        } + CGFloat(max(0, sections.count - 1)) * 6 + 4)
+        } + CGFloat(max(0, visibleRows.count - 1)) * 6 + 4)
     }
     var body: some View {
         VStack(spacing: 12) {
@@ -22,21 +25,28 @@ struct MenuBarPanel: View {
                     Text("播放到").font(.system(size: 12, weight: .semibold))
                     Spacer()
                     if engine.snapshot.scanning { ProgressView().controlSize(.mini) }
-                    Text(engine.snapshot.speakers.isEmpty ? "正在寻找音箱" : "自动发现")
+                    Text(sections.available.isEmpty ? "正在寻找音箱" : "自动发现")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }.padding(.horizontal, 6)
                 CastRouteControls(engine: engine)
                 ScrollView {
                     VStack(spacing: 6) {
-                        if sections.isEmpty {
+                        if sections.available.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "hifispeaker.2").font(.title2)
                                 Text("让音箱和 Mac 连接同一网络")
                                     .font(.system(size: 11)).foregroundStyle(.secondary)
                             }.frame(maxWidth: .infinity).frame(height: 110)
                         }
-                        ForEach(sections) { section in
+                        ForEach(sections.available) { section in
                             CompactSpeakerRow(cards: section.cards, engine: engine)
+                        }
+                        if !sections.history.isEmpty {
+                            SpeakerHistory(isExpanded: $showsHistory, count: sections.history.count) {
+                                ForEach(sections.history) { section in
+                                    CompactSpeakerRow(cards: section.cards, engine: engine)
+                                }
+                            }
                         }
                     }.padding(.horizontal, 2).padding(.bottom, 2)
                 }.frame(height: listHeight).scrollIndicators(.automatic)
@@ -112,7 +122,6 @@ struct CompactSpeakerRow: View {
     var showsDelay = false
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
-    @State private var expanded = false
     private var grouped: Bool { cards.first?.groupId?.isEmpty == false }
     private var selected: Bool { cards.contains(where: \.selected) }
     private var partial: Bool { selected && !cards.allSatisfy { $0.selected && $0.isActive } }
@@ -194,11 +203,7 @@ struct CompactSpeakerRow: View {
                         .help("暂停期间请先继续投放，再重新连接缺失音箱。")
                 }
                 if showsDelay {
-                    DisclosureGroup("延迟微调", isExpanded: $expanded) {
-                        VStack(spacing: 12) {
-                            RouteDelay(cards: cards, engine: engine)
-                        }.padding(.top, 8)
-                    }.font(.system(size: 11)).foregroundStyle(.secondary)
+                    RouteDelay(cards: cards, engine: engine)
                 }
             }
         }.padding(.horizontal, 13).padding(.vertical, 11)
@@ -240,48 +245,5 @@ private struct RouteVolume: View {
               (engine.snapshot.synchronizedPlayback ? "实体按键变化会自动读取。" : "兼容模式暂不读取实体按键变化。"))
         .onAppear { volume = initialVolume }
         .onChange(of: values) { _, _ in if !dragging { volume = initialVolume } }
-    }
-}
-
-struct RouteDelay: View {
-    let cards: [SpeakerCard]
-    @ObservedObject var engine: EngineClient
-    @State private var value = 1000.0
-    @State private var dirty = false
-    @State private var dragging = false
-    private var delays: [Int] { cards.map(\.delayMilliseconds) }
-    private var binding: Binding<Double> {
-        Binding(get: { value }, set: { newValue in
-            value = (newValue / 10).rounded() * 10; dirty = true
-            guard let first = cards.first else { return }
-            let grouped = first.groupId?.isEmpty == false
-            engine.setDelay(id: grouped ? first.groupId! : first.id, grouped: grouped, milliseconds: Int(value))
-        })
-    }
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text(cards.count > 1 ? "组合播放延迟" : "播放延迟")
-                Spacer()
-                Text("\(Int(value)) ms").monospacedDigit()
-                Stepper("播放延迟", value: binding, in: 0...2000, step: 10).labelsHidden().controlSize(.small)
-            }
-            Slider(value: binding, in: 0...2000, step: 10, onEditingChanged: { dragging = $0 })
-                .controlSize(.small).accessibilityLabel("播放延迟")
-            HStack {
-                ForEach([200, 500, 1000], id: \.self) { preset in
-                    Button("\(preset) ms") { binding.wrappedValue = Double(preset) }.controlSize(.small)
-                }
-                Spacer()
-            }
-            Text("拖动即生效，无需重连；降低过多可能卡顿。数值不代表实测总延迟。")
-                .font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .disabled(!engine.connected || !cards.contains { $0.selected && $0.isActive })
-        .onAppear { value = Double(cards.first?.delayMilliseconds ?? 1000) }
-        .onChange(of: delays) { _, values in
-            if values.allSatisfy({ $0 == Int(value) }) { dirty = false }
-            if !dirty && !dragging { value = Double(values.first ?? 1000) }
-        }
     }
 }

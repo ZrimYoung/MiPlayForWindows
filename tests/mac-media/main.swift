@@ -201,6 +201,28 @@ lyricMonitor.playerTerminated("com.apple.Music")
 check(lyricMonitor.item == nil, "Music exit clears lyric-bearing item")
 print("Lyric refresh/track-change/exit checks passed")
 
+let independentLyrics = NowPlayingMonitor(); independentLyrics.setPreview()
+var qqLyricTrack = musicTrack
+qqLyricTrack.bundleIdentifier = "com.tencent.QQMusicMac"
+qqLyricTrack.lyrics = "[00:01.00]Synthetic QQ line"
+independentLyrics.acceptSnapshot(qqLyricTrack)
+independentLyrics.lyricsEnabled.toggle()
+check(independentLyrics.item?.lyrics == qqLyricTrack.lyrics,
+      "Apple lyric preference does not clear QQ lyrics")
+independentLyrics.acceptSnapshot(withLyrics)
+independentLyrics.qqLyricsEnabled.toggle()
+check(independentLyrics.item?.lyrics == withLyrics.lyrics,
+      "QQ lyric preference does not clear Apple Music lyrics")
+independentLyrics.acceptSnapshot(qqLyricTrack)
+independentLyrics.qqLyricsEnabled = false
+check(independentLyrics.item?.lyrics.isEmpty == true,
+      "Disabling QQ lyrics immediately clears its previously forwarded line")
+independentLyrics.acceptSnapshot(withLyrics)
+independentLyrics.lyricsEnabled = false
+check(independentLyrics.item?.lyrics.isEmpty == true,
+      "Disabling Apple Music lyrics still clears that source")
+print("Independent player lyric preferences and immediate clears passed")
+
 var changedDuration = musicTrack; changedDuration.duration = 125
 let durationMonitor = NowPlayingMonitor(); durationMonitor.setPreview()
 durationMonitor.acceptSnapshot(withLyrics); durationMonitor.acceptSnapshot(changedDuration)
