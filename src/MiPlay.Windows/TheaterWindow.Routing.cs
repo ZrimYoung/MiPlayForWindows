@@ -265,8 +265,7 @@ public sealed partial class TheaterWindow
             {
                 string id = member.Id;
                 if (!used.Add(id)) throw new InvalidOperationException($"「{device.Name}」和另一个输出使用了同一台音响。");
-                var channel = member.Right ? mix.Right : mix.Left;
-                var output = device.StereoPair ? new TheaterStereoMix(channel, channel) : mix;
+                var output = device.StereoPair ? PairMix(mix, member.Right) : mix;
                 assignments.Add(new(id, TheaterSpeakerRole.FrontLeft, row.EffectiveDelay(controller.Synchronization, MiPlay.Desktop.OutputSynchronization.SpeakerKey(id)),
                     row == audition ? null : row.VolumePercent, output));
             }

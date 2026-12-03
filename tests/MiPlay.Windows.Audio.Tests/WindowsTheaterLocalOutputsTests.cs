@@ -140,6 +140,26 @@ public sealed class WindowsTheaterLocalOutputsTests
     }
 
     [Fact]
+    public void LocalMonitorKeepsExplicitCenterAndBassAssignmentsWhenTheStereoSidesAreSilent()
+    {
+        var created = new List<FakeSink>();
+        using var outputs = new WindowsTheaterLocalOutputs(settings => Add(created, new(settings)));
+        outputs.AddOrUpdate("endpoint", new(
+            [TheaterChannel.FrontLeft, TheaterChannel.FrontCenter, TheaterChannel.LowFrequency],
+            [TheaterChannel.FrontRight, TheaterChannel.FrontCenter, TheaterChannel.LowFrequency]), 0, 100);
+        outputs.Push(new(0, TheaterAudioBlock.Surround71Layout, [0, 0, .5f, .25f, 0, 0, 0, 0]));
+
+        var sink = Assert.Single(created);
+        var input = Assert.Single(sink.Blocks);
+        Assert.False(sink.Settings.Mix.IsDownmix);
+        var mixer = new TheaterStereoMixer(sink.Settings.Mix, input.Channels);
+        mixer.Mix(input.InterleavedSamples, out var left, out var right);
+
+        Assert.Equal(.5f * .70710678f + .25f * .5f, left, 6);
+        Assert.Equal(left, right);
+    }
+
+    [Fact]
     public void ReconfigurationControlFailureRetiresOnlyTheFailedSink()
     {
         var created = new List<FakeSink>();

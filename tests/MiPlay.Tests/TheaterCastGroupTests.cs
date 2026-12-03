@@ -142,6 +142,39 @@ public sealed class TheaterCastGroupTests
     }
 
     [Fact]
+    public async Task CustomProjectionWeightsAssignedChannelsWithoutLeakingFrontsWhenTheLayoutChanges()
+    {
+        var route = AudioChannelRoutes.TheaterMixRoute(0);
+        var mixes = new Dictionary<AudioChannelRoute, TheaterStereoMix>
+        {
+            [route] = new([TheaterChannel.FrontCenter, TheaterChannel.LowFrequency], [TheaterChannel.SideRight]),
+        };
+        await using var frames = MiPlayTheaterPcmProjection.ProjectAsync(Blocks(), [route], default, mixes).GetAsyncEnumerator();
+
+        Assert.True(await frames.MoveNextAsync());
+        var first = frames.Current.Routes[route];
+        var expectedLeft = (short)MathF.Round((.5f * .70710678f + .25f * .5f) * 32_768f);
+        Assert.Equal(expectedLeft, BinaryPrimitives.ReadInt16LittleEndian(first));
+        Assert.Equal(0, BinaryPrimitives.ReadInt16LittleEndian(first.AsSpan(2)));
+
+        Assert.True(await frames.MoveNextAsync());
+        Assert.All(frames.Current.Routes[route], sampleByte => Assert.Equal(0, sampleByte));
+        Assert.False(await frames.MoveNextAsync());
+
+        static async IAsyncEnumerable<TheaterAudioBlock> Blocks()
+        {
+            const int packetFrames = 1_024;
+            var surround = new[] { .75f, -.5f, .5f, .25f, 0, 0, 0, 0 };
+            yield return new(0, TheaterAudioBlock.Surround71Layout,
+                Enumerable.Range(0, packetFrames).SelectMany(_ => surround).ToArray());
+            await Task.Yield();
+            var stereo = new[] { .75f, -.5f };
+            yield return new(packetFrames, [TheaterChannel.FrontLeft, TheaterChannel.FrontRight],
+                Enumerable.Range(0, packetFrames).SelectMany(_ => stereo).ToArray());
+        }
+    }
+
+    [Fact]
     public async Task SingleSpeakerStartsThroughTheSharedBarriersAndSupportsLiveTiming()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));

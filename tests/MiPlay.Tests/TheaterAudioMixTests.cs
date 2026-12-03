@@ -156,7 +156,7 @@ public sealed class TheaterAudioMixTests
             maximum = Math.Max(maximum, Math.Abs(mono));
         }
 
-        Assert.InRange(maximum, .2f, .4f);
+        Assert.InRange(maximum, .28f, .57f);
     }
 
     [Fact]
@@ -198,7 +198,7 @@ public sealed class TheaterAudioMixTests
 
         mixer.Mix([-.5f, .75f, .25f], out var left, out var right);
 
-        Assert.Equal(.5f, left);
+        Assert.Equal(.75f + .25f * .70710678f, left, 6);
         Assert.Equal(-.5f, right);
     }
 
@@ -212,8 +212,46 @@ public sealed class TheaterAudioMixTests
         Assert.Equal(0, right);
 
         mixer.Mix([float.NaN, -1], out left, out right);
-        Assert.Equal(-.5f, left);
+        Assert.Equal(-1f, left);
         Assert.Equal(0, right);
         Assert.Throws<ArgumentException>(() => mixer.Mix([1], out _, out _));
+    }
+
+    [Fact]
+    public void ACompositeMonitorKeepsFrontsAtUnityAndDoesNotDiluteCenterOrBassWithSilentChannels()
+    {
+        var custom = TheaterStereoMix.DefaultStereo with { IsDownmix = false };
+        var mixer = new TheaterStereoMixer(custom, TheaterAudioBlock.Surround71Layout);
+
+        mixer.Mix([.5f, -.25f, 0, 0, 0, 0, 0, 0], out var left, out var right);
+        Assert.Equal(.5f, left);
+        Assert.Equal(-.25f, right);
+
+        mixer.Mix([0, 0, .5f, 0, 0, 0, 0, 0], out left, out right);
+        Assert.Equal(.5f * .70710678f, left, 6);
+        Assert.Equal(left, right);
+
+        mixer.Mix([0, 0, 0, .5f, 0, 0, 0, 0], out left, out right);
+        Assert.Equal(.25f, left);
+        Assert.Equal(left, right);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public void OverloadedCustomMixAppliesLinkedPeakReductionBeforeSelectingAStereoPairSide(int downmixSide)
+    {
+        var mixer = new TheaterStereoMixer(new(
+                [TheaterChannel.FrontLeft, TheaterChannel.FrontCenter],
+                [TheaterChannel.FrontRight, TheaterChannel.FrontCenter], DownmixSide: downmixSide),
+            [TheaterChannel.FrontLeft, TheaterChannel.FrontRight, TheaterChannel.FrontCenter]);
+
+        mixer.Mix([1f, -.25f, .75f], out var left, out var right);
+
+        var sharedCenter = .75f * .70710678f;
+        var limitedRight = (-.25f + sharedCenter) / (1f + sharedCenter);
+        Assert.Equal(downmixSide > 0 ? limitedRight : 1f, left, 6);
+        Assert.Equal(downmixSide < 0 ? 1f : limitedRight, right, 6);
     }
 }

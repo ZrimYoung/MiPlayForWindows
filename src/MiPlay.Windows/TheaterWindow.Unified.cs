@@ -219,9 +219,8 @@ public sealed partial class TheaterWindow
         return mixes;
     }
 
-    private static TheaterStereoMix PairMix(TheaterStereoMix mix, bool right) => mix.IsDownmix
-        ? mix with { DownmixSide = right ? 1 : -1 }
-        : new(right ? mix.Right : mix.Left, right ? mix.Right : mix.Left);
+    private static TheaterStereoMix PairMix(TheaterStereoMix mix, bool right) =>
+        mix with { DownmixSide = right ? 1 : -1 };
     private TheaterStereoMix ResolveUnifiedMix(string key)
     {
         if (unifiedMode == UnifiedPlaybackMode.Standard) return TheaterStereoMix.DefaultStereo;
