@@ -116,6 +116,14 @@ public sealed partial class TheaterWindow
         RefreshDraft();
     }
 
+    private void BindCaptureSourceSnapshot(DesktopSnapshot snapshot)
+    {
+        // The chosen capture already uses this snapshot. Older queued source events
+        // must not invalidate the meter generation after the capture starts.
+        reservationRevision = Math.Max(reservationRevision, snapshot.Revision);
+        applicationSource = snapshot.AudioSource;
+    }
+
     private void OnDiscoveryChanged(object? sender, DesktopSnapshot snapshot)
     {
         // The controller also publishes playback progress. Only rebind the list when a scan changes the topology.

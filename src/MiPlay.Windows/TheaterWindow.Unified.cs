@@ -117,7 +117,7 @@ public sealed partial class TheaterWindow
             Error.IsOpen = false;
             var choices = GetNetworkChoices();
             var snapshot = controller.Snapshot;
-            applicationSource = snapshot.AudioSource;
+            BindCaptureSourceSnapshot(snapshot);
             var source = SelectUnifiedSource(snapshot, mode, out var captureId);
             activeCaptureId = captureId;
             unifiedSession = true;

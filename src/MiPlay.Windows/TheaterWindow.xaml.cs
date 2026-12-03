@@ -45,7 +45,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     {
         this.controller = controller;
         this.capturePlatform = capturePlatform;
-        applicationSource = controller.Snapshot.AudioSource;
+        BindCaptureSourceSnapshot(controller.Snapshot);
         group = controller.CreateTheaterCastGroup();
         profilePath = Path.Combine(profileDirectory, "theater.json");
         InitializeComponent();
@@ -214,7 +214,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     {
         Error.IsOpen = false;
         await StopInputDetectionAsync();
-        applicationSource = controller.Snapshot.AudioSource;
+        BindCaptureSourceSnapshot(controller.Snapshot);
         if (!HasInput)
         {
             CaptureOptions.IsExpanded = true;
@@ -244,11 +244,12 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         if (preview is not null) { await StopInputDetectionAsync(); return; }
         await RunAsync(async () =>
         {
-            applicationSource = controller.Snapshot.AudioSource;
+            var snapshot = controller.Snapshot;
+            BindCaptureSourceSnapshot(snapshot);
             if (UnifiedEditorMode)
                 await DetectInputAsync(async token =>
                 {
-                    await foreach (var block in SelectUnifiedSource(controller.Snapshot, Unified.UnifiedPlaybackMode.Cinema, out _)
+                    await foreach (var block in SelectUnifiedSource(snapshot, Unified.UnifiedPlaybackMode.Cinema, out _)
                         .WithCancellation(token).ConfigureAwait(false)) { }
                 });
             else

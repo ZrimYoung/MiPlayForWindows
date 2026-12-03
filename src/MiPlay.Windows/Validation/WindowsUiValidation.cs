@@ -58,6 +58,7 @@ internal static class WindowsUiValidation
             var editor = window.OpenTheater()!;
             editor.AppWindow.Hide();
             await ValidateTrackLoudnessAsync(window, editor, report);
+            await ValidateCaptureDiagnosticsAsync(window, editor);
             var rawCapture = ConfigureSyntheticTheaterCapture(editor);
             window.RootElement.UpdateLayout();
             var modes = (SelectorBar)window.RootElement.FindName("ModeSelector");
@@ -236,6 +237,8 @@ internal static class WindowsUiValidation
             pair.IsSelected = single.IsSelected = false;
             foreach (var row in localRows) row.IsSelected = true;
             var ordinaryCaptureCalls = audio.SyntheticCaptureCalls;
+            var captureDetails = (TextBlock)editor.RootElement.FindName("CaptureDetails");
+            captureDetails.Text = "";
             modes.SelectedItem = modes.Items[1];
             await outputs.StartStopAsync();
             await Until(() => Volatile.Read(ref rawCapture.Blocks) > 0 && localSinks.Count == 2 && localSinks.Values.All(sink => sink.Blocks > 0));
@@ -245,10 +248,8 @@ internal static class WindowsUiValidation
                 localSinks.Values.All(sink => sink.FirstBlock?.Channels.Count == 8) &&
                 audio.SyntheticCaptureCalls == ordinaryCaptureCalls && audio.CaptureCalls == 0,
                 "默认影院系统输入跟随所选播放端，以独立八声道原始PCM进入总线和本地输出，不经过立体声适配器");
-            var captureDetails = (TextBlock)editor.RootElement.FindName("CaptureDetails");
             await Until(() => captureDetails.Text.Contains("采集断续 6"));
-            Check(captureDetails.Text.Contains("输入标记 1") && captureDetails.Text.Contains("缓冲丢包 2") &&
-                captureDetails.Text.Contains("采集重开 3"), "音源诊断区分输入断续标记、缓冲丢包和采集重开");
+            Check(captureDetails.Text.Contains("输入标记 1"), "从单应用回到系统音源后，影院播放期间仍更新采集诊断");
             await outputs.StartStopAsync();
             Check(localSinks.Values.All(sink => sink.Disposed), "影院原始多声道验证停止后释放全部合成本地输出");
             modes.SelectedItem = modes.Items[0];
@@ -386,6 +387,30 @@ internal static class WindowsUiValidation
             editor.BindLoudnessMedia(((NowPlayingCard)window.RootElement.FindName("MediaCard")).ViewModel!);
             editor.AppWindow.Resize(originalSize);
             editor.AppWindow.Hide();
+        }
+    }
+
+    private static async Task ValidateCaptureDiagnosticsAsync(MainWindow window, TheaterWindow editor)
+    {
+        var capture = ConfigureSyntheticTheaterCapture(editor);
+        var panel = (Expander)editor.RootElement.FindName("CaptureOptions");
+        var meter = (Button)editor.RootElement.FindName("Meter");
+        var details = (TextBlock)editor.RootElement.FindName("CaptureDetails");
+        try
+        {
+            editor.ShowAndActivate();
+            panel.IsExpanded = true;
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(meter)).Invoke();
+            await Until(() => Volatile.Read(ref capture.Blocks) > 0 && details.Text.Contains("采集断续 6"));
+            Check(details.Text.Contains("输入标记 1") && details.Text.Contains("缓冲丢包 2") && details.Text.Contains("采集重开 3"),
+                "音源检测区分输入断续标记、缓冲丢包和采集重开");
+        }
+        finally
+        {
+            await editor.StopInputDetectionAsync();
+            panel.IsExpanded = false;
+            editor.AppWindow.Hide();
+            window.ShowAndActivate();
         }
     }
 
