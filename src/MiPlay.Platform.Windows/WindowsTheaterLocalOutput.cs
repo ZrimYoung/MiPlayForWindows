@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MiPlay.Core.Audio;
 using NAudio.CoreAudioApi;
@@ -14,20 +15,24 @@ public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
         ["virtual", "虚拟", "虛擬", "VB-Audio", "Voicemeeter", "Nahimic Easy Surround", "Nahimic mirroring", "Remote Audio"];
 
     private readonly object gate = new();
+    private readonly object clockReadGate = new();
     private readonly string endpointId;
     private readonly string? captureEndpointId;
     private readonly TheaterStereoMix mix;
     private readonly TheaterStereoDelay buffer;
+    private readonly Func<WindowsTheaterSyncAnchor?>? syncReference;
+    private WindowsTheaterEndpointSyncDiagnostics? syncDiagnostics;
     private TheaterStereoMixer? mixer;
     private IReadOnlyList<TheaterChannel>? mixerLayout;
     private TheaterStereoFrame[] mixedFrames = [];
     private MMDevice? device;
     private WasapiOut? output;
+    private Timer? clockPoll;
     private Exception? outputFailure;
     private bool disposed;
 
     public WindowsTheaterLocalOutput(string endpointId, TheaterStereoMix mix, int delayMilliseconds, int volume,
-        string? captureEndpointId = null)
+        string? captureEndpointId = null, Func<WindowsTheaterSyncAnchor?>? syncReference = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
         ArgumentNullException.ThrowIfNull(mix);
@@ -37,8 +42,11 @@ public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
         this.endpointId = endpointId;
         this.captureEndpointId = captureEndpointId;
         this.mix = mix;
-        buffer = new(delayMilliseconds, volume);
+        this.syncReference = syncReference;
+        buffer = new(delayMilliseconds, volume, trackHardwareClock: syncReference is not null);
     }
+
+    public WindowsTheaterEndpointSyncDiagnostics? SyncDiagnostics => Volatile.Read(ref syncDiagnostics);
 
     public static IReadOnlyList<TheaterCaptureEndpoint> GetPlaybackEndpoints()
     {
@@ -92,6 +100,43 @@ public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
         }
     }
 
+    private void ObserveHardwareClock(WasapiOut player)
+    {
+        // Driver calls are independent of capture, rendering and the UI. Skip a timer tick if
+        // the previous read is unfinished, and serialize with the lifetime of the WASAPI stream.
+        if (!Monitor.TryEnter(clockReadGate)) return;
+        try
+        {
+            if (Volatile.Read(ref disposed)) return;
+            var outputFrame = double.NaN;
+            var measured = Stopwatch.GetTimestamp();
+            WindowsTheaterSyncAnchor? reference = null;
+            try
+            {
+                reference = syncReference!.Invoke();
+                if (reference is { } anchor && measured - anchor.PublishedTicks <= Stopwatch.Frequency / 2)
+                {
+                    // Use the stream that received IWaveProvider.Read, not a second AudioClient.
+                    // Shared-mode WasapiOut requests the provider's 48 kHz format even when sysmix differs.
+                    var beforeQuery = Stopwatch.GetTimestamp();
+                    var bytes = player.GetPosition();
+                    var afterQuery = Stopwatch.GetTimestamp();
+                    measured = beforeQuery + (afterQuery - beforeQuery) / 2;
+                    if (bytes > 0 && afterQuery - beforeQuery <= Stopwatch.Frequency / 100 &&
+                        player.OutputWaveFormat.SampleRate == buffer.WaveFormat.SampleRate)
+                        outputFrame = bytes / (double)player.OutputWaveFormat.BlockAlign;
+                }
+            }
+            catch (Exception)
+            {
+                // Clock discovery is optional. Driver HRESULTs can also map to managed exceptions.
+                // Never let a failed probe terminate playback from this timer thread.
+            }
+            Volatile.Write(ref syncDiagnostics, buffer.ObserveHardwarePosition(outputFrame, measured, reference));
+        }
+        finally { Monitor.Exit(clockReadGate); }
+    }
+
     public void SetDelay(int ms)
     {
         lock (gate)
@@ -133,6 +178,8 @@ public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
             player.Play();
             device = candidate;
             output = player;
+            if (syncReference is not null)
+                clockPoll = new(state => ObserveHardwareClock((WasapiOut)state!), player, 250, 250);
         }
         catch
         {
@@ -185,22 +232,29 @@ public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
     {
         WasapiOut? player;
         MMDevice? activeDevice;
+        Timer? poll;
         lock (gate)
         {
             if (disposed) return;
-            disposed = true;
+            Volatile.Write(ref disposed, true);
             player = output;
             activeDevice = device;
+            poll = clockPoll;
+            clockPoll = null;
             output = null;
             device = null;
         }
+        poll?.Dispose();
 
         try
         {
             if (player is not null)
             {
-                player.PlaybackStopped -= OnPlaybackStopped;
-                player.Dispose();
+                lock (clockReadGate)
+                {
+                    player.PlaybackStopped -= OnPlaybackStopped;
+                    player.Dispose();
+                }
             }
         }
         finally { activeDevice?.Dispose(); }
@@ -244,11 +298,22 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private int historyFrames;
     private long safetyDiscardedFrames;
     private int underflows;
+    private int reprimes;
+    private bool reprimePending;
+    private readonly TheaterLocalRenderPositions? renderPositions;
+    private readonly TheaterLocalSyncFollower? syncFollower;
+    private double? referencePhase;
+    private long referenceWrittenFrames;
 
-    public TheaterStereoDelay(int delayMilliseconds, int volume)
+    public TheaterStereoDelay(int delayMilliseconds, int volume, bool trackHardwareClock = false)
     {
         delayFrames = ToDelayFrames(delayMilliseconds);
         this.volume = Math.Clamp(volume, 0, 100) / 100f;
+        if (trackHardwareClock)
+        {
+            renderPositions = new();
+            syncFollower = new();
+        }
     }
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(TheaterAudioBlock.SampleRate, 2);
@@ -256,6 +321,21 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     internal double ClockCorrectionPpm { get { lock (gate) return clockRecovery.CorrectionPpm; } }
     internal long SafetyDiscardedFrames { get { lock (gate) return safetyDiscardedFrames; } }
     internal int Underflows { get { lock (gate) return underflows; } }
+
+    internal WindowsTheaterEndpointSyncDiagnostics ObserveHardwarePosition(double outputFrame, long stopwatchTicks,
+        WindowsTheaterSyncAnchor? anchor)
+    {
+        lock (gate)
+        {
+            var played = renderPositions?.SourceSampleAt(outputFrame);
+            referencePhase = syncFollower?.Observe(played, stopwatchTicks, anchor);
+            referenceWrittenFrames = renderPositions?.WrittenFrames ?? 0;
+            if (referencePhase is null) clockRecovery.LoseReference();
+            return new(stopwatchTicks, played, clockRecovery.FollowingReference, syncFollower?.ReferenceEpoch,
+                referencePhase / FramesPerMillisecond, clockRecovery.CorrectionPpm, queuedFrames, underflows,
+                reprimes, safetyDiscardedFrames);
+        }
+    }
 
     public void SetDelay(int milliseconds)
     {
@@ -266,6 +346,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             delayFrames = target;
             if (difference == 0) return;
             clockRecovery.ChangeDelay(difference);
+            InvalidateSyncReference(discardBaseline: true);
             if (!primed) return;
 
             if (difference > 0)
@@ -295,7 +376,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             var sampleGap = firstSample - (nextSample ?? firstSample);
             if (nextSample is null || resetTimeline || sampleGap < 0 || sampleGap > MaximumConcealableGapFrames)
             {
-                ResetTimeline(firstSample);
+                ResetTimeline(firstSample, discardSyncBaseline: nextSample is null || sampleGap < 0);
                 sampleGap = 0;
             }
 
@@ -307,6 +388,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             if (excess > 0)
             {
                 safetyDiscardedFrames += excess;
+                InvalidateSyncReference();
                 var discardedBuffered = (int)Math.Min(queuedFrames, excess);
                 Trim(discardedBuffered);
                 var discardedIncoming = (int)(excess - discardedBuffered);
@@ -340,16 +422,27 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         }
     }
 
-    private void ResetTimeline(long firstSample)
+    private void ResetTimeline(long firstSample, bool discardSyncBaseline)
     {
         queuedFrames = head = pauseFrames = 0;
         headSample = firstSample;
+        reprimePending |= primed;
         primed = false;
         splice = true;
         spliceSamples.Clear();
         readPhase = 0;
         historyFrames = 0;
         clockRecovery.Reset();
+        InvalidateSyncReference(discardSyncBaseline);
+    }
+
+    private void InvalidateSyncReference(bool discardBaseline = false)
+    {
+        renderPositions?.Invalidate();
+        if (discardBaseline) syncFollower?.Reset();
+        else syncFollower?.Suspend();
+        referencePhase = null;
+        clockRecovery.LoseReference();
     }
 
     private void AppendSilence(int frames)
@@ -370,18 +463,33 @@ internal sealed class TheaterStereoDelay : IWaveProvider
 
         lock (gate)
         {
-            if (!primed && queuedFrames >= delayFrames + StartupFrames) primed = true;
+            if (!primed && queuedFrames >= delayFrames + StartupFrames)
+            {
+                primed = true;
+                if (reprimePending) reprimes++;
+                reprimePending = false;
+            }
             var quiet = primed ? Math.Min(pauseFrames, frames.Length) : frames.Length;
             pauseFrames -= Math.Min(quiet, pauseFrames);
+            var firstSourceSample = headSample + readPhase;
+            var readRate = clockRecovery.ReadRate;
             var available = CopyWithFades(frames, quiet);
+            renderPositions?.Append(frames.Length, quiet, available, firstSourceSample, readRate);
             if (available < frames.Length - quiet)
             {
                 primed = false;
+                reprimePending = true;
                 readPhase = 0; historyFrames = 0;
                 clockRecovery.Reset();
+                InvalidateSyncReference();
                 underflows++;
             }
-            else if (quiet == 0) clockRecovery.Observe(queuedFrames, frames.Length);
+            else if (quiet == 0)
+            {
+                var phase = renderPositions is not null && renderPositions.WrittenFrames - referenceWrittenFrames <=
+                    TheaterAudioBlock.SampleRate / 2 ? referencePhase : null;
+                clockRecovery.Observe(queuedFrames, frames.Length, phase);
+            }
             else clockRecovery.RestartWindow();
         }
 

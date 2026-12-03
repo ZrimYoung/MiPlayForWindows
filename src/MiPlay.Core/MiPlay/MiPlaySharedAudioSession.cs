@@ -30,6 +30,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         new(PcmFrameFormat.MiPlayAac);
     private readonly IAsyncEnumerable<TheaterAudioBlock>? theaterAudio;
     private readonly IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix>? theaterMixes;
+    private readonly MiPlayTheaterPlaybackReference.Publisher? theaterPlaybackPublisher;
     private CaptureHealth? theaterHealth;
     private long theaterDiscontinuities;
     private readonly CancellationTokenSource lifetime;
@@ -61,7 +62,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         bool drainBeforeMediaReady,
         bool disposeWhenEmpty,
         IAsyncEnumerable<TheaterAudioBlock>? theaterAudio = null,
-        IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix>? theaterMixes = null)
+        IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix>? theaterMixes = null,
+        MiPlayTheaterPlaybackReference? playbackReference = null)
     {
         startupParticipantCount = participantCount;
         this.lifetime = lifetime;
@@ -84,6 +86,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         Capture = capture;
         this.theaterAudio = theaterAudio;
         this.theaterMixes = theaterMixes;
+        theaterPlaybackPublisher = playbackReference?.BeginSession();
         if (theaterAudio is not null) theaterHealth = new(DateTimeOffset.UtcNow, null, null, 0);
     }
 
@@ -204,7 +207,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
         CancellationToken cancellationToken,
         IAacEncoderFactory? encoderFactory,
         int audioBitRate,
-        IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix> mixes)
+        IReadOnlyDictionary<AudioChannelRoute, TheaterStereoMix> mixes,
+        MiPlayTheaterPlaybackReference? playbackReference = null)
     {
         ArgumentNullException.ThrowIfNull(audio);
         ArgumentNullException.ThrowIfNull(routes);
@@ -229,7 +233,8 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
             // Establish the shared media clock with one receiver. Others join that clock
             // after their own handshake and cannot cancel its startup barriers.
             return new(1, encoders, null, null, lifetime,
-                drainBeforeMediaReady: true, disposeWhenEmpty: false, theaterAudio: audio, theaterMixes: mixes);
+                drainBeforeMediaReady: true, disposeWhenEmpty: false, theaterAudio: audio, theaterMixes: mixes,
+                playbackReference: playbackReference);
         }
         catch
         {
@@ -390,10 +395,13 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
     {
         try
         {
+            var projectionOriginPublisher = theaterPlaybackPublisher;
             await foreach (var frame in MiPlayTheaterPcmProjection.ProjectAsync(
                 theaterAudio!, routeEncoders.Keys.ToArray(), cancellationToken, theaterMixes).ConfigureAwait(false))
             {
                 await explicitCapturePlaybackGate.WaitUntilResumedAsync(cancellationToken).ConfigureAwait(false);
+                projectionOriginPublisher?.SetProjectionOrigin(frame.FirstSample, frame.PresentationTimeMicroseconds);
+                projectionOriginPublisher = null;
                 if (frame.Discontinuity) Interlocked.Increment(ref theaterDiscontinuities);
                 var health = CaptureHealth;
                 var now = DateTimeOffset.UtcNow;
@@ -824,6 +832,7 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
             return;
         }
 
+        theaterPlaybackPublisher?.Dispose();
         lifetime.Cancel();
         var disposedException = new OperationCanceledException(
             "The shared MiPlay session was disposed.");
@@ -1017,6 +1026,23 @@ public sealed class MiPlaySharedAudioSession : IAsyncDisposable
 
         internal uint RecoverOutputAfterSend(long completedAccessUnitIndex, ulong completedMicroseconds) =>
             owner.outputTimeline.RecoverAfterSend(completedAccessUnitIndex, completedMicroseconds);
+
+        internal long? GetTheaterPlaybackRevision() => owner.theaterPlaybackPublisher is null
+            ? null
+            : owner.timeOffsetState.GetCurrentWithRevision().Revision;
+
+        internal void PublishTheaterPlaybackReference(long accessUnitIndex, ulong projectionMicroseconds,
+            MiPlayOutputTimestamp outputTimestamp, long packetizationRevision, long publishedTimestamp)
+        {
+            if (owner.theaterPlaybackPublisher is not { } publisher) return;
+
+            var (timeOffsetMicroseconds, timeOffsetRevision) = owner.timeOffsetState.GetCurrentWithRevision();
+            if (packetizationRevision != timeOffsetRevision)
+                return;
+
+            publisher.Publish(accessUnitIndex, projectionMicroseconds, outputTimestamp, timeOffsetMicroseconds,
+                timeOffsetRevision, publishedTimestamp);
+        }
 
         public ValueTask<MiPlayEncodedAccessUnit> ReadAccessUnitAsync(
             CancellationToken cancellationToken) => ReadEncodedAsync(cancellationToken);

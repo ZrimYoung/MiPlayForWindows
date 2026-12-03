@@ -8,6 +8,7 @@ public interface IWindowsTheaterLocalOutput : IDisposable
     void Push(TheaterAudioBlock block);
     void SetDelay(int milliseconds);
     void SetVolume(int percent);
+    WindowsTheaterEndpointSyncDiagnostics? SyncDiagnostics => null;
 }
 
 public sealed record WindowsTheaterLocalOutputSettings(string EndpointId, TheaterStereoMix Mix,
@@ -43,6 +44,11 @@ public sealed class WindowsTheaterLocalOutputs : IDisposable
     public bool Contains(string endpointId)
     {
         lock (gate) return outputs.ContainsKey(endpointId);
+    }
+
+    public WindowsTheaterEndpointSyncDiagnostics? GetSyncDiagnostics(string endpointId)
+    {
+        lock (gate) return outputs.GetValueOrDefault(endpointId)?.Sink.SyncDiagnostics;
     }
 
     public void AddOrUpdate(string endpointId, TheaterStereoMix mix, int delayMilliseconds, int volume,

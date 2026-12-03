@@ -38,7 +38,9 @@ internal sealed class MiPlaySharedTimeOffsetState
         }
     }
 
-    public ulong GetCurrent()
+    public ulong GetCurrent() => GetCurrentWithRevision().Offset;
+
+    internal (ulong Offset, long Revision) GetCurrentWithRevision()
     {
         lock (gate)
         {
@@ -47,7 +49,7 @@ internal sealed class MiPlaySharedTimeOffsetState
                 throw new InvalidOperationException(
                     "The shared MiPlay TIME_OFFSET is not available before media startup.");
             }
-            return current;
+            return (current, committedRuntimeUpdateOrdinal);
         }
     }
 

@@ -22,6 +22,9 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
 
     public event EventHandler? MembersChanged;
 
+    public void ReportLocalPlaybackTiming(string message) =>
+        streamingDiagnostics?.Enqueue("theater-local-clock", message, null);
+
     public IReadOnlyList<TheaterMemberStatus> Members
     {
         get
@@ -35,7 +38,8 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
     public Task StartAsync(IAsyncEnumerable<TheaterAudioBlock> audio,
         IReadOnlyList<TheaterSpeakerAssignment> assignments, IReadOnlyList<Speaker> onlineSpeakers,
         int audioBitRate = MiPlayProtocolConstants.AacBitRate, CancellationToken cancellationToken = default,
-        IReadOnlyList<TheaterStereoMix>? preparedMixes = null)
+        IReadOnlyList<TheaterStereoMix>? preparedMixes = null,
+        MiPlayTheaterPlaybackReference? playbackReference = null)
     {
         ArgumentNullException.ThrowIfNull(audio);
         ArgumentNullException.ThrowIfNull(assignments);
@@ -78,7 +82,7 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             foreach (var member in members) member.Service.StatusChanged += OnMemberStatusChanged;
             var run = new Run(members, mixes, path, audioBitRate, cancellationToken);
             current = run;
-            run.Startup = Task.Run(() => StartRunAsync(run, audio, path));
+            run.Startup = Task.Run(() => StartRunAsync(run, audio, path, playbackReference));
             return run.Startup;
         }
     }
@@ -233,7 +237,8 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
         }
     }
 
-    private async Task StartRunAsync(Run run, IAsyncEnumerable<TheaterAudioBlock> audio, string path)
+    private async Task StartRunAsync(Run run, IAsyncEnumerable<TheaterAudioBlock> audio, string path,
+        MiPlayTheaterPlaybackReference? playbackReference)
     {
         try
         {
@@ -244,7 +249,7 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             {
                 var member = run.Members[index];
                 var shared = await MiPlaySharedAudioSession.StartTheaterAsync(audio, routes, path,
-                    run.Token, encoderFactory, run.AudioBitRate, mixes).ConfigureAwait(false);
+                    run.Token, encoderFactory, run.AudioBitRate, mixes, playbackReference).ConfigureAwait(false);
                 run.Shared = shared;
                 try { await StartMemberAsync(run, member).ConfigureAwait(false); }
                 catch (InvalidOperationException) when (!run.Token.IsCancellationRequested &&
@@ -451,8 +456,8 @@ internal sealed class TheaterStreamingDiagnosticThrottle
 internal sealed class TheaterStreamingDiagnosticWriter : IAsyncDisposable
 {
     internal const int Capacity = 128;
-    private readonly Channel<(string Category, string Message, CastStatus Status)> samples =
-        Channel.CreateBounded<(string, string, CastStatus)>(new BoundedChannelOptions(Capacity)
+    private readonly Channel<(string Category, string Message, CastStatus? Status)> samples =
+        Channel.CreateBounded<(string, string, CastStatus?)>(new BoundedChannelOptions(Capacity)
         {
             SingleReader = true,
             FullMode = BoundedChannelFullMode.DropOldest,
@@ -460,7 +465,7 @@ internal sealed class TheaterStreamingDiagnosticWriter : IAsyncDisposable
         });
     private readonly Task writer;
 
-    internal TheaterStreamingDiagnosticWriter(Action<string, string, CastStatus> log)
+    internal TheaterStreamingDiagnosticWriter(Action<string, string, CastStatus?> log)
     {
         writer = Task.Run(async () =>
         {
@@ -469,7 +474,7 @@ internal sealed class TheaterStreamingDiagnosticWriter : IAsyncDisposable
         });
     }
 
-    internal void Enqueue(string category, string message, CastStatus status) =>
+    internal void Enqueue(string category, string message, CastStatus? status) =>
         samples.Writer.TryWrite((category, message, status));
 
     public async ValueTask DisposeAsync()

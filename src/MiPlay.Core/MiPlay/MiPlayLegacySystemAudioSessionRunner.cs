@@ -921,6 +921,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                 // together once per AU, then reused by every receiver.
                 // WaitForSendTurn above permits a gap only when no remaining
                 // sender owns the skipped frame (e.g. the founder departed).
+                var theaterPlaybackRevision = participatesInSharedSendBarrier
+                    ? sharedSubscription?.GetTheaterPlaybackRevision()
+                    : null;
                 var outputTimestamp = sharedSubscription?.GetOutputTimestamp(
                     accessUnitIndex, joiningLive: participatesInSharedSendBarrier);
                 ulong liveProgramClockReference90Khz;
@@ -1073,6 +1076,15 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                             timeOffsetUpdateKey,
                             updatedTimeOffset);
                         mediaTimelineRebases++;
+                    }
+                    else if (theaterPlaybackRevision is long packetizationRevision &&
+                        outputTimestamp is { } liveTimestamp)
+                    {
+                        // A historic replay AU never enters the shared send barrier. When
+                        // recovery changed TIME_OFFSET, publish with the next live AU instead
+                        // of combining the previous AU's PTS with the new offset.
+                        sharedSubscription.PublishTheaterPlaybackReference(accessUnitIndex,
+                            mediaMonotonicMicroseconds, liveTimestamp, packetizationRevision, mediaWriteCompletedAt);
                     }
                     if (!sharedSubscription.IsLateJoin)
                     {

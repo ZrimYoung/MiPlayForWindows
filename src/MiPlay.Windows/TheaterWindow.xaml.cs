@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
@@ -6,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using DLNACast.Core.Models;
 using DLNACast.Core.Abstractions;
+using DLNACast.Core.MiPlay;
 using MiPlay.Core.Audio;
 using MiPlay.Desktop.Services;
 using MiPlay.Platform.Windows;
@@ -34,10 +36,12 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     private IDisposable? lease;
     private Task? localFeed;
     private WindowsTheaterLocalOutput? localOutput;
+    private MiPlayTheaterPlaybackReference? groupPlaybackReference;
     private string? activeCaptureId;
     private int feedLocal;
     private bool allowLocalToggle, calibrating, closing, updatingLocalToggle;
     private readonly DispatcherTimer signalTimeout = new() { Interval = TimeSpan.FromSeconds(1.5) };
+    private readonly DispatcherTimer localTimingLog = new() { Interval = TimeSpan.FromSeconds(2) };
     private long captureGeneration;
     internal FrameworkElement RootElement => Root;
 
@@ -62,6 +66,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             UpdateInputSummary();
             UpdateChannelSignals();
         };
+        localTimingLog.Tick += (_, _) => ReportLocalPlaybackTiming();
         speakerLayout.EditChannel = EditChannel;
         Strength.ValueChanged += (_, _) => { preview?.Cancel(); RefreshDraft(); };
         Title = "MiPlay — 影院音源与处理";
@@ -145,6 +150,8 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
 
     private async Task StopPlaybackCoreAsync()
     {
+        localTimingLog.Stop();
+        Volatile.Write(ref groupPlaybackReference, null);
         playback?.Cancel();
         try
         {
@@ -329,6 +336,9 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
                 if (!beat && audition is null) BeginTrackLoudnessSession();
                 allowLocalToggle = localToggle;
                 calibrating = beat;
+                var playbackReference = assignments.Count > 0 && !beat && audition is null
+                    ? new MiPlayTheaterPlaybackReference() : null;
+                Volatile.Write(ref groupPlaybackReference, playbackReference);
                 Volatile.Write(ref feedLocal, assignments.Count == 0 ? 1 : 0);
                 SetLocalOutput(startLocal);
                 localTransferred = true;
@@ -347,7 +357,8 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
                 else
                 {
                     await group.StartAsync(source, assignments, controller.GetOnlineTheaterSpeakers(),
-                        controller.Snapshot.AudioBitRate, token, preparedMixes);
+                        controller.Snapshot.AudioBitRate, token, preparedMixes, playbackReference);
+                    if (playbackReference is not null) localTimingLog.Start();
                 }
             }
             catch
@@ -426,7 +437,32 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             throw new InvalidOperationException("请选择可用的电脑播放设备。");
         mix ??= row.GetMix();
         ValidateMix(mix, device.Name);
-        return new(id, mix, row.EffectiveDelay(controller.Synchronization, MiPlay.Desktop.OutputSynchronization.LocalKey(id)), row.VolumePercent, captureId);
+        return new(id, mix, row.EffectiveDelay(controller.Synchronization, MiPlay.Desktop.OutputSynchronization.LocalKey(id)),
+            row.VolumePercent, captureId, ReadLocalSyncReference);
+    }
+
+    private WindowsTheaterSyncAnchor? ReadLocalSyncReference() =>
+        Volatile.Read(ref groupPlaybackReference)?.Latest is { } sample
+            ? new(sample.SourceSample, sample.PresentationTimestamp, sample.Epoch, sample.PublishedTimestamp) : null;
+
+    private void ReportLocalPlaybackTiming()
+    {
+        if (playback?.IsCancellationRequested != false) return;
+        if (unifiedLocals is { } outputs)
+        {
+            foreach (var id in outputs.ActiveEndpointIds)
+                if (outputs.GetSyncDiagnostics(id) is { } reading) LogLocalTiming(id, reading);
+        }
+        WindowsTheaterLocalOutput? local;
+        lock (localGate) local = localOutput;
+        if (local?.SyncDiagnostics is { } legacyReading && localRow?.Device.SelectedItem is OutputChoice { Key: { } legacyId })
+            LogLocalTiming(legacyId, legacyReading);
+    }
+
+    private void LogLocalTiming(string id, WindowsTheaterEndpointSyncDiagnostics reading)
+    {
+        group.ReportLocalPlaybackTiming(FormattableString.Invariant(
+            $"endpoint={id};sampleTicks={reading.StopwatchTicks};tickFrequency={Stopwatch.Frequency};sourceSample={reading.PlayedSourceSample:F2};following={reading.FollowingReference};referenceEpoch={reading.ReferenceEpoch};phaseMs={reading.PhaseErrorMilliseconds:F3};correctionPpm={reading.CorrectionPpm:F1};bufferedFrames={reading.BufferedFrames};underflows={reading.Underflows};reprimes={reading.Reprimes};discardedFrames={reading.SafetyDiscardedFrames}"));
     }
 
     private void SetLocalOutput(WindowsTheaterLocalOutput? next)

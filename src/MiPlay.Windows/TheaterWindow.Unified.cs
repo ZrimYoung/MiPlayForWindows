@@ -280,7 +280,8 @@ public sealed partial class TheaterWindow
     {
         if (unifiedLocals is not null) return;
         unifiedLocals = new(settings => UnifiedLocalFactory?.Invoke(settings) ?? new WindowsTheaterLocalOutput(
-            settings.EndpointId, settings.Mix, settings.DelayMilliseconds, settings.Volume, settings.CaptureEndpointId));
+            settings.EndpointId, settings.Mix, settings.DelayMilliseconds, settings.Volume, settings.CaptureEndpointId,
+            ReadLocalSyncReference));
         unifiedLocals.OutputFailed += (id, ex) => DispatcherQueue.TryEnqueue(() =>
         {
             if (!unifiedSession) return;
