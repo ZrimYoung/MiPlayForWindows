@@ -29,6 +29,7 @@ internal static class WindowsUiValidation
 {
     private static readonly List<PreviewSession> Sessions = [];
     private static readonly List<string> Checks = [];
+    private static int theaterEncoderStarts;
     private static NoAudioPlatform? audio;
     private static string? profileDirectory;
     private static PreviewDiscovery? previewDiscovery;
@@ -469,9 +470,12 @@ internal static class WindowsUiValidation
             localRow.IsSelected = false;
             pairRow.IsSelected = true;
             var currentSessions = Sessions.Count;
+            var encoderStarts = Volatile.Read(ref theaterEncoderStarts);
             await outputs.StartStopAsync();
             Check(outputs.IsPlaying && Sessions.Count == currentSessions + 2,
                 $"同一端点启动网络平滑切换验证：{outputs.Error}");
+            Check(Volatile.Read(ref theaterEncoderStarts) == encoderStarts + 2,
+                "立体声组合只为左右两路启动编码器");
             var pair = Sessions.Skip(currentSessions).ToArray();
             modes.SelectedItem = modes.Items[1];
             await outputs.ApplyModeAsync();
@@ -1016,7 +1020,11 @@ internal static class WindowsUiValidation
 
     private sealed class PreviewEncoderFactory : IAacEncoderFactory
     {
-        public IAacEncoder Start(string executablePath, int bitRate) => new PreviewEncoder();
+        public IAacEncoder Start(string executablePath, int bitRate)
+        {
+            Interlocked.Increment(ref theaterEncoderStarts);
+            return new PreviewEncoder();
+        }
     }
     private sealed class PreviewEncoder : IAacEncoder
     {

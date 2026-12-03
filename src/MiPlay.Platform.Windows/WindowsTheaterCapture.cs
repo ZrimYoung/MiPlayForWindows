@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using MiPlay.Core.Audio;
@@ -98,15 +99,64 @@ public static class WindowsTheaterCapture
 
     internal static async IAsyncEnumerable<TheaterAudioBlock> ReadWithRouteLeaseAsync(
         IAsyncEnumerable<TheaterAudioBlock> source, Func<IDisposable>? acquire,
-        [EnumeratorCancellation] CancellationToken token = default)
+        [EnumeratorCancellation] CancellationToken token = default, TimeProvider? timeProvider = null)
     {
         token.ThrowIfCancellationRequested();
         using var lease = acquire?.Invoke();
-        await foreach (var block in source.WithCancellation(token).ConfigureAwait(false))
+        if (lease is not WindowsDefaultRouteLease route)
         {
-            if (lease is WindowsDefaultRouteLease route && !route.IsCurrent)
-                throw new InvalidOperationException("系统默认输出已改变，请停止投放并重新选择虚拟音频设备。");
-            yield return block;
+            await foreach (var block in source.WithCancellation(token).ConfigureAwait(false))
+                yield return block;
+            yield break;
+        }
+
+        using var active = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var routeFailure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watcher = WatchRouteAsync(route, timeProvider ?? TimeProvider.System, active, routeFailure);
+        try
+        {
+            await using var reader = source.GetAsyncEnumerator(active.Token);
+            while (true)
+            {
+                bool moved;
+                try { moved = await reader.MoveNextAsync().ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested && routeFailure.Task.IsCompletedSuccessfully)
+                {
+                    ExceptionDispatchInfo.Throw(routeFailure.Task.Result);
+                    throw;
+                }
+                token.ThrowIfCancellationRequested();
+                if (routeFailure.Task.IsCompletedSuccessfully) ExceptionDispatchInfo.Throw(routeFailure.Task.Result);
+                if (!moved) break;
+                yield return reader.Current;
+            }
+        }
+        finally
+        {
+            await active.CancelAsync().ConfigureAwait(false);
+            await watcher.ConfigureAwait(false);
+        }
+    }
+
+    private static async Task WatchRouteAsync(WindowsDefaultRouteLease route, TimeProvider timeProvider,
+        CancellationTokenSource active, TaskCompletionSource<Exception> failure)
+    {
+        // Route validation calls Core Audio. Keep it independent of capture reads and rate-limit the probe.
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500), timeProvider);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(active.Token).ConfigureAwait(false))
+            {
+                if (!route.IsCurrent)
+                    throw new InvalidOperationException("系统默认输出已改变，请停止投放并重新选择虚拟音频设备。");
+            }
+        }
+        catch (OperationCanceledException) when (active.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (active.IsCancellationRequested) return;
+            failure.TrySetResult(error);
+            await active.CancelAsync().ConfigureAwait(false);
         }
     }
 
