@@ -68,7 +68,7 @@ public static class WindowsTheaterApplicationCapture
             TheaterChannel[] stereo = [TheaterChannel.FrontLeft, TheaterChannel.FrontRight];
             var peaks = new float[2];
             var busPeaks = new float[8];
-            long sample = 0, discontinuities = 0, overruns = 0;
+            long sample = 0, inputFlags = 0, overruns = 0;
             double maximumProcessing = 0;
             var meter = Stopwatch.StartNew();
             while (true)
@@ -87,7 +87,7 @@ public static class WindowsTheaterApplicationCapture
                 }
                 var dropped = buffer.Overruns;
                 var gap = frame.CaptureDiscontinuity || dropped != overruns;
-                if (gap) discontinuities++;
+                if (frame.CaptureDiscontinuity) inputFlags++;
                 overruns = dropped;
                 var source = new TheaterAudioBlock(sample, stereo, pcm, gap);
                 var block = surround.Process(WindowsTheaterCapture.ApplyPreprocess(source, preprocess));
@@ -97,8 +97,8 @@ public static class WindowsTheaterApplicationCapture
                 maximumProcessing = Math.Max(maximumProcessing, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                 if (meter.ElapsedMilliseconds >= 200)
                 {
-                    notify(new(48000, 16, 3, stereo, peaks.ToArray(), discontinuities, 0, maximumProcessing)
-                        { BusPeaks = busPeaks.ToArray() });
+                    notify(new(48000, 16, 3, stereo, peaks.ToArray(), inputFlags + overruns, 0, maximumProcessing)
+                        { BusPeaks = busPeaks.ToArray(), InputDiscontinuityFlags = inputFlags, DroppedCaptureBlocks = overruns });
                     Array.Clear(peaks);
                     Array.Clear(busPeaks);
                     meter.Restart();

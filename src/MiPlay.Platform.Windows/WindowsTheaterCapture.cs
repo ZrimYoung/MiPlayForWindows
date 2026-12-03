@@ -29,6 +29,9 @@ public sealed record TheaterCaptureReading(
     public uint? SourceChannelMask { get; init; }
     public bool LayoutAssumed { get; init; }
     public bool IsLoopback { get; init; }
+    public long InputDiscontinuityFlags { get; init; }
+    public long DroppedCaptureBlocks { get; init; }
+    public long CaptureReopenAttempts { get; init; }
 }
 
 /// <summary>Reads recording PCM or a playback endpoint's raw loopback PCM without a stereo adapter.</summary>
@@ -174,7 +177,7 @@ public static class WindowsTheaterCapture
             {
                 if (progress.NextSample - before > TheaterAudioBlock.SampleRate) retry = 0;
                 if (retry >= 4) throw;
-                progress.Discontinuities++;
+                progress.ReopenAttempts++;
                 progress.PendingDiscontinuity = true;
                 if (progress.OutputChannels is { } channels)
                 {
@@ -241,7 +244,7 @@ public static class WindowsTheaterCapture
                     if ((flags & AudioClientBufferFlags.DataDiscontinuity) != 0 && progress.NextSample > 0)
                     {
                         decoder.Reset();
-                        progress.Discontinuities++;
+                        progress.InputFlags++;
                         progress.PendingDiscontinuity = true;
                     }
                     for (var channel = 0; channel < peaks.Length; channel++)
@@ -266,7 +269,7 @@ public static class WindowsTheaterCapture
                                     busPeaks[ch] = Math.Max(busPeaks[ch], Math.Abs(block.InterleavedSamples[i]));
                         }
                         progress.PendingDiscontinuity = !output.TryWrite(block);
-                        if (progress.PendingDiscontinuity) progress.Discontinuities++;
+                        if (progress.PendingDiscontinuity) progress.DroppedBlocks++;
                         else progress.NextSample += block.FrameCount;
                     }
                     maximumProcessing = Math.Max(maximumProcessing, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
@@ -275,7 +278,9 @@ public static class WindowsTheaterCapture
                         onReading(new(format.SampleRate, format.BitsPerSample, decoder.Mask, decoder.Channels,
                             peaks.ToArray(), progress.Discontinuities, clippedSamples, maximumProcessing)
                             { BusPeaks = busPeaks.ToArray(), SourceChannelMask = decoder.SourceMask,
-                                LayoutAssumed = decoder.LayoutAssumed, IsLoopback = loopback });
+                                LayoutAssumed = decoder.LayoutAssumed, IsLoopback = loopback,
+                                InputDiscontinuityFlags = progress.InputFlags, DroppedCaptureBlocks = progress.DroppedBlocks,
+                                CaptureReopenAttempts = progress.ReopenAttempts });
                         Array.Clear(peaks);
                         Array.Clear(busPeaks);
                         meter.Restart();
@@ -360,7 +365,8 @@ public static class WindowsTheaterCapture
     {
         internal long NextSample;
         internal bool PendingDiscontinuity;
-        internal long Discontinuities;
+        internal long InputFlags, DroppedBlocks, ReopenAttempts;
+        internal long Discontinuities => InputFlags + DroppedBlocks + ReopenAttempts;
         internal IReadOnlyList<TheaterChannel>? OutputChannels;
     }
 }

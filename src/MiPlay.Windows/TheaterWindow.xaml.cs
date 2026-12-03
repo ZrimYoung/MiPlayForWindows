@@ -567,7 +567,12 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             (reading.LayoutAssumed ? $" · 按 0x{reading.ChannelMask:X} 布局解释（设备未声明）" : "");
         ChannelLevels.Text = string.Join("    ", reading.Channels.Zip(reading.Peaks,
             (channel, peak) => $"{ChannelName(channel)} {(peak > .0001f ? $"{20 * Math.Log10(peak):F0} dBFS" : "—")}"));
-        CaptureDetails.Text = $"采集断续 {reading.Discontinuities} · 超满幅样本 {reading.ClippedSamples} · 处理峰值 {reading.MaximumProcessingMilliseconds:F2} ms";
+        var issues = new List<string>(3);
+        if (reading.InputDiscontinuityFlags > 0) issues.Add($"输入标记 {reading.InputDiscontinuityFlags}");
+        if (reading.DroppedCaptureBlocks > 0) issues.Add($"缓冲丢包 {reading.DroppedCaptureBlocks}");
+        if (reading.CaptureReopenAttempts > 0) issues.Add($"采集重开 {reading.CaptureReopenAttempts}");
+        var reasons = issues.Count > 0 ? $"（{string.Join("、", issues)}）" : "";
+        CaptureDetails.Text = $"采集断续 {reading.Discontinuities}{reasons} · 超满幅样本 {reading.ClippedSamples} · 处理峰值 {reading.MaximumProcessingMilliseconds:F2} ms";
     });
 
     private static string ChannelName(TheaterChannel channel) => channel switch

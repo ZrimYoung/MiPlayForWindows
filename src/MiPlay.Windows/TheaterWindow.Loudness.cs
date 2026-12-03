@@ -218,7 +218,7 @@ public sealed partial class TheaterWindow
         LoudnessSummary.Text = !current.Enabled ? "使用原始响度" :
             $"{label} · {current.GainDb:+0.0;-0.0;0.0} dB · 整首固定";
         LoudnessTrackTitle.Text = loudnessMetadataMissing && identified ? "媒体信息暂不可用 · 保持上次固定增益" :
-            identified ? current.Title : "暂无曲目信息 · 仅使用固定格式预设";
+            identified ? current.Title : "暂无曲目信息 · 使用基础增益";
         var editable = identified && current.Enabled && !loudnessMetadataMissing && audition is null && !calibrating;
         LoudnessKind.IsEnabled = LoudnessGain.IsEnabled = LoudnessApply.IsEnabled = LoudnessEarlier.IsEnabled =
             LoudnessLater.IsEnabled = LoudnessAutomatic.IsEnabled = editable;

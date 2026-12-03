@@ -56,16 +56,57 @@ public sealed class TheaterStereoDelayTests(ITestOutputHelper output)
         Assert.Equal(.52f, Read(delay, 10)[^1].Left, 5);
     }
 
+    [Fact]
+    public void ContiguousCaptureFlagDoesNotForceAnother750MillisecondsOfBuffering()
+    {
+        var delay = new TheaterStereoDelay(750, 100);
+        delay.Push(Constant(800, .6f, -.3f), 0, false);
+        Assert.Equal(new TheaterStereoFrame(.6f, -.3f), Read(delay, 20)[^1]);
+
+        // WASAPI and process capture number the next block consecutively even
+        // when they report an interruption. Old PCM must still reach the sink.
+        delay.Push(Constant(20, .3f, -.15f), Frames(800), true);
+        Assert.Equal(Frames(800), delay.BufferedFrames);
+        Assert.All(Read(delay, 780), frame => Assert.Equal(new TheaterStereoFrame(.6f, -.3f), frame));
+
+        var splice = Read(delay, 20);
+        Assert.InRange(splice[0].Left, .59f, .6f);
+        Assert.Equal(new TheaterStereoFrame(.3f, -.15f), splice[^1]);
+        Assert.Equal(0, delay.Underflows);
+        Assert.Equal(0, delay.SafetyDiscardedFrames);
+    }
+
+    [Fact]
+    public void ShortTimestampGapInsertsOnlyItsOwnDurationAtThePlaybackBoundary()
+    {
+        var delay = new TheaterStereoDelay(600, 100);
+        delay.Push(Constant(650, .6f, -.3f), 0, false);
+        Assert.Equal(new TheaterStereoFrame(.6f, -.3f), Read(delay, 50)[^1]);
+
+        delay.Push(Constant(20, .3f, -.15f), Frames(662), false);
+        Assert.Equal(Frames(632), delay.BufferedFrames);
+        Assert.All(Read(delay, 600), frame => Assert.Equal(new TheaterStereoFrame(.6f, -.3f), frame));
+        var gap = Read(delay, 12);
+        Assert.InRange(gap[0].Left, .59f, .6f);
+        Assert.Equal(default, gap[^1]);
+
+        var resumed = Read(delay, 20);
+        Assert.InRange(resumed[0].Left, 0, .01f);
+        Assert.Equal(new TheaterStereoFrame(.3f, -.15f), resumed[^1]);
+        Assert.Equal(0, delay.Underflows);
+    }
+
     [Theory]
-    [InlineData(false, 1)]
+    [InlineData(false, -1)]
+    [InlineData(false, 4801)]
     [InlineData(true, 0)]
-    public void SourceDiscontinuityPurgesStaleQueuedFrames(bool explicitDiscontinuity, int frameGap)
+    public void TimelineResetPurgesStaleQueuedFrames(bool resetTimeline, int frameGap)
     {
         var delay = new TheaterStereoDelay(0, 100);
         delay.Push(Constant(60, .7f, .7f), 0, false);
         Assert.Equal(.7f, Read(delay, 10)[^1].Left);
 
-        delay.Push(Constant(20, -.3f, .2f), Frames(60) + frameGap, explicitDiscontinuity);
+        delay.Push(Constant(20, -.3f, .2f), Frames(60) + frameGap, false, resetTimeline);
         Assert.Equal(0, Read(delay, 8)[^1].Left);
 
         delay.Push(Constant(15, -.3f, .2f), Frames(80) + frameGap, false);
@@ -224,7 +265,11 @@ public sealed class TheaterStereoDelayTests(ITestOutputHelper output)
         Assert.InRange(offsetMaximum - offsetMinimum, 0, Frames(40));
         var beforeReset = delay.ClockCorrectionPpm;
         Assert.NotEqual(0, beforeReset);
-        delay.Push(input, (long)captureIndex * input.Length, true);
+        var buffered = delay.BufferedFrames;
+        delay.Push(input, (long)captureIndex++ * input.Length, true);
+        Assert.Equal(beforeReset, delay.ClockCorrectionPpm);
+        Assert.Equal(buffered + input.Length, delay.BufferedFrames);
+        delay.Push(input, (long)captureIndex * input.Length, false, resetTimeline: true);
         Assert.Equal(0, delay.ClockCorrectionPpm);
         Assert.Equal(input.Length, delay.BufferedFrames);
     }

@@ -45,8 +45,10 @@ public sealed class TrackLoudnessTests
         Assert.Null(silent.IntegratedLufs);
     }
 
-    [Fact]
-    public void FirstPlayUsesOnePresetThenReplayUsesCompleteLearnedLoudness()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FirstPlayUsesOnePresetThenReplayUsesCompleteLearnedLoudness(bool paddedStereo)
     {
         var processor = new TrackLoudnessProcessor();
         processor.SetOptions(Enabled with { StereoPresetDb = 3 });
@@ -54,7 +56,7 @@ public sealed class TrackLoudnessTests
         for (var second = 0; second < 30; second++)
         {
             processor.UpdateTrack(Track("quiet", second));
-            processor.Process(Tone(second * 48000, 1, second < 15 ? .02f : .04f, Stereo));
+            processor.Process(Input(second * 48000, second < 15 ? .02f : .04f));
             Assert.Equal(3, processor.Current.GainDb);
             Assert.False(processor.Current.HasLearned);
         }
@@ -62,14 +64,33 @@ public sealed class TrackLoudnessTests
         processor.EndSession();
         Assert.Single(processor.ExportState().Measurements);
         processor.UpdateTrack(Track("quiet", 0));
-        processor.Process(Tone(0, 1, .02f, Stereo));
+        processor.Process(Input(0, .02f));
         var fixedGain = processor.Current.GainDb;
         Assert.InRange(fixedGain, 7, 18);
         Assert.True(processor.Current.HasLearned);
         Assert.Equal("learned", processor.Current.GainSource);
         processor.UpdateTrack(Track("quiet", 1));
-        processor.Process(Tone(48000, 1, .4f, Stereo));
+        processor.Process(Input(48000, .4f));
         Assert.Equal(fixedGain, processor.Current.GainDb);
+
+        TheaterAudioBlock Input(long firstSample, float amplitude) => paddedStereo
+            ? Tone(firstSample, 1, amplitude, TheaterAudioBlock.Surround71Layout, frontOnly: true)
+            : Tone(firstSample, 1, amplitude, Stereo);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnmeasuredAutomaticTrackNeverInfersTheBoostPresetFromAnEightChannelEndpoint(bool activeSurround)
+    {
+        var processor = new TrackLoudnessProcessor();
+        processor.SetOptions(Enabled with { MultichannelPresetDb = 9 });
+        processor.UpdateTrack(Track("mix", 0));
+        var input = Tone(0, 1, .1f, TheaterAudioBlock.Surround71Layout, frontOnly: !activeSurround);
+        Assert.Same(input, processor.Process(input));
+        Assert.Equal(8, processor.Current.RawChannelCount);
+        Assert.Equal(0, processor.Current.GainDb);
+        Assert.Equal("preset", processor.Current.GainSource);
     }
 
     [Fact]
@@ -78,6 +99,7 @@ public sealed class TrackLoudnessTests
         var processor = new TrackLoudnessProcessor();
         processor.SetOptions(Enabled);
         processor.UpdateTrack(Track("multi", 0));
+        processor.SetTrackKind(TrackLoudnessKind.Multichannel);
         var input = new TheaterAudioBlock(4321, TheaterAudioBlock.Surround71Layout,
             [.01f, -.02f, .03f, -.04f, .05f, -.06f, .07f, -.08f]);
         var output = processor.Process(input);
@@ -197,7 +219,7 @@ public sealed class TrackLoudnessTests
         processor.UpdateTrack(Track("source-A", 0));
         processor.Process(Tone(0, 1, .1f, TheaterAudioBlock.Surround71Layout));
         Assert.False(processor.Current.HasLearned);
-        Assert.Equal(6, processor.Current.GainDb);
+        Assert.Equal(0, processor.Current.GainDb);
         processor.EndSession();
         processor.UpdateTrack(Track("source-B", 0));
         processor.Process(Tone(0, 1, .1f, Stereo));
@@ -325,16 +347,16 @@ public sealed class TrackLoudnessTests
     }
 
     [Fact]
-    public void MissingMetadataStillUsesFixedFormatPresetWithoutLearningOrRememberingSong()
+    public void MissingMetadataUsesBaseGainWithoutLearningOrRememberingSong()
     {
         var processor = new TrackLoudnessProcessor();
-        processor.SetOptions(Enabled with { MultichannelPresetDb = 9 });
+        processor.SetOptions(Enabled with { StereoPresetDb = 2, MultichannelPresetDb = 9 });
         processor.Process(Tone(0, 1, .01f, TheaterAudioBlock.Surround71Layout));
-        Assert.Equal(9, processor.Current.GainDb);
+        Assert.Equal(2, processor.Current.GainDb);
         Assert.Equal("preset", processor.Current.GainSource);
         Assert.False(processor.Current.CanLearn);
         processor.SetManualGain(3);
-        Assert.Equal(9, processor.Current.GainDb);
+        Assert.Equal(2, processor.Current.GainDb);
         processor.EndSession();
         Assert.Empty(processor.ExportState().Measurements);
         Assert.Empty(processor.ExportState().Overrides);
@@ -426,13 +448,15 @@ public sealed class TrackLoudnessTests
     private static TrackLoudnessMeasurement Measurement(string key, IReadOnlyList<TheaterChannel> channels, double lufs, double peak) =>
         new(key, string.Join(",", channels.Select(channel => (int)channel)) + ":0", lufs, peak, 30, 30);
 
-    private static TheaterAudioBlock Tone(long first, int seconds, float amplitude, IReadOnlyList<TheaterChannel> channels)
+    private static TheaterAudioBlock Tone(long first, int seconds, float amplitude, IReadOnlyList<TheaterChannel> channels, bool frontOnly = false)
     {
         var samples = new float[seconds * 48000 * channels.Count];
         for (var frame = 0; frame < seconds * 48000; frame++)
         {
             var value = amplitude * (float)Math.Sin(2 * Math.PI * 997 * (first + frame) / 48000);
-            for (var channel = 0; channel < channels.Count; channel++) samples[frame * channels.Count + channel] = value;
+            for (var channel = 0; channel < channels.Count; channel++)
+                if (!frontOnly || channels[channel] is TheaterChannel.FrontLeft or TheaterChannel.FrontRight)
+                    samples[frame * channels.Count + channel] = value;
         }
         return new(first, channels, samples);
     }

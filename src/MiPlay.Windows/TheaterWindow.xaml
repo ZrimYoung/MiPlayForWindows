@@ -59,10 +59,10 @@
                           OnContent="开启" OffContent="关闭" AutomationProperties.Name="按曲目均衡响度" Toggled="OnLoudnessEnabled" />
           </Grid>
           <TextBlock x:Name="LoudnessTrackTitle" Text="等待曲目信息" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
-          <ComboBox x:Name="LoudnessKind" Header="本曲素材类型" HorizontalAlignment="Left" MaxWidth="400" SelectionChanged="OnLoudnessKindChanged"
-                    ToolTipService.ToolTip="自动按输入声道数取预设。立体声经多声道端点播放，或杜比已转为双声道时，可手动指定。"
-                    AutomationProperties.HelpText="自动按输入声道数取预设，也可以手动指定本曲类型。">
-            <ComboBoxItem Content="自动（按输入声道数）" /><ComboBoxItem Content="立体声" /><ComboBoxItem Content="杜比／多声道" />
+          <ComboBox x:Name="LoudnessKind" Header="本曲响度方案" HorizontalAlignment="Left" MaxWidth="400" SelectionChanged="OnLoudnessKindChanged"
+                    ToolTipService.ToolTip="自动首次使用基础增益，学完整首后重播时按实测响度调整。多声道预设可手动选择。"
+                    AutomationProperties.HelpText="自动首次使用基础增益，有整曲测量后重播时按实测响度调整。">
+            <ComboBoxItem Content="自动（实测响度）" /><ComboBoxItem Content="立体声预设" /><ComboBoxItem Content="多声道预设" />
           </ComboBox>
           <StackPanel Spacing="4">
             <TextBlock Text="本曲固定增益（dB）" />
@@ -98,11 +98,11 @@
               <ComboBoxItem Content="−16 LUFS" Tag="-16" />
               <ComboBoxItem Content="−14 LUFS" Tag="-14" />
             </ComboBox>
-            <ComboBox x:Name="StereoPreset" Grid.Row="1" Grid.ColumnSpan="3" Header="首次立体声增益" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
+            <ComboBox x:Name="StereoPreset" Grid.Row="1" Grid.ColumnSpan="3" Header="基础增益（首次）" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
               <ComboBoxItem Content="0 dB · 原始音量" Tag="0" /><ComboBoxItem Content="+3 dB" Tag="3" />
               <ComboBoxItem Content="+6 dB" Tag="6" /><ComboBoxItem Content="+9 dB" Tag="9" /><ComboBoxItem Content="+12 dB" Tag="12" />
             </ComboBox>
-            <ComboBox x:Name="MultichannelPreset" Grid.Row="2" Grid.ColumnSpan="3" Header="首次多声道增益" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
+            <ComboBox x:Name="MultichannelPreset" Grid.Row="2" Grid.ColumnSpan="3" Header="手选多声道增益" HorizontalAlignment="Stretch" SelectionChanged="OnLoudnessPresetChanged">
               <ComboBoxItem Content="0 dB · 原始音量" Tag="0" /><ComboBoxItem Content="+3 dB" Tag="3" />
               <ComboBoxItem Content="+6 dB · 默认" Tag="6" /><ComboBoxItem Content="+9 dB" Tag="9" /><ComboBoxItem Content="+12 dB" Tag="12" />
             </ComboBox>

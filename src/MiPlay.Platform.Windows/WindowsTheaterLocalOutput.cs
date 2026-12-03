@@ -87,7 +87,7 @@ public sealed class WindowsTheaterLocalOutput : IWindowsTheaterLocalOutput
             }
 
             buffer.Push(mixedFrames.AsSpan(0, usableFrames), block.FirstSample + skippedFrames,
-                layoutChanged || block.Discontinuity || skippedFrames != 0);
+                block.Discontinuity, resetTimeline: layoutChanged || skippedFrames != 0);
             if (output is null) StartPlayback();
         }
     }
@@ -216,6 +216,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private const int HeadroomFrames = 250 * FramesPerMillisecond;
     private const int StartupFrames = 35 * FramesPerMillisecond;
     private const int FadeFrames = 5 * FramesPerMillisecond;
+    private const int MaximumConcealableGapFrames = 100 * FramesPerMillisecond;
     private const int InterpolationTaps = 16;
     private const int InterpolationHistory = InterpolationTaps / 2 - 1;
     private const int InterpolationPhases = 1024;
@@ -224,6 +225,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
 
     private readonly object gate = new();
     private readonly TheaterStereoFrame[] ring = new TheaterStereoFrame[CapacityFrames];
+    private readonly Queue<long> spliceSamples = new();
     private readonly TheaterLocalClockRecovery clockRecovery = new();
     private int delayFrames;
     private int queuedFrames;
@@ -232,6 +234,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private float volume;
     private bool primed;
     private long? nextSample;
+    private long headSample;
     private bool splice;
     private bool wasReadingAudio;
     private int fadeFramesRemaining;
@@ -284,32 +287,50 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         lock (gate) volume = Math.Clamp(percent, 0, 100) / 100f;
     }
 
-    public void Push(ReadOnlySpan<TheaterStereoFrame> frames, long firstSample, bool discontinuity)
+    public void Push(ReadOnlySpan<TheaterStereoFrame> frames, long firstSample, bool discontinuity, bool resetTimeline = false)
     {
+        if (frames.IsEmpty) return;
         lock (gate)
         {
-            if (discontinuity || (nextSample is { } expected && firstSample != expected))
+            var sampleGap = firstSample - (nextSample ?? firstSample);
+            if (nextSample is null || resetTimeline || sampleGap < 0 || sampleGap > MaximumConcealableGapFrames)
             {
-                queuedFrames = head = pauseFrames = 0;
-                primed = false;
-                splice = true;
-                readPhase = 0; historyFrames = 0;
-                clockRecovery.Reset();
+                ResetTimeline(firstSample);
+                sampleGap = 0;
             }
 
             nextSample = firstSample + frames.Length;
+            var gapFrames = (int)sampleGap;
             // A slow render device cannot accumulate an ever-growing offset.
             var queueLimit = delayFrames + HeadroomFrames;
-            if (frames.Length > queueLimit)
+            var excess = Math.Max(0L, (long)queuedFrames + gapFrames + frames.Length - queueLimit);
+            if (excess > 0)
             {
-                safetyDiscardedFrames += queuedFrames + frames.Length - queueLimit;
-                Trim(queuedFrames);
-                frames = frames[^queueLimit..];
+                safetyDiscardedFrames += excess;
+                var discardedBuffered = (int)Math.Min(queuedFrames, excess);
+                Trim(discardedBuffered);
+                var discardedIncoming = (int)(excess - discardedBuffered);
+                if (discardedIncoming > 0)
+                {
+                    var discardedGap = Math.Min(gapFrames, discardedIncoming);
+                    gapFrames -= discardedGap;
+                    frames = frames[(discardedIncoming - discardedGap)..];
+                    headSample += discardedIncoming;
+                    splice = true;
+                    readPhase = 0;
+                    historyFrames = 0;
+                    clockRecovery.Reset();
+                }
             }
-            var excess = Math.Max(0, queuedFrames + frames.Length - queueLimit);
-            safetyDiscardedFrames += excess;
-            Trim(excess);
 
+            // A capture flag can mark a join between two contiguous numbered blocks.
+            // Keep the manual-delay queue and smooth the join when playback reaches it.
+            if (gapFrames > 0)
+            {
+                spliceSamples.Enqueue(headSample + queuedFrames);
+                AppendSilence(gapFrames);
+            }
+            if (discontinuity || gapFrames > 0) spliceSamples.Enqueue(headSample + queuedFrames);
             var tail = (head + queuedFrames) % ring.Length;
             var firstLength = Math.Min(frames.Length, ring.Length - tail);
             frames[..firstLength].CopyTo(ring.AsSpan(tail));
@@ -317,6 +338,27 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             queuedFrames += frames.Length;
             historyFrames = Math.Min(historyFrames, ring.Length - queuedFrames);
         }
+    }
+
+    private void ResetTimeline(long firstSample)
+    {
+        queuedFrames = head = pauseFrames = 0;
+        headSample = firstSample;
+        primed = false;
+        splice = true;
+        spliceSamples.Clear();
+        readPhase = 0;
+        historyFrames = 0;
+        clockRecovery.Reset();
+    }
+
+    private void AppendSilence(int frames)
+    {
+        var tail = (head + queuedFrames) % ring.Length;
+        var firstLength = Math.Min(frames, ring.Length - tail);
+        ring.AsSpan(tail, firstLength).Clear();
+        ring.AsSpan(0, frames - firstLength).Clear();
+        queuedFrames += frames;
     }
 
     public int Read(byte[] destination, int offset, int count)
@@ -353,7 +395,15 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         for (var index = 0; index < destination.Length; index++)
         {
             var readAudio = index >= quiet && queuedFrames > 0;
-            if (readAudio) available++;
+            if (readAudio)
+            {
+                available++;
+                while (spliceSamples.TryPeek(out var sample) && sample <= headSample)
+                {
+                    spliceSamples.Dequeue();
+                    splice = true;
+                }
+            }
             if (readAudio != wasReadingAudio || (readAudio && splice))
             {
                 fadeFrom = lastFrame;
@@ -398,6 +448,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         var advance = Math.Min((int)readPhase, queuedFrames);
         readPhase -= advance;
         head = (head + advance) % ring.Length;
+        headSample += advance;
         queuedFrames -= advance;
         historyFrames = Math.Min(InterpolationHistory, historyFrames + advance);
         return frame;
@@ -408,7 +459,9 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         var removed = Math.Clamp(count, 0, queuedFrames);
         if (removed == 0) return;
         head = (head + removed) % ring.Length;
+        headSample += removed;
         queuedFrames -= removed;
+        while (spliceSamples.TryPeek(out var sample) && sample < headSample) spliceSamples.Dequeue();
         splice = true;
         readPhase = 0; historyFrames = 0;
         if (resetClock) clockRecovery.Reset();

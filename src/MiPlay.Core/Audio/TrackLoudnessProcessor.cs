@@ -116,7 +116,7 @@ public sealed class TrackLoudnessProcessor
             SaveOverride(CurrentOverride with { Kind = kind });
             if (gainLocked)
             {
-                // A fixed 7.1 endpoint may carry stereo OR Dolby material. Never reuse a differently tagged pass.
+                // A fixed 7.1 endpoint may carry different mixes. Keep explicitly selected profiles separate.
                 learnValid = false;
                 layoutKey = MakeLayoutKey(layout, kind);
                 learned = measurements.GetValueOrDefault((track.Key, layoutKey));
@@ -299,9 +299,9 @@ public sealed class TrackLoudnessProcessor
         }
         else
         {
-            var kind = CurrentOverride.Kind;
-            var multichannel = kind == TrackLoudnessKind.Multichannel || kind == TrackLoudnessKind.Automatic && layout.Length > 2;
-            gainDb = multichannel ? activeOptions.MultichannelPresetDb : activeOptions.StereoPresetDb;
+            // An endpoint's PCM channel layout cannot identify how the track was mastered or encoded.
+            gainDb = CurrentOverride.Kind == TrackLoudnessKind.Multichannel
+                ? activeOptions.MultichannelPresetDb : activeOptions.StereoPresetDb;
             gainSource = "preset";
         }
         gain = Math.Pow(10, gainDb / 20);
