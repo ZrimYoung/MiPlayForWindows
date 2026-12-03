@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using DLNACast.Core.MiPlay;
 
@@ -43,6 +44,30 @@ public sealed class MediaForwardingTests
             Assert.Equal(update.Lyrics, System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(
                 json.RootElement.GetProperty("mLrc").GetString()!)));
         }
+    }
+
+    [Fact]
+    public void ObservedTrackBoundaryIgnoresProgressLyricsAndTemporaryMetadataWithdrawal()
+    {
+        var media = new MiPlayMediaSnapshot("Song A", "Artist", "Album", "Music", 120000, 0, true);
+        var state = new MiPlayMediaState();
+        state.Update(null);
+        Assert.Null(state.TrackBoundary);
+
+        state.Update(media);
+        var initial = Assert.IsType<MiPlayMediaState.ObservedTrackBoundary>(state.TrackBoundary);
+        Assert.Equal(1, initial.Generation);
+        state.Update(media with { Lyrics = "[00:01.00]Synthetic line", Playing = false, PositionMilliseconds = 1000 });
+        state.Update(null);
+        Assert.Null(state.Read());
+        state.Update(media with { PositionMilliseconds = 1200 });
+        Assert.Equal(initial, state.TrackBoundary);
+
+        var beforeChange = Stopwatch.GetTimestamp();
+        state.Update(media with { Title = "Song B" });
+        var changed = Assert.IsType<MiPlayMediaState.ObservedTrackBoundary>(state.TrackBoundary);
+        Assert.Equal(initial.Generation + 1, changed.Generation);
+        Assert.InRange(changed.StopwatchTicks, beforeChange, Stopwatch.GetTimestamp());
     }
 
     [Fact]

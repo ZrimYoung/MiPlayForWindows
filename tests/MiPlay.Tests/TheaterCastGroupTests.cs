@@ -25,6 +25,15 @@ public sealed class TheaterCastGroupTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var receiver = Speaker("system-native", 11);
             var transport = new Transport();
+            var timing = new MiPlayCastDiagnostics(MiPlayCastState.Streaming, "private track", ProtocolEvidence: "private protocol")
+            {
+                MediaTrackGeneration = 2,
+                MediaTrackObservedAtStopwatchTicks = 500,
+                MaximumCaptureTimestampDeviationMilliseconds = 23.5,
+                SharedOutputPtsCorrectionMicroseconds = 260,
+                SharedOutputTransportAdvance90Khz = 510,
+            };
+            transport.ReportStreaming(timing);
             using var platform = new Output();
             await using (var group = new TheaterCastGroup(platform, new Discovery(receiver), () => transport,
                 () => "fake", new EncoderFactory(), new DesktopStore(directory.FullName)))
@@ -32,8 +41,7 @@ public sealed class TheaterCastGroupTests
                 await group.StartAsync(Input(), [new(receiver.Id, TheaterSpeakerRole.FrontCenter, 1150)],
                     [receiver], cancellationToken: timeout.Token);
                 for (var count = 1; count < 100; count++)
-                    transport.ReportStreaming(new(MiPlayCastState.Streaming, "private track", AccessUnits: count,
-                        ProtocolEvidence: "private protocol"));
+                    transport.ReportStreaming(timing with { AccessUnits = count });
             }
             var lines = await File.ReadAllLinesAsync(Path.Combine(directory.FullName, "diagnostics.jsonl"));
             var line = Assert.Single(lines);
@@ -41,6 +49,11 @@ public sealed class TheaterCastGroupTests
             using var sample = JsonDocument.Parse(line);
             Assert.Equal("theater-audio", sample.RootElement.GetProperty("category").GetString());
             Assert.Equal("Casting", sample.RootElement.GetProperty("state").GetString());
+            Assert.Equal(2, sample.RootElement.GetProperty("MediaTrackGeneration").GetInt64());
+            Assert.Equal(500, sample.RootElement.GetProperty("MediaTrackObservedAtStopwatchTicks").GetInt64());
+            Assert.Equal(23.5, sample.RootElement.GetProperty("MaximumCaptureTimestampDeviationMilliseconds").GetDouble());
+            Assert.Equal(260UL, sample.RootElement.GetProperty("SharedOutputPtsCorrectionMicroseconds").GetUInt64());
+            Assert.Equal(510UL, sample.RootElement.GetProperty("SharedOutputTransportAdvance90Khz").GetUInt64());
             var message = sample.RootElement.GetProperty("message").GetString()!;
             Assert.Contains("speaker=system-native", message);
             Assert.Contains("epoch=1", message);

@@ -837,6 +837,9 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         double maximumInterReceiverSendSkewMilliseconds = 0;
         var minimumEncodedAccessUnitAgeMilliseconds = double.PositiveInfinity;
         double maximumEncodedAccessUnitAgeMilliseconds = 0;
+        double maximumCaptureTimestampDeviationMilliseconds = 0;
+        ulong previousCaptureTimestampMicroseconds = 0;
+        var previousCaptureAccessUnitIndex = -1L;
 
         try
         {
@@ -916,6 +919,14 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                         pacingAccessUnitsSent = accessUnitIndex;
                     }
                 }
+                if (previousCaptureAccessUnitIndex >= 0 && accessUnitIndex == previousCaptureAccessUnitIndex + 1)
+                {
+                    var captureInterval = ((double)mediaMonotonicMicroseconds - previousCaptureTimestampMicroseconds) / 1_000;
+                    maximumCaptureTimestampDeviationMilliseconds = Math.Max(maximumCaptureTimestampDeviationMilliseconds,
+                        Math.Abs(captureInterval - PcmFrameFormat.MiPlayAac.FrameDurationMilliseconds));
+                }
+                previousCaptureTimestampMicroseconds = mediaMonotonicMicroseconds;
+                previousCaptureAccessUnitIndex = accessUnitIndex;
                 var encodedAccessUnitAgeMilliseconds = MiPlayEncodedAccessUnitAge.CalculateMilliseconds(
                     MiPlayWfdMediaClock.ConvertStopwatchTicksToMicroseconds(
                         Stopwatch.GetTimestamp(),
@@ -1191,6 +1202,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                         protocolEvidence = (protocolEvidence is null ? "" : protocolEvidence + " | ") +
                             $"runtimeControl receiver={targetAddress}: " + string.Join(" | ", messages);
                     }
+                    var trackBoundary = mediaState?.TrackBoundary;
                     report(new MiPlayCastDiagnostics(
                         postOpen.Phase == MiPlayLegacyPostOpenPlaybackPhase.Playing
                             ? MiPlayCastState.Streaming
@@ -1243,7 +1255,15 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                         CaptureDiscontinuities: sharedSubscription?.CaptureDiscontinuityCount ?? captureRecovery.DiscontinuityCount,
                         CaptureRecoverySilenceFrames: sharedSubscription?.RecoverySilenceFrameCount ?? captureRecovery.ReplacedSilenceFrameCount,
                         ReceiverReportAgeMilliseconds: receiverReportAge,
-                        CaptureBuffer: captureBufferHealth));
+                        CaptureBuffer: captureBufferHealth)
+                    {
+                        MediaTrackGeneration = trackBoundary?.Generation,
+                        MediaTrackObservedAtStopwatchTicks = trackBoundary?.StopwatchTicks,
+                        MaximumCaptureTimestampDeviationMilliseconds = maximumCaptureTimestampDeviationMilliseconds,
+                        SharedOutputPtsCorrectionCount = outputTimestamp?.CorrectionCount,
+                        SharedOutputPtsCorrectionMicroseconds = outputTimestamp?.TotalCorrectionMicroseconds,
+                        SharedOutputTransportAdvance90Khz = outputTimestamp?.TransportAdvance90Khz,
+                    });
                     minimumMediaSendGapMilliseconds = double.PositiveInfinity;
                     maximumMediaSendGapMilliseconds = 0;
                     lateMediaSends = 0;
@@ -1252,6 +1272,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                     maximumInterReceiverSendSkewMilliseconds = 0;
                     minimumEncodedAccessUnitAgeMilliseconds = double.PositiveInfinity;
                     maximumEncodedAccessUnitAgeMilliseconds = 0;
+                    maximumCaptureTimestampDeviationMilliseconds = 0;
                 }
 
                 accessUnitIndex = accessUnitsSent;

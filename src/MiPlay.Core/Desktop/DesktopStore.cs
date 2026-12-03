@@ -64,6 +64,9 @@ public sealed class DesktopStore
                     diagnostic?.EncoderPendingInputFrames, diagnostic?.EncoderBufferedAccessUnits,
                     diagnostic?.PrePlayDiscardedAccessUnits, diagnostic?.CaptureDiscontinuities,
                     diagnostic?.CaptureRecoverySilenceFrames, diagnostic?.CaptureBuffer, diagnostic?.AccessUnitBufferStarvations,
+                    diagnostic?.MediaTrackGeneration, diagnostic?.MediaTrackObservedAtStopwatchTicks,
+                    diagnostic?.MaximumCaptureTimestampDeviationMilliseconds, diagnostic?.SharedOutputPtsCorrectionCount,
+                    diagnostic?.SharedOutputPtsCorrectionMicroseconds, diagnostic?.SharedOutputTransportAdvance90Khz,
                     diagnostic?.LateMediaSends, diagnostic?.CatchUpMediaSends,
                     diagnostic?.ReceiverReportedLatencyMilliseconds, diagnostic?.ReceiverReportedRtpPacketCount,
                     diagnostic?.ReceiverReportedBitrate, diagnostic?.ReceiverReportAgeMilliseconds

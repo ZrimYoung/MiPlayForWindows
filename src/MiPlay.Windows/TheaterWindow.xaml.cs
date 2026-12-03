@@ -471,7 +471,9 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             $";phaseMs={reading.PhaseErrorMilliseconds:F3};correctionPpm={reading.CorrectionPpm:F1};realignments={reading.CoarseRealignments};lastRealignmentFrames={reading.LastRealignmentFrames}");
         var buffer = FormattableString.Invariant(
             $";bufferedFrames={reading.BufferedFrames};underflows={reading.Underflows};reprimes={reading.Reprimes};discardedFrames={reading.SafetyDiscardedFrames}");
-        group.ReportLocalPlaybackTiming(timing + correction + buffer);
+        var configuredDelay = FormattableString.Invariant(
+            $";configuredDelayMs={reading.ConfiguredDelayMilliseconds};configuredDelayRevision={reading.ConfiguredDelayRevision};configuredDelayChangeTicks={reading.LastConfiguredDelayChangeTicks}");
+        group.ReportLocalPlaybackTiming(timing + correction + buffer + configuredDelay);
     }
 
     private void SetLocalOutput(WindowsTheaterLocalOutput? next)

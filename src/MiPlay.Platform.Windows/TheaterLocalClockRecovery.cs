@@ -11,6 +11,9 @@ internal sealed class TheaterLocalClockRecovery
     private const int WindowFrames = TheaterAudioBlock.SampleRate;
     private const double MaximumPpm = 1_000;
     private const double MaximumStepPpm = 5;
+    private const double NeutralReturnStepPpm = 125;
+    private const int OpposingPhaseFrames = TheaterAudioBlock.SampleRate * 15 / 1000;
+    private const int OpposingWindowsBeforeReturn = 2;
     private const double DeadbandFrames = 24; // Half a millisecond at 48 kHz.
     private const double ReferenceDeadbandFrames = 48;
     private const int LowWaterGuardFrames = TheaterAudioBlock.SampleRate * 60 / 1000;
@@ -22,6 +25,8 @@ internal sealed class TheaterLocalClockRecovery
     private double integralPpm;
     private double referenceIntegralPpm;
     private QueueGuard bufferGuard;
+    private int opposingWindows;
+    private bool returningToNeutral;
 
     internal double CorrectionPpm { get; private set; }
     internal double ReadRate => 1 + CorrectionPpm / 1_000_000;
@@ -53,8 +58,24 @@ internal sealed class TheaterLocalClockRecovery
                 desired = ClampPpm(integralPpm + error * .6);
             }
 
-            // Keep the common slew bound even when the hardware reference falls back to FIFO control.
-            CorrectionPpm += Math.Clamp(desired - CorrectionPpm, -MaximumStepPpm, MaximumStepPpm);
+            if (FollowingReference && bufferGuard == QueueGuard.None &&
+                referencePhaseFrames is { } phase && OpposesCorrection(phase))
+            {
+                if (++opposingWindows >= OpposingWindowsBeforeReturn) RetireOpposingCorrection(phase);
+            }
+            else opposingWindows = 0;
+
+            // Remove a confirmed wrong-way rate faster, without rushing into the opposite rate.
+            // Keep the normal slew limit when the queue needs protection.
+            var returnToNeutral = returningToNeutral && bufferGuard == QueueGuard.None;
+            var step = returnToNeutral ? NeutralReturnStepPpm : MaximumStepPpm;
+            if (returnToNeutral) desired = 0;
+            CorrectionPpm += Math.Clamp(desired - CorrectionPpm, -step, step);
+            if (returningToNeutral && CorrectionPpm == 0)
+            {
+                returningToNeutral = false;
+                integralPpm = referenceIntegralPpm = 0;
+            }
         }
         RestartWindow();
     }
@@ -89,9 +110,20 @@ internal sealed class TheaterLocalClockRecovery
         RestartWindow();
     }
 
+    internal void RetireOpposingCorrection(double phase)
+    {
+        if (returningToNeutral || !OpposesCorrection(phase)) return;
+        returningToNeutral = true;
+        integralPpm = referenceIntegralPpm = 0;
+    }
+
+    private bool OpposesCorrection(double phase) =>
+        Math.Abs(phase) >= OpposingPhaseFrames && CorrectionPpm * phase < 0;
+
     internal void ChangeDelay(int difference)
     {
         if (target is { } established) target = Math.Max(0, established + difference);
+        returningToNeutral = false;
         LoseReference();
         RestartWindow();
     }
@@ -100,6 +132,7 @@ internal sealed class TheaterLocalClockRecovery
     {
         FollowingReference = false;
         referenceIntegralPpm = 0;
+        opposingWindows = 0;
     }
 
     internal void RestartWindow()
@@ -113,6 +146,7 @@ internal sealed class TheaterLocalClockRecovery
         target = null;
         integralPpm = CorrectionPpm = 0;
         bufferGuard = QueueGuard.None;
+        returningToNeutral = false;
         LoseReference();
         RestartWindow();
     }

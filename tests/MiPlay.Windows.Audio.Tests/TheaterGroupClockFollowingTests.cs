@@ -159,10 +159,24 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
         Assert.Equal(90, resumed.PhaseErrorMilliseconds);
         Assert.Equal(1, resumed.Reprimes);
         Assert.Equal(0, resumed.SafetyDiscardedFrames);
+        Assert.Equal(0, resumed.ConfiguredDelayMilliseconds);
+        Assert.Equal(0, resumed.ConfiguredDelayRevision);
+        Assert.Null(resumed.LastConfiguredDelayChangeTicks);
+
+        var beforeChange = Stopwatch.GetTimestamp();
+        delay.SetDelay(20);
+        var afterChange = Stopwatch.GetTimestamp();
+        var changing = RenderAndReadPosition();
+        Assert.Null(changing.PlayedSourceSample);
+        Assert.Equal(20, changing.ConfiguredDelayMilliseconds);
+        Assert.Equal(1, changing.ConfiguredDelayRevision);
+        Assert.InRange(Assert.IsType<long>(changing.LastConfiguredDelayChangeTicks), beforeChange, afterChange);
 
         delay.SetDelay(20);
-        Assert.Null(RenderAndReadPosition().PlayedSourceSample);
-        Assert.Null(RenderAndReadPosition().PlayedSourceSample);
+        var unchanged = RenderAndReadPosition();
+        Assert.Null(unchanged.PlayedSourceSample);
+        Assert.Equal(1, unchanged.ConfiguredDelayRevision);
+        Assert.Equal(changing.LastConfiguredDelayChangeTicks, unchanged.LastConfiguredDelayChangeTicks);
         for (var i = 0; i < 3; i++) Assert.Null(RenderAndReadPosition().PhaseErrorMilliseconds);
         Assert.Equal(0, RenderAndReadPosition().PhaseErrorMilliseconds);
 
@@ -178,11 +192,16 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(-350, 690, 500, true)]
-    [InlineData(-350, 50, 0, false)]
-    [InlineData(160, 320, 0, true)]
+    [InlineData(-350, 690, 500, true, true)]
+    [InlineData(-350, 50, 0, false, true)]
+    [InlineData(160, 320, 0, true, true)]
+    [InlineData(-45, 320, 0, true, false)]
+    [InlineData(45, 320, 0, true, false)]
+    [InlineData(-125, 320, 0, true, false)]
+    [InlineData(125, 320, 0, true, false)]
     public void LargeNetworkClockStepRealignsWithinQueueHeadroomAndRespectsRenderPadding(
-        int stepMilliseconds, int initialDelayMilliseconds, int captureStallMilliseconds, bool fullyRecoverable)
+        int stepMilliseconds, int initialDelayMilliseconds, int captureStallMilliseconds, bool hasSafeHeadroom,
+        bool advancesEpoch)
     {
         const int callbackFrames = 480;
         const int callbackMilliseconds = callbackFrames / FramesPerMillisecond;
@@ -201,8 +220,11 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
         double? finalOffset = null;
         var furthestOppositeMovement = 0d;
         var correctedBy = double.NaN;
+        var boundedRemainder = advancesEpoch ? 0 : Math.Max(0, Math.Abs(stepMilliseconds) - 100);
         int? firstRealignmentSeenAt = null;
         var unsettledHardwareReadings = 0;
+        var previousLevel = 0f;
+        var largestLevelStep = 0f;
         WindowsTheaterEndpointSyncDiagnostics? lastObservation = null;
 
         for (var i = 0; i < 2_000; i++)
@@ -217,6 +239,11 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
                 nextCaptureSample += callbackFrames;
             }
             delay.Read(destination, 0, destination.Length);
+            foreach (var frame in MemoryMarshal.Cast<byte, TheaterStereoFrame>(destination))
+            {
+                largestLevelStep = Math.Max(largestLevelStep, Math.Abs(frame.Left - previousLevel));
+                previousLevel = frame.Left;
+            }
             if (i % 5 != 0) continue;
 
             // The driver is behind the frames that Read has already accepted. A correction
@@ -224,10 +251,10 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
             var heardFrame = Math.Max(0, (long)(i - renderPaddingCallbacks) * callbackFrames);
             var time = (double)firstSample / SampleRate;
             var now = Ticks(time);
-            var epoch = i < clockChangeAt ? 1 : 2;
+            var epoch = advancesEpoch && i >= clockChangeAt ? 2 : 1;
             var expectedGroupSample = firstSample - initialGroupDelayMilliseconds * FramesPerMillisecond;
-            if (epoch == 2) expectedGroupSample += stepMilliseconds * FramesPerMillisecond;
-            var publishedAt = i < captureStallStartsAt || epoch == 2 ? now :
+            if (i >= clockChangeAt) expectedGroupSample += stepMilliseconds * FramesPerMillisecond;
+            var publishedAt = i < captureStallStartsAt || i >= clockChangeAt ? now :
                 Ticks(captureStallStartsAt * callbackMilliseconds / 1_000d);
             var anchor = new WindowsTheaterSyncAnchor(expectedGroupSample, now, epoch, publishedAt);
             lastObservation = delay.ObserveHardwarePosition(heardFrame, now, anchor);
@@ -246,7 +273,7 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
             if (i < clockChangeAt || manuallyCalibratedOffset is not { } calibrated) continue;
 
             var residual = rawOffset - calibrated;
-            if (Math.Abs(residual) <= 25 && double.IsNaN(correctedBy))
+            if (Math.Abs(residual) <= Math.Max(25, boundedRemainder + 3) && double.IsNaN(correctedBy))
                 correctedBy = time - clockChangeAt * callbackMilliseconds / 1_000d;
             furthestOppositeMovement = Math.Max(furthestOppositeMovement, -Math.Sign(stepMilliseconds) * residual);
             finalOffset = rawOffset;
@@ -265,11 +292,21 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
         output.WriteLine(detail);
         Assert.InRange(calibratedOffset - beforeManual, manualDelayChangeMilliseconds - 1,
             manualDelayChangeMilliseconds + 1);
+        Assert.Equal(initialDelayMilliseconds + manualDelayChangeMilliseconds, last.ConfiguredDelayMilliseconds);
+        Assert.Equal(1, last.ConfiguredDelayRevision);
         Assert.True(last.CoarseRealignments == 1 && unsettledHardwareReadings >= 2, detail);
         Assert.Equal(Math.Sign(stepMilliseconds), Math.Sign(last.LastRealignmentFrames));
-        if (fullyRecoverable)
+        Assert.Equal(advancesEpoch ? 2 : 1, last.ReferenceEpoch);
+        if (!advancesEpoch)
         {
-            Assert.True(Math.Abs(settledOffset - calibratedOffset) <= 25, detail);
+            Assert.InRange(Math.Abs(last.LastRealignmentFrames), 40 * FramesPerMillisecond, 100 * FramesPerMillisecond);
+            // A clock correction is bounded even when the surviving phase residual is larger.
+            Assert.InRange(largestLevelStep, 0, .005f);
+        }
+        if (hasSafeHeadroom)
+        {
+            var settledTolerance = advancesEpoch ? 25 : Math.Max(10, boundedRemainder + 3);
+            Assert.True(Math.Abs(settledOffset - calibratedOffset) <= settledTolerance, detail);
             Assert.True(correctedBy <= 12, detail);
         }
         else
@@ -300,6 +337,104 @@ public sealed class TheaterGroupClockFollowingTests(ITestOutputHelper output)
         Assert.Equal(shouldFollow, clock.FollowingReference);
         Assert.Equal(correctionDirection, Math.Sign(clock.CorrectionPpm));
         Assert.InRange(Math.Abs(clock.CorrectionPpm), 0, 5);
+    }
+
+    [Theory]
+    [InlineData(1, 45)]
+    [InlineData(1, 60)]
+    [InlineData(-1, 45)]
+    [InlineData(-1, 60)]
+    public void SustainedOppositePhaseLetsSaturatedCorrectionReturnTowardNeutralPromptly(
+        int originalDirection, int reversedPhaseMilliseconds)
+    {
+        const int queueFrames = 27_000;
+        const int recoverySeconds = 12;
+        var clock = new TheaterLocalClockRecovery();
+        clock.Observe(queueFrames, SampleRate);
+        for (var second = 0; second < 240; second++)
+            clock.Observe(queueFrames, SampleRate, originalDirection * 70 * FramesPerMillisecond);
+        Assert.Equal(originalDirection * 1_000, clock.CorrectionPpm);
+
+        var worstWrongWayPpm = 0d;
+        for (var second = 0; second < recoverySeconds; second++)
+        {
+            clock.Observe(queueFrames, SampleRate, -originalDirection * reversedPhaseMilliseconds * FramesPerMillisecond);
+            worstWrongWayPpm += Math.Max(0, originalDirection * clock.CorrectionPpm);
+            Assert.InRange(clock.CorrectionPpm, -1_000, 1_000);
+        }
+
+        var remainingWrongWayPpm = Math.Max(0, originalDirection * clock.CorrectionPpm);
+        var detail = $"Phase {-originalDirection * reversedPhaseMilliseconds} ms, " +
+            $"correction {clock.CorrectionPpm:F1} ppm after {recoverySeconds} s, " +
+            $"added phase error {worstWrongWayPpm / 1_000:F2} ms.";
+        output.WriteLine(detail);
+        Assert.True(remainingWrongWayPpm <= 250, detail);
+        Assert.True(worstWrongWayPpm / 1_000 < 10, detail);
+    }
+
+    [Fact]
+    public void OneOpposingControlWindowDoesNotTriggerFastRateRecovery()
+    {
+        const int queueFrames = 27_000;
+        var clock = new TheaterLocalClockRecovery();
+        clock.Observe(queueFrames, SampleRate);
+        for (var second = 0; second < 240; second++)
+            clock.Observe(queueFrames, SampleRate, 70 * FramesPerMillisecond);
+        Assert.Equal(1_000, clock.CorrectionPpm);
+
+        clock.Observe(queueFrames, SampleRate, -60 * FramesPerMillisecond);
+        Assert.InRange(clock.CorrectionPpm, 995, 1_000);
+        clock.Observe(queueFrames, SampleRate, 70 * FramesPerMillisecond);
+        Assert.Equal(1_000, clock.CorrectionPpm);
+    }
+
+    [Theory]
+    [InlineData(-120, false)]
+    [InlineData(120, false)]
+    [InlineData(-120, true)]
+    [InlineData(120, true)]
+    public void SingleReferenceOutlierAtCaptureSpliceDoesNotAdjustBufferedAudio(int outlierMilliseconds, bool replayPublication)
+    {
+        const int callbackFrames = 480;
+        const int renderPaddingFrames = 20 * callbackFrames;
+        const int outlierAt = 400;
+        const int referenceEpoch = 7;
+        var delay = new TheaterStereoDelay(350, 100, trackHardwareClock: true);
+        var source = Enumerable.Repeat(new TheaterStereoFrame(.5f, -.25f), callbackFrames).ToArray();
+        var destination = new byte[callbackFrames * 8];
+        WindowsTheaterEndpointSyncDiagnostics? last = null;
+
+        for (var callback = 0; callback <= 800; callback++)
+        {
+            var firstFrame = (long)callback * callbackFrames;
+            delay.Push(source, firstFrame, discontinuity: callback == outlierAt);
+            delay.Read(destination, 0, destination.Length);
+            if (callback % 5 != 0) continue;
+
+            var now = Ticks(firstFrame / (double)SampleRate);
+            var networkSample = firstFrame - 450 * FramesPerMillisecond;
+            var scheduled = now;
+            if (callback == outlierAt || replayPublication && callback > outlierAt && callback <= outlierAt + 20)
+            {
+                // A stalled producer can let the hardware poll see the same bad anchor several times.
+                networkSample = (long)outlierAt * callbackFrames + (outlierMilliseconds - 450) * FramesPerMillisecond;
+                scheduled = Ticks(outlierAt * callbackFrames / (double)SampleRate);
+            }
+            last = delay.ObserveHardwarePosition(Math.Max(0, firstFrame - renderPaddingFrames), now,
+                new(networkSample, scheduled, referenceEpoch, scheduled));
+            if (callback < outlierAt) continue;
+
+            Assert.Equal(0, last.CoarseRealignments);
+            Assert.InRange(Math.Abs(last.CorrectionPpm), 0, 5);
+        }
+
+        var settled = Assert.IsType<WindowsTheaterEndpointSyncDiagnostics>(last);
+        Assert.Equal(referenceEpoch, settled.ReferenceEpoch);
+        Assert.True(settled.FollowingReference);
+        Assert.InRange(Math.Abs(settled.PhaseErrorMilliseconds!.Value), 0, 1);
+        Assert.Equal(0, settled.Underflows);
+        Assert.Equal(0, settled.Reprimes);
+        Assert.Equal(0, settled.SafetyDiscardedFrames);
     }
 
     [Fact]

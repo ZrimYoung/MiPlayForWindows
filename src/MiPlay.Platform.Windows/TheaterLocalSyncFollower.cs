@@ -9,16 +9,25 @@ public readonly record struct WindowsTheaterSyncAnchor(double SourceSample, long
 public sealed record WindowsTheaterEndpointSyncDiagnostics(long StopwatchTicks, double? PlayedSourceSample,
     bool FollowingReference, long? ReferenceEpoch, double? PhaseErrorMilliseconds, double CorrectionPpm,
     int BufferedFrames, int Underflows, int Reprimes, long SafetyDiscardedFrames,
-    int CoarseRealignments, int LastRealignmentFrames);
+    int CoarseRealignments, int LastRealignmentFrames)
+{
+    public int ConfiguredDelayMilliseconds { get; init; }
+    public long ConfiguredDelayRevision { get; init; }
+    public long? LastConfiguredDelayChangeTicks { get; init; }
+}
 
 internal sealed class TheaterLocalSyncFollower
 {
     private const int Rate = TheaterAudioBlock.SampleRate;
     private const int AcquisitionReadings = 4;
     private const double AcquisitionSpread = Rate * .008;
-    private const double StepThreshold = Rate * .060;
+    private const int RequiredStepPublications = 3;
+    internal const int PhaseStepFrames = Rate * 40 / 1000;
     private long? epoch;
     private int acquisitionCount;
+    private int stepPublications;
+    private long? lastStepPublication;
+    private double? lastStepPlayedSample;
     private bool tracking;
     private double minimumDifference, maximumDifference, summedDifference;
     private double? initialDifference;
@@ -26,9 +35,11 @@ internal sealed class TheaterLocalSyncFollower
 
     internal long? ReferenceEpoch => epoch;
     internal bool HasBaseline => initialDifference.HasValue;
+    internal bool ConfirmedPhaseStep { get; private set; }
 
     internal double? Observe(double? playedSourceSample, long stopwatchTicks, WindowsTheaterSyncAnchor? anchor)
     {
+        ConfirmedPhaseStep = false;
         if (playedSourceSample is not { } played || !double.IsFinite(played) || anchor is not { } reference ||
             !double.IsFinite(reference.SourceSample))
         {
@@ -58,23 +69,39 @@ internal sealed class TheaterLocalSyncFollower
         }
         var difference = anticipated - played;
 
-        if (tracking && Math.Abs(difference - initialDifference!.Value - filteredError) > StepThreshold)
-        {
-            // A major splice/stall is a phase step. Seek several coherent readings before
-            // using it, while retaining the initial alignment for this source coordinate system.
-            Suspend();
-        }
         if (!tracking)
         {
             if (!TryAcquire(difference, out var average)) return null;
             initialDifference ??= average;
             filteredError = average - initialDifference.Value;
             tracking = true;
+            ClearAcquisition();
         }
         else
         {
             var error = difference - initialDifference!.Value;
-            filteredError += (error - filteredError) * .2;
+            if (Math.Abs(error - filteredError) >= PhaseStepFrames)
+            {
+                // Do not steer the clock with an unconfirmed jump. A polling timer
+                // can read the same sender anchor more than once.
+                if (played <= lastStepPlayedSample || reference.PublishedTicks < lastStepPublication)
+                {
+                    ClearAcquisition();
+                    return null;
+                }
+                var acquired = TryAcquire(difference, out var average);
+                lastStepPlayedSample = played;
+                if (reference.PublishedTicks != lastStepPublication)
+                {
+                    lastStepPublication = reference.PublishedTicks;
+                    stepPublications++;
+                }
+                if (!acquired || stepPublications < RequiredStepPublications) return null;
+                filteredError = average - initialDifference.Value;
+                ConfirmedPhaseStep = true;
+            }
+            else filteredError += (error - filteredError) * .2;
+            ClearAcquisition();
         }
         return filteredError;
     }
@@ -84,20 +111,27 @@ internal sealed class TheaterLocalSyncFollower
         if (acquisitionCount == 0 || difference < maximumDifference - AcquisitionSpread ||
             difference > minimumDifference + AcquisitionSpread)
         {
+            ClearAcquisition();
             minimumDifference = maximumDifference = difference;
             summedDifference = 0;
-            acquisitionCount = 0;
         }
         minimumDifference = Math.Min(minimumDifference, difference);
         maximumDifference = Math.Max(maximumDifference, difference);
         summedDifference += difference;
         average = summedDifference / ++acquisitionCount;
-        return acquisitionCount == AcquisitionReadings;
+        return acquisitionCount >= AcquisitionReadings;
+    }
+
+    private void ClearAcquisition()
+    {
+        acquisitionCount = stepPublications = 0;
+        lastStepPublication = null;
+        lastStepPlayedSample = null;
     }
 
     internal void Suspend()
     {
-        acquisitionCount = 0;
+        ClearAcquisition();
         tracking = false;
     }
 

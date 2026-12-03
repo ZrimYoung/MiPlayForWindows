@@ -48,12 +48,35 @@ public sealed record MiPlayMediaSnapshot(string Title, string Artist, string Alb
 
 public sealed class MiPlayMediaState
 {
-    private sealed record Sample(MiPlayMediaSnapshot? Value, long Timestamp);
-    private Sample current = new(null, 0);
+    private readonly object updateGate = new();
+    private sealed record Sample(MiPlayMediaSnapshot? Value, long Timestamp, TrackIdentity? LastTrack,
+        ObservedTrackBoundary? TrackBoundary);
+    private readonly record struct TrackIdentity(string Source, string Title, string Artist, string Album);
+    internal readonly record struct ObservedTrackBoundary(long Generation, long StopwatchTicks);
+    private Sample current = new(null, 0, null, null);
+
+    internal ObservedTrackBoundary? TrackBoundary => Volatile.Read(ref current).TrackBoundary;
+
     public void Update(MiPlayMediaSnapshot? value)
     {
         value?.Validate();
-        Volatile.Write(ref current, new(value, Stopwatch.GetTimestamp()));
+        lock (updateGate)
+        {
+            var observedAt = Stopwatch.GetTimestamp();
+            var track = current.LastTrack;
+            var boundary = current.TrackBoundary;
+            // Metadata can be cleared while a player refreshes lyrics, artwork or its current session.
+            if (value is not null)
+            {
+                var observedTrack = new TrackIdentity(value.Source, value.Title, value.Artist, value.Album);
+                if (track != observedTrack)
+                {
+                    track = observedTrack;
+                    boundary = new((boundary?.Generation ?? 0) + 1, observedAt);
+                }
+            }
+            Volatile.Write(ref current, new(value, observedAt, track, boundary));
+        }
     }
     public MiPlayMediaSnapshot? Read()
     {

@@ -57,7 +57,15 @@ public sealed record MiPlayCastDiagnostics(
     long CaptureDiscontinuities = 0,
     long CaptureRecoverySilenceFrames = 0,
     double? ReceiverReportAgeMilliseconds = null,
-    CaptureBufferHealth? CaptureBuffer = null);
+    CaptureBufferHealth? CaptureBuffer = null)
+{
+    public long? MediaTrackGeneration { get; init; }
+    public long? MediaTrackObservedAtStopwatchTicks { get; init; }
+    public double MaximumCaptureTimestampDeviationMilliseconds { get; init; }
+    public long? SharedOutputPtsCorrectionCount { get; init; }
+    public ulong? SharedOutputPtsCorrectionMicroseconds { get; init; }
+    public ulong? SharedOutputTransportAdvance90Khz { get; init; }
+}
 
 public sealed record MiPlaySystemAudioRequest(
     RendererDevice Renderer,

@@ -272,6 +272,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private const int MaximumConcealableGapFrames = 100 * FramesPerMillisecond;
     private const int MinimumRealignmentFrames = 60 * FramesPerMillisecond;
     private const int MaximumRealignmentFrames = 400 * FramesPerMillisecond;
+    private const int MaximumSameEpochRealignmentFrames = 100 * FramesPerMillisecond;
     private const int RealignmentReserveFrames = 60 * FramesPerMillisecond;
     private const int RealignmentWindowFrames = 3 * TheaterAudioBlock.SampleRate;
     private const int InterpolationTaps = 16;
@@ -285,6 +286,8 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private readonly Queue<long> spliceSamples = new();
     private readonly TheaterLocalClockRecovery clockRecovery = new();
     private int delayFrames;
+    private long configuredDelayRevision;
+    private long? lastConfiguredDelayChangeTicks;
     private int queuedFrames;
     private int head;
     private int pauseFrames;
@@ -308,6 +311,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private double? referencePhase;
     private long referenceWrittenFrames;
     private long realignmentDeadlineFrame;
+    private bool sameEpochRealignment;
     private long realignmentFirstAudioFrame;
     private int realignmentHoldFrames;
     private int coarseRealignments;
@@ -342,13 +346,27 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             referenceWrittenFrames = renderPositions?.WrittenFrames ?? 0;
             if (previousEpoch is { } previous && syncFollower?.ReferenceEpoch is { } current && previous != current)
             {
-                // Only a new transport epoch with an existing calibration can qualify for a splice.
+                sameEpochRealignment = false;
                 realignmentDeadlineFrame = hadBaseline && current > previous ? referenceWrittenFrames + RealignmentWindowFrames : 0;
+            }
+            else if (syncFollower?.ConfirmedPhaseStep == true && referencePhase is { } phase)
+            {
+                clockRecovery.RetireOpposingCorrection(phase);
+                if (referenceWrittenFrames >= realignmentDeadlineFrame)
+                {
+                    sameEpochRealignment = true;
+                    realignmentDeadlineFrame = referenceWrittenFrames + RealignmentWindowFrames;
+                }
             }
             if (referencePhase is null) clockRecovery.LoseReference();
             return new(stopwatchTicks, played, clockRecovery.FollowingReference, syncFollower?.ReferenceEpoch,
                 referencePhase / FramesPerMillisecond, clockRecovery.CorrectionPpm, queuedFrames, underflows,
-                reprimes, safetyDiscardedFrames, coarseRealignments, lastRealignmentFrames);
+                reprimes, safetyDiscardedFrames, coarseRealignments, lastRealignmentFrames)
+            {
+                ConfiguredDelayMilliseconds = delayFrames / FramesPerMillisecond,
+                ConfiguredDelayRevision = configuredDelayRevision,
+                LastConfiguredDelayChangeTicks = lastConfiguredDelayChangeTicks,
+            };
         }
     }
 
@@ -360,6 +378,8 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             var difference = target - delayFrames;
             delayFrames = target;
             if (difference == 0) return;
+            configuredDelayRevision++;
+            lastConfiguredDelayChangeTicks = Stopwatch.GetTimestamp();
             clockRecovery.ChangeDelay(difference);
             InvalidateSyncReference(discardBaseline: true);
             if (!primed) return;
@@ -456,11 +476,12 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         renderPositions?.Invalidate();
         realignmentFirstAudioFrame = 0;
         realignmentHoldFrames = 0;
-        if (discardBaseline)
+        if (discardBaseline || sameEpochRealignment)
         {
-            syncFollower?.Reset();
             realignmentDeadlineFrame = 0;
+            sameEpochRealignment = false;
         }
+        if (discardBaseline) syncFollower?.Reset();
         else syncFollower?.Suspend();
         referencePhase = null;
         clockRecovery.LoseReference();
@@ -471,16 +492,18 @@ internal sealed class TheaterStereoDelay : IWaveProvider
 
     private void TryRealignToReference(int renderFrames)
     {
+        var minimum = sameEpochRealignment ? TheaterLocalSyncFollower.PhaseStepFrames : MinimumRealignmentFrames;
         if (renderPositions is null || !primed || pauseFrames != 0 || realignmentHoldFrames != 0 ||
             renderPositions.WrittenFrames >= realignmentDeadlineFrame || FreshReferencePhase is not { } phase ||
-            Math.Abs(phase) < MinimumRealignmentFrames) return;
+            Math.Abs(phase) < minimum) return;
 
         var reserve = Math.Max(RealignmentReserveFrames, renderFrames + 2);
         // Positive phase means our hardware is behind. Negative phase means listening to silence
         // while retaining the queued source closes the gap without changing the saved delay.
         var available = phase > 0 ? queuedFrames - reserve : delayFrames + HeadroomFrames - queuedFrames - reserve;
-        var adjustment = (int)Math.Round(Math.Min(Math.Abs(phase), Math.Min(available, MaximumRealignmentFrames)));
-        if (adjustment < MinimumRealignmentFrames) return;
+        var maximum = sameEpochRealignment ? MaximumSameEpochRealignmentFrames : MaximumRealignmentFrames;
+        var adjustment = (int)Math.Round(Math.Min(Math.Abs(phase), Math.Min(available, maximum)));
+        if (adjustment < minimum) return;
 
         realignmentDeadlineFrame = 0;
         InvalidateSyncReference();
@@ -489,6 +512,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         // Source passed to WASAPI before the adjustment may still be in the hardware buffer.
         // Reacquire the same calibrated offset only once the new PCM reaches the cursor.
         realignmentFirstAudioFrame = renderPositions.WrittenFrames + realignmentHoldFrames;
+        clockRecovery.RetireOpposingCorrection(phase);
         clockRecovery.RecenterBuffer();
         coarseRealignments++;
         lastRealignmentFrames = phase > 0 ? adjustment : -adjustment;
