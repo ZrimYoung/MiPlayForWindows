@@ -29,8 +29,11 @@ internal sealed class DesktopCastGroup(IDesktopAudioPlatform platform,
                     encoderFactory: encoderFactory ?? new FfmpegAacEncoderFactory(
                         OperatingSystem.IsWindows() ? "aac_mf" : "aac"),
                     drainBeforeMediaReady: true, disposeWhenEmpty: false, audioBitRate: request.AudioBitRate, startupParticipantCount: 1).ConfigureAwait(false);
-                if (localPlayback is not null && request.Selection is CaptureSelection.InputDevice)
+                if (localPlayback is not null && DesktopLocalPlaybackSource.HasIsolatedCapture(request.Selection))
+                {
+                    localPlayback.FollowNetworkClock(true);
                     group.LocalPlaybackReference = localPlayback.UpdateReference;
+                }
                 current = new(group, request.AudioBitRate);
                 entries.Add(current);
             }
@@ -48,8 +51,16 @@ internal sealed class DesktopCastGroup(IDesktopAudioPlatform platform,
         try
         {
             if (--entry.Leases != 0) return;
-            if (ReferenceEquals(current, entry)) current = null;
-            if (entries.Remove(entry)) await entry.Session.DisposeAsync().ConfigureAwait(false);
+            var endsCurrent = ReferenceEquals(current, entry);
+            if (endsCurrent) current = null;
+            try
+            {
+                if (entries.Remove(entry)) await entry.Session.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (endsCurrent) localPlayback?.FollowNetworkClock(false);
+            }
         }
         finally { gate.Release(); }
     }
@@ -64,6 +75,7 @@ internal sealed class DesktopCastGroup(IDesktopAudioPlatform platform,
             current = null;
             foreach (var entry in entries) await entry.Session.DisposeAsync().ConfigureAwait(false);
             entries.Clear();
+            localPlayback?.FollowNetworkClock(false);
         }
         finally { gate.Release(); }
     }

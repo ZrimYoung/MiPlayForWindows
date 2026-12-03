@@ -125,7 +125,6 @@ struct TransmissionSettingsView: View {
                     case .casting:
                         audioSection
                         loudnessSection
-                        LocalOutputSettings(engine: engine)
                     case .routing:
                         if engine.snapshot.speakers.contains(where: { $0.groupId?.isEmpty != false }) {
                             ChannelRoutingSettings(engine: engine)
@@ -484,89 +483,5 @@ private struct ChannelRoutingSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Label("声道分配", systemImage: "hifispeaker.2") }
         }
-    }
-}
-
-private struct LocalOutputSettings: View {
-    @ObservedObject var engine: EngineClient
-    private var available: [DesktopAudioSourceItem] {
-        (engine.snapshot.outputDevices ?? []).filter { $0.physicalOutput == true }
-    }
-    private var outputs: [DesktopLocalOutput] { engine.snapshot.localOutputs ?? [] }
-    private var activeMode: Bool { engine.snapshot.audioSource?.mode == "input" && engine.snapshot.synchronizedPlayback }
-
-    var body: some View {
-        if engine.snapshot.localOutputs != nil {
-            Section("本机同步输出") {
-                Text("在「输入来源」选用 BlackHole，并开启多音箱同步投放。将播放器或系统的输出设为该 BlackHole 设备后，可在这里选择同时出声的本机扬声器。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if activeMode {
-                    ForEach(available) { device in
-                        let configured = outputs.first(where: { $0.deviceId == device.id })
-                        Toggle(device.displayName, isOn: Binding(get: { configured != nil }, set: { enabled in
-                            var updated = outputs.filter { $0.deviceId != device.id }
-                            if enabled { updated.append(.init(deviceId: device.id)) }
-                            submit(updated)
-                        })).disabled(!engine.connected || (configured == nil && outputs.count >= 4))
-                        if let configured {
-                            LocalDeviceControls(output: configured, name: device.displayName) { value in
-                                submit(outputs.map { $0.id == value.id ? value : $0 })
-                            }.disabled(!engine.connected)
-                        }
-                    }
-                    ForEach(outputs.filter { output in !available.contains(where: { $0.id == output.id }) }) { output in
-                        HStack {
-                            Text("已保存的输出已离线").foregroundStyle(.secondary)
-                            Spacer()
-                            Button("移除") { submit(outputs.filter { $0.id != output.id }) }
-                                .disabled(!engine.connected)
-                        }
-                    }
-                    if available.isEmpty {
-                        Button("刷新本机设备") { engine.send("audioSources") }.disabled(!engine.connected)
-                    }
-                    if let status = engine.snapshot.localPlaybackStatus, !status.isEmpty {
-                        Text(status).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }
-    }
-
-    private func submit(_ outputs: [DesktopLocalOutput]) {
-        engine.send("localOutputs", value: outputs.map(\.commandValue))
-    }
-}
-
-private struct LocalDeviceControls: View {
-    let output: DesktopLocalOutput
-    let name: String
-    let submit: (DesktopLocalOutput) -> Void
-    @State private var volume = 0.0
-    @State private var dragging = false
-    var body: some View {
-        LabeledContent("音量") {
-            Slider(value: $volume, in: 0...100, step: 1, onEditingChanged: { editing in
-                dragging = editing
-                if !editing {
-                    var updated = output
-                    updated.volume = Int(volume.rounded())
-                    submit(updated)
-                }
-            }).controlSize(.small).accessibilityLabel("\(name)音量")
-            Text("\(Int(volume.rounded()))%").monospacedDigit().foregroundStyle(.secondary)
-                .frame(width: 37, alignment: .trailing)
-        }
-        .onAppear { volume = Double(output.volume) }
-        .onChange(of: output.volume) { _, value in
-            if !dragging { volume = Double(value) }
-        }
-        Stepper("延迟微调  \(output.delayMilliseconds) ms", value: Binding(get: {
-            output.delayMilliseconds
-        }, set: { value in
-            var updated = output
-            updated.delayMilliseconds = value
-            submit(updated)
-        }), in: -500...500, step: 10)
     }
 }

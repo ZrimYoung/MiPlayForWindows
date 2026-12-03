@@ -20,6 +20,7 @@ struct SpeakerCard: Codable, Identifiable {
     var transport: String? = nil
     var channelRoute: String? = nil
     var diagnostics: DesktopDiagnostic? = nil
+    var isLocalReceiver: Bool? = nil
     var isDlna: Bool { transport == "DLNA" }
     var isActive: Bool { state == "Casting" || state == "Paused" }
     var isConnecting: Bool { state == "Connecting" || state == "Reconnecting" }
@@ -86,10 +87,8 @@ struct DesktopLocalOutput: Codable, Identifiable, Equatable {
     var deviceId: String
     var volume = 70
     var delayMilliseconds = 0
+    var standaloneDelayMilliseconds: Int? = nil
     var id: String { deviceId }
-    var commandValue: [String: Any] {
-        ["deviceId": deviceId, "volume": volume, "delayMilliseconds": delayMilliseconds]
-    }
 }
 struct DesktopSnapshot: Codable {
     var revision: Int64 = 0
@@ -114,6 +113,16 @@ struct DesktopSnapshot: Codable {
     var localPlaybackStatus: String? = nil
     var loudness: DesktopLoudnessOptions? = nil
     var loudnessStatus: DesktopLoudnessStatus? = nil
+    var selectedLocalOutputIds: [String]? = nil
+    var activeLocalOutputIds: [String]? = nil
+    var localFollowsNetworkClock: Bool? = nil
+    var followsLocalPlayback: Bool { selectedLocalOutputIds?.isEmpty == false }
+    var supportsLocalOutputSelection: Bool {
+        synchronizedPlayback && (audioSource?.mode == "input" || audioSource?.mode == "process")
+    }
+    var physicalOutputs: [DesktopAudioSourceItem] {
+        (outputDevices ?? []).filter { $0.physicalOutput == true && $0.virtualDevice != true }
+    }
     var captureDescription: String {
         guard let source = audioSource else { return "此 Mac 正在播放的所有声音" }
         if source.mode == "input" {
@@ -153,7 +162,7 @@ final class EngineClient: ObservableObject {
     private var onExit: (() -> Void)?
     private var sleepObserver: NSObjectProtocol?
     private var delayTimer: Timer?
-    private var pendingDelays: [String: (id: String, grouped: Bool, value: Int)] = [:]
+    private var pendingDelays: [String: (id: String, command: String, value: Int)] = [:]
     private var inputPermissionRequestRunning = false
     private var inputPermissionGeneration = 0
     private var pendingInputStarts: [String: (command: String, id: String?)] = [:]
@@ -360,7 +369,7 @@ final class EngineClient: ObservableObject {
     }
     func send(_ command: String, id: String? = nil, value: Any? = nil) {
         guard !preview, connected, !quitting else { return }
-        let selecting = command == "select" || command == "selectGroup"
+        let selecting = command == "select" || command == "selectGroup" || command == "selectLocal"
         if command == "stopAll" || command == "audioSource" || (selecting && value as? Bool == false) {
             inputPermissionGeneration += 1
             pendingInputStarts.removeAll()
@@ -419,14 +428,20 @@ final class EngineClient: ObservableObject {
     // Send the latest target at most every 120 ms, including while dragging.
     // Coalescing lives outside the view so snapshot refreshes cannot cancel a gesture.
     func setDelay(id: String, grouped: Bool, milliseconds: Int) {
-        pendingDelays["\(grouped):\(id)"] = (id, grouped, milliseconds)
+        enqueueDelay(grouped ? "groupDelay" : "delay", id: id, milliseconds: milliseconds)
+    }
+    func setLocalDelay(id: String, followingNetwork: Bool, milliseconds: Int) {
+        enqueueDelay(followingNetwork ? "localDelay" : "localStandaloneDelay", id: id, milliseconds: milliseconds)
+    }
+    private func enqueueDelay(_ command: String, id: String, milliseconds: Int) {
+        pendingDelays["\(command):\(id)"] = (id, command, milliseconds)
         guard delayTimer == nil else { return }
         let timer = Timer(timeInterval: 0.12, repeats: false) { [weak self] _ in
             guard let self else { return }
             let values = self.pendingDelays.values
             self.pendingDelays.removeAll(); self.delayTimer = nil
             for target in values {
-                self.send(target.grouped ? "groupDelay" : "delay", id: target.id, value: target.value)
+                self.send(target.command, id: target.id, value: target.value)
             }
         }
         RunLoop.main.add(timer, forMode: .common); delayTimer = timer

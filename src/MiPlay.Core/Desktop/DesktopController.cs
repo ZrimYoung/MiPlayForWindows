@@ -8,7 +8,7 @@ namespace MiPlay.Desktop.Services;
 public sealed record SpeakerCard(string Id, string Name, string Model, bool Online, bool Selected,
     string State, string Message, int? Volume, int DelayMilliseconds,
     string GroupId = "", string GroupName = "", string Channel = "", string Failure = "None",
-    string Transport = "MiPlay", string ChannelRoute = "Stereo", DesktopDiagnostic? Diagnostics = null);
+    string Transport = "MiPlay", string ChannelRoute = "Stereo", DesktopDiagnostic? Diagnostics = null, bool IsLocalReceiver = false);
 public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool Scanning,
     string DiscoveryMessage, bool MuteLocalOutput, bool SupportsLocalMute, long Revision = 0,
     bool SynchronizedPlayback = true, int AudioBitRate = MiPlayProtocolConstants.AacBitRate,
@@ -18,10 +18,12 @@ public sealed record DesktopSnapshot(IReadOnlyList<SpeakerCard> Speakers, bool S
     int? MasterVolume = null, bool CanAdjustMasterVolume = false,
     bool CanControlPlayback = false, bool PlaybackPaused = false, bool PlaybackControlBusy = false,
     DesktopLoudnessOptions? Loudness = null, DesktopLoudnessStatus? LoudnessStatus = null,
-    IReadOnlyList<DesktopLocalOutput>? LocalOutputs = null, string? LocalPlaybackStatus = null);
+    IReadOnlyList<DesktopLocalOutput>? LocalOutputs = null, string? LocalPlaybackStatus = null,
+    IReadOnlyList<string>? SelectedLocalOutputIds = null, IReadOnlyList<string>? ActiveLocalOutputIds = null,
+    bool LocalFollowsNetworkClock = false);
 
 /// <summary>UI-independent multi-speaker commands, persistence and continuous discovery.</summary>
-public sealed class DesktopController : IAsyncDisposable
+public sealed partial class DesktopController : IAsyncDisposable
 {
     private readonly object sync = new();
     private readonly SharedDesktopAudioPlatform platform;
@@ -82,7 +84,7 @@ public sealed class DesktopController : IAsyncDisposable
         if (supportsTrackLoudness)
             loudness = new(Path.Combine(store.DirectoryPath, "track-loudness.json"), settings.Loudness ?? new());
         settings = settings with { LocalOutputs = NormalizeLocalOutputs(settings.LocalOutputs ?? []) };
-        localPlayback?.Configure(settings.LocalOutputs);
+        localPlayback?.Configure([]);
         if (loudness is not null || localPlayback is not null)
         {
             this.platform.ProcessCapturedFrame = (frame, selection) =>
@@ -123,19 +125,24 @@ public sealed class DesktopController : IAsyncDisposable
             {
                 var volumeTargets = GetVolumeTargetsLocked();
                 var playbackTargets = GetPlaybackTargetsLocked();
+                var hasLocal = localSelected.Count > 0;
                 return new(entries.Values.Select(e => new SpeakerCard(e.Id, e.Preferences.Name, e.Preferences.Model,
                     e.Online, e.Wanted, e.Status.State.ToString(), e.Status.Message,
                     IsCasting(e) ? e.Service.ReceiverVolume ?? e.Preferences.Volume : e.Preferences.Volume,
                     e.Preferences.DelayMilliseconds,
                     e.Preferences.GroupId, e.Preferences.GroupName, e.Preferences.Channel, e.Status.Failure.ToString(),
-                    e.Speaker?.Transport ?? e.Preferences.Transport, e.Preferences.ChannelRoute, DesktopDiagnostic.From(e.Status.Diagnostics, e.Service.CastDurationSeconds))).ToArray(),
+                    e.Speaker?.Transport ?? e.Preferences.Transport, e.Preferences.ChannelRoute, DesktopDiagnostic.From(e.Status.Diagnostics, e.Service.CastDurationSeconds),
+                    IsLocalReceiver(e.Speaker))).ToArray(),
                     scanning, discoveryMessage, settings.MuteLocalOutput, platform.SupportsLocalMute && settings.AudioSource?.Mode != "input", ++revision,
                     settings.SynchronizedPlayback, settings.AudioBitRate, settings.AudioSource, outputDevices, candidateProcesses, settings.DlnaEnabled, inputDevices,
                     volumeTargets.Length == 0 ? null : volumeTargets.Max(t => t.Volume), volumeTargets.Length > 0,
-                    playbackTargets.Length > 0 && !HasStartingMiPlayLocked(),
-                    playbackTargets.Length > 0 && playbackTargets.All(e => e.Service.ReceiverPaused), playbackControlBusy,
+                    (playbackTargets.Length > 0 || hasLocal) && !HasStartingMiPlayLocked(),
+                    (playbackTargets.Length > 0 || hasLocal) && (!hasLocal || localPaused) &&
+                        playbackTargets.All(e => e.Service.ReceiverPaused), playbackControlBusy,
                     loudness is null ? null : (settings.Loudness ?? new DesktopLoudnessOptions()).Validated(), loudness?.Status,
-                    localPlayback is null ? null : settings.LocalOutputs, localPlayback?.Status);
+                    localPlayback is null ? null : settings.LocalOutputs, localPlayback?.Status,
+                    localPlayback is null ? null : localSelected.ToArray(), localPlayback?.ActiveDeviceIds,
+                    localPlayback?.FollowingNetworkClock == true);
             }
         }
     }
@@ -167,6 +174,11 @@ public sealed class DesktopController : IAsyncDisposable
         {
             lock (sync) scanning = true;
             Publish();
+            if (localPlayback is not null)
+            {
+                try { await UpdateOutputDevicesAsync(platform.GetOutputDevices()).ConfigureAwait(false); }
+                catch (Exception ex) when (!lifetime.IsCancellationRequested) { store.Log("local-outputs", ex.Message); }
+            }
             var found = await discovery.SearchAsync(lifetime.Token).ConfigureAwait(false);
             lock (sync)
             {
@@ -229,9 +241,10 @@ public sealed class DesktopController : IAsyncDisposable
                 throw new InvalidOperationException("请先在设置中开启 DLNA 设备发现。");
             if (selected && modeChanging) throw new InvalidOperationException("正在切换投放模式，请稍后选择音箱。");
             if (selected && entry.TopologyChanging) throw new InvalidOperationException("组合信息正在更新，请稍后重新选择。");
+            if (selected && IsLocalReceiver(entry.Speaker)) throw new InvalidOperationException(LocalReceiverMessage);
             if (selected && !entry.Online) throw new InvalidOperationException("音箱离线，等待重新发现后再试。");
             var playbackTargets = GetPlaybackTargetsLocked();
-            if (selected && !entry.Wanted && (playbackControlBusy ||
+            if (selected && !entry.Wanted && (playbackControlBusy || localPaused ||
                 playbackTargets.Length > 0 && playbackTargets.All(e => e.Service.ReceiverPaused)))
                 throw new InvalidOperationException("请先继续投放，再加入音箱。");
             entry.Wanted = selected;
@@ -257,6 +270,7 @@ public sealed class DesktopController : IAsyncDisposable
             if (string.IsNullOrWhiteSpace(groupId)) throw new ArgumentException("未识别到立体声组合。");
             members = entries.Values.Where(e => e.Preferences.GroupId == groupId).ToArray();
             if (members.Length == 0) throw new InvalidOperationException("立体声组合已不在列表中。");
+            if (selected && members.Any(e => IsLocalReceiver(e.Speaker))) throw new InvalidOperationException(LocalReceiverMessage);
             if (selected && (members.Length != 2 || members.Any(e => !e.Online) ||
                 !members.Any(e => e.Preferences.Channel == "left") || !members.Any(e => e.Preferences.Channel == "right")))
                 throw new InvalidOperationException("等待立体声组合的左右音箱都上线后再投放。");
@@ -387,6 +401,8 @@ public sealed class DesktopController : IAsyncDisposable
     {
         await playbackControlGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         Entry[] targets = [];
+        var controlStarted = false;
+        var completed = false;
         try
         {
             lock (sync)
@@ -394,15 +410,17 @@ public sealed class DesktopController : IAsyncDisposable
                 ObjectDisposedException.ThrowIf(disposed, this);
                 if (HasStartingMiPlayLocked()) throw new InvalidOperationException("正在连接音箱，请连接完成后再控制投放暂停。");
                 targets = GetPlaybackTargetsLocked();
-                if (targets.Length == 0) throw new InvalidOperationException("当前没有可控制的 MiPlay 投放。");
+                if (targets.Length == 0 && localSelected.Count == 0) throw new InvalidOperationException("当前没有可控制的播放。");
                 playbackControlBusy = true;
+                controlStarted = true;
                 foreach (var target in targets) target.Service.RequestPlaybackPause(paused);
             }
-            localPlayback?.EndCapture();
+            if (paused) localPlayback?.SetPaused(true);
             Publish();
             var identities = new HashSet<object>(ReferenceEqualityComparer.Instance);
             var controls = targets.Where(e => identities.Add(e.Service.PlaybackControlIdentity!)).ToArray();
             await Task.WhenAll(controls.Select(e => e.Service.SetPlaybackPausedAsync(paused, lifetime.Token))).ConfigureAwait(false);
+            completed = true;
         }
         catch
         {
@@ -415,7 +433,16 @@ public sealed class DesktopController : IAsyncDisposable
         finally
         {
             foreach (var target in targets) target.Service.RefreshPlaybackState();
-            lock (sync) playbackControlBusy = false;
+            lock (sync)
+            {
+                if (controlStarted)
+                {
+                    localPaused = localSelected.Count > 0 &&
+                        (completed ? paused : targets.Length > 0 && targets.All(e => e.Service.ReceiverPaused));
+                    localPlayback?.SetPaused(localPaused);
+                }
+                playbackControlBusy = false;
+            }
             playbackControlGate.Release();
             Publish();
         }
@@ -459,10 +486,18 @@ public sealed class DesktopController : IAsyncDisposable
         await configurationGate.WaitAsync(lifetime.Token).ConfigureAwait(false);
         try
         {
+            bool stopLocalPlayback;
             lock (sync)
+            {
                 if (muted && settings.AudioSource?.Mode == "input")
                     throw new NotSupportedException("虚拟声卡输入模式不支持静音采集源，请通过系统输出路由选择本机是否出声。");
+                if (settings.MuteLocalOutput == muted) return;
+                stopLocalPlayback = !muted && settings.AudioSource?.Mode == "process";
+                if (stopLocalPlayback && localSelected.Count > 0)
+                    throw new InvalidOperationException("请先停止本机同步输出，再打开应用直接出声。");
+            }
             await platform.SetMutedAsync(muted, lifetime.Token).ConfigureAwait(false);
+            if (stopLocalPlayback) localPlayback?.EndCapture();
             lock (sync) { settings = settings with { MuteLocalOutput = muted }; SaveSettings(); }
         }
         finally { configurationGate.Release(); Publish(); }
@@ -509,12 +544,12 @@ public sealed class DesktopController : IAsyncDisposable
             foreach (var entry in all) { entry.Wanted = false; entry.Recovery = null; entry.StartCancellation?.Cancel(); }
         }
         Publish();
-        await Task.WhenAll(all.Select(async entry =>
+        await Task.WhenAll(StopLocalOutputsAsync(), Task.WhenAll(all.Select(async entry =>
         {
             await entry.Gate.WaitAsync().ConfigureAwait(false);
             try { await entry.Service.StopAsync().ConfigureAwait(false); }
             finally { entry.Gate.Release(); }
-        })).ConfigureAwait(false);
+        }))).ConfigureAwait(false);
     }
     public async Task RefreshAudioSourcesAsync()
     {
@@ -524,7 +559,8 @@ public sealed class DesktopController : IAsyncDisposable
             var devices = await Task.Run(platform.GetOutputDevices, lifetime.Token).ConfigureAwait(false);
             var inputs = await Task.Run(platform.GetInputDevices, lifetime.Token).ConfigureAwait(false);
             var processes = await Task.Run(platform.GetCandidateProcesses, lifetime.Token).ConfigureAwait(false);
-            lock (sync) { outputDevices = devices; inputDevices = inputs; candidateProcesses = processes; }
+            await UpdateOutputDevicesAsync(devices).ConfigureAwait(false);
+            lock (sync) { inputDevices = inputs; candidateProcesses = processes; }
         }
         finally { audioSourcesGate.Release(); Publish(); }
     }
@@ -571,31 +607,6 @@ public sealed class DesktopController : IAsyncDisposable
         }
         finally { lock (sync) modeChanging = false; configurationGate.Release(); Publish(); }
     }
-    public void SetLocalOutputs(DesktopLocalOutput[] devices)
-    {
-        if (localPlayback is null) throw new NotSupportedException("此平台未启用本机同步输出。");
-        if (devices.Length > 4) throw new ArgumentException("最多可选择 4 个本机输出。");
-        var normalized = NormalizeLocalOutputs(devices);
-        if (normalized.Length != devices.Length) throw new ArgumentException("本机输出设备设置无效。");
-        lock (sync)
-        {
-            foreach (var device in normalized)
-                if (!outputDevices.Any(output => output.Id == device.DeviceId && output.PhysicalOutput) &&
-                    settings.LocalOutputs?.Any(existing => existing.DeviceId == device.DeviceId) != true)
-                    throw new ArgumentException("请选择实际的本机音频输出设备。");
-            settings = settings with { LocalOutputs = normalized };
-            SaveSettings();
-            localPlayback.Configure(normalized);
-        }
-        Publish();
-    }
-
-    private static DesktopLocalOutput[] NormalizeLocalOutputs(DesktopLocalOutput[] devices) =>
-        devices.Where(device => device?.DeviceId is { Length: > 0 and <= 1024 })
-            .DistinctBy(device => device.DeviceId).Take(4)
-            .Select(device => device with { Volume = Math.Clamp(device.Volume, 0, 100),
-                DelayMilliseconds = Math.Clamp(device.DelayMilliseconds, -500, 500) }).ToArray();
-
     public void SetLoudness(DesktopLoudnessOptions options)
     {
         if (loudness is null) throw new NotSupportedException("此平台未启用逐曲响度均衡。");
@@ -638,10 +649,15 @@ public sealed class DesktopController : IAsyncDisposable
 
     public string Export() => store.Export(null);
 
+    private const string LocalReceiverMessage = "这是本机接收器。请在设置中选择本机同步输出。";
+
+    private bool IsLocalReceiver(Speaker? speaker) => localPlayback is not null && speaker?.IsLocalReceiver == true;
+
     private ICastSession CreateSession(Speaker speaker)
     {
         lock (sync)
         {
+            if (IsLocalReceiver(speaker)) throw new InvalidOperationException(LocalReceiverMessage);
             if (speaker.Transport == "DLNA") return new DlnaCastSession(platform);
             var transport = new NativeCastSession(platform, mediaState);
             return settings.SynchronizedPlayback ? new GroupCastSession(transport, group) : transport;
@@ -726,8 +742,8 @@ public sealed class DesktopController : IAsyncDisposable
         }
     }
 
-    private static bool MatchesRecoveryIdentity(Entry entry, PendingRecovery pending) =>
-        entry.Preferences.Transport == "MiPlay" && entry.Preferences.GroupId == pending.GroupId &&
+    private bool MatchesRecoveryIdentity(Entry entry, PendingRecovery pending) =>
+        !IsLocalReceiver(entry.Speaker) && entry.Preferences.Transport == "MiPlay" && entry.Preferences.GroupId == pending.GroupId &&
         entry.Preferences.Channel == pending.Channel && (string.IsNullOrEmpty(pending.GroupId) ||
             entry.Speaker?.Identity is { HasGroupInfo: true } identity && identity.GroupId == pending.GroupId &&
             identity.Channel == pending.Channel);

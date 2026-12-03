@@ -52,6 +52,10 @@ async Task HandleAsync(string line)
             case "audioSources": await controller.RefreshAudioSourcesAsync(); break;
             case "channelRoute": await controller.SetChannelRouteAsync(Id(), root.GetProperty("value").GetString() ?? ""); break;
             case "dlnaEnabled": await controller.SetDlnaEnabledAsync(root.GetProperty("value").GetBoolean()); break;
+            case "selectLocal": await controller.SetLocalSelectedAsync(Id(), root.GetProperty("value").GetBoolean()); break;
+            case "localVolume": controller.SetLocalOutputLevel(Id(), volume: root.GetProperty("value").GetInt32()); break;
+            case "localDelay": controller.SetLocalOutputLevel(Id(), delay: root.GetProperty("value").GetInt32()); break;
+            case "localStandaloneDelay": controller.SetLocalOutputLevel(Id(), standaloneDelay: root.GetProperty("value").GetInt32()); break;
             case "localOutputs": controller.SetLocalOutputs(root.GetProperty("value").Deserialize<DesktopLocalOutput[]>(json) ?? throw new ArgumentException("缺少本机输出设置。")); break;
             case "loudness": controller.SetLoudness(root.GetProperty("value").Deserialize<DesktopLoudnessOptions>(json) ?? throw new ArgumentException("缺少响度设置。")); break;
             case "media": controller.UpdateMedia(root.GetProperty("value").Deserialize<MiPlayMediaSnapshot>(json)); break;

@@ -21,7 +21,9 @@ struct CastPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsHistory = false
     init(engine: EngineClient) { self.engine = engine; self.media = engine.media }
-    private var selectedCount: Int { engine.snapshot.speakers.filter(\.selected).count }
+    private var selectedCount: Int {
+        engine.snapshot.speakers.filter(\.selected).count + (engine.snapshot.selectedLocalOutputIds?.count ?? 0)
+    }
     private var speakerSections: SpeakerSections { SpeakerSections(engine.snapshot.speakers) }
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -43,10 +45,15 @@ struct CastPanel: View {
                 CastRouteControls(engine: engine)
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        if speakerSections.available.isEmpty { emptyState }
+                        if speakerSections.available.isEmpty && engine.snapshot.physicalOutputs.isEmpty { emptyState }
+                        if !speakerSections.available.isEmpty && !engine.snapshot.physicalOutputs.isEmpty {
+                            Text("在线音箱").font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(speakerSections.available) { section in
                             speakerRow(section)
                         }
+                        LocalOutputGroup(engine: engine)
                         if !speakerSections.history.isEmpty {
                             SpeakerHistory(isExpanded: $showsHistory, count: speakerSections.history.count) {
                                 ForEach(speakerSections.history) { section in
@@ -99,31 +106,40 @@ struct CastPanel: View {
     }
     private var nowPlaying: some View { SystemMediaCard(media: media, fallbackSubtitle: engine.snapshot.captureDescription) }
     private var localOutput: some View {
-        HStack(spacing: 12) {
-            Image(systemName: engine.snapshot.audioSource?.mode == "input" ? "waveform.path" : engine.snapshot.muteLocalOutput ? "speaker.slash" : "laptopcomputer")
+        let driverMode = engine.snapshot.audioSource?.mode == "input"
+        let processMode = engine.snapshot.audioSource?.mode == "process"
+        let managesDirectSound = processMode && engine.snapshot.followsLocalPlayback
+        let directSoundOff = engine.snapshot.muteLocalOutput || managesDirectSound
+        let outputLabel = processMode ? "本机直接出声" : "本机同时出声"
+        return HStack(spacing: 12) {
+            Image(systemName: driverMode ? "waveform.path" : directSoundOff ? "speaker.slash" : "laptopcomputer")
                 .font(.system(size: 18, weight: .regular)).foregroundStyle(.secondary).frame(width: 26)
             VStack(alignment: .leading, spacing: 4) {
-                Text(engine.snapshot.audioSource?.mode == "input" ? "驱动模式" : "本机同时出声").font(.system(size: 12, weight: .medium))
-                Text(engine.snapshot.audioSource?.mode == "input" ? driverPlaybackStatus : engine.snapshot.muteLocalOutput ? "仅音箱播放 · 停止后恢复本机" : "关闭可尝试静音本机，仅在音箱播放")
+                Text(driverMode ? "驱动模式" : outputLabel).font(.system(size: 12, weight: .medium))
+                Text(localPlaybackSummary)
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            if engine.snapshot.audioSource?.mode != "input" {
-                Toggle("本机同时出声", isOn: Binding(get: { !engine.snapshot.muteLocalOutput }, set: { engine.send("mute", value: !$0) }))
+            if !driverMode {
+                Toggle(outputLabel, isOn: Binding(get: { !directSoundOff }, set: { engine.send("mute", value: !$0) }))
                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    .disabled(!engine.connected || !engine.snapshot.supportsLocalMute)
+                    .disabled(!engine.connected || !engine.snapshot.supportsLocalMute || managesDirectSound)
                     .help("实验功能：系统采集期间静音本机，停止全部投放后恢复。")
             }
         }.padding(.horizontal, 15).padding(.vertical, 13)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 15))
             .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.04), lineWidth: 0.5))
     }
-    private var driverPlaybackStatus: String {
-        if engine.snapshot.localOutputs?.isEmpty == false && engine.snapshot.synchronizedPlayback {
+    private var localPlaybackSummary: String {
+        if engine.snapshot.followsLocalPlayback {
             let status = engine.snapshot.localPlaybackStatus ?? ""
             return status.isEmpty ? "本机输出将在投放时跟随音箱组" : status
         }
-        return "本机播放由系统音频路由决定"
+        if engine.snapshot.audioSource?.mode == "input" { return "本机播放由系统音频路由决定" }
+        if engine.snapshot.audioSource?.mode == "process" {
+            return engine.snapshot.muteLocalOutput ? "已静音所选应用的直接声音 · 停止后恢复" : "关闭后，所选应用可使用本机同步输出"
+        }
+        return engine.snapshot.muteLocalOutput ? "仅音箱播放 · 停止后恢复本机" : "关闭可尝试静音本机，仅在音箱播放"
     }
     private var emptyState: some View {
         VStack(spacing: 12) {
@@ -206,6 +222,7 @@ private struct SpeakerRow: View {
         !card.selected && (engine.snapshot.playbackPaused == true || engine.snapshot.playbackControlBusy == true)
     }
     private var status: String {
+        if card.isLocalReceiver == true && !card.selected { return "本机接收器 · 请使用设置中的本机同步输出" }
         if !card.online && !card.selected { return "离线 · 保留上次设置" }
         if card.state == "Idle" { return "点选加入投放" }
         if card.state == "Paused" { return "已暂停投放" }
@@ -216,7 +233,7 @@ private struct SpeakerRow: View {
         VStack(alignment: .leading, spacing: 12) {
             Button { engine.send("select", id: card.id, value: !card.selected) } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "hifispeaker.fill").font(.system(size: 21, weight: .regular))
+                    Image(systemName: card.isLocalReceiver == true ? "laptopcomputer" : "hifispeaker.fill").font(.system(size: 21, weight: .regular))
                         .foregroundStyle(card.selected ? accent : Color.secondary)
                         .frame(width: 38, height: 42)
                         .background(card.selected ? accent.opacity(0.08) : Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 11))
@@ -239,11 +256,13 @@ private struct SpeakerRow: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: card.selected ? (card.isActive ? "checkmark.circle.fill" : "minus.circle.fill") : "circle")
-                        .font(.system(size: 21, weight: .regular)).foregroundStyle(card.selected ? accent : .primary.opacity(0.16))
+                    if card.isLocalReceiver != true || card.selected {
+                        Image(systemName: card.selected ? (card.isActive ? "checkmark.circle.fill" : "minus.circle.fill") : "circle")
+                            .font(.system(size: 21, weight: .regular)).foregroundStyle(card.selected ? accent : .primary.opacity(0.16))
+                    }
                 }.contentShape(Rectangle())
             }
-            .buttonStyle(.plain).disabled(!engine.connected || (!card.online && !card.selected) || joiningBlocked)
+            .buttonStyle(.plain).disabled(!engine.connected || (!card.selected && (!card.online || card.isLocalReceiver == true)) || joiningBlocked)
             .accessibilityLabel("\(card.selected ? "停止投放到" : "投放到")\(card.name)")
             .help(joiningBlocked ? "请先继续投放，再加入音箱。" : "\(card.name)：\(status)")
             if card.selected {

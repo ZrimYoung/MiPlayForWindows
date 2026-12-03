@@ -9,7 +9,7 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object sync = new();
-    private readonly Dictionary<Subscription, PcmFrameBuffer> subscribers = [];
+    private readonly Dictionary<Subscription, PcmFrameBuffer?> subscribers = [];
     private SwitchableAudioCaptureSource? capture;
     private CaptureHealth? lastCaptureHealth;
     private PcmFrameBuffer? buffer;
@@ -46,7 +46,16 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
         finally { gate.Release(); }
     }
 
-    private async Task SubscribeAsync(Subscription subscriber, PcmFrameBuffer destination, CancellationToken token)
+    internal async Task<IAudioCaptureSource> AcquireLocalCaptureAsync(CaptureSelection selection,
+        EventHandler<Exception> onFailure, CancellationToken token)
+    {
+        var subscription = new Subscription(this, selection);
+        subscription.CaptureFailed += onFailure;
+        await subscription.SubscribeAsync(null, token).ConfigureAwait(false);
+        return subscription;
+    }
+
+    private async Task SubscribeAsync(Subscription subscriber, PcmFrameBuffer? destination, CancellationToken token)
     {
         await gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -96,7 +105,7 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
                 ProcessCapturedFrame?.Invoke(frame, capture!.Selection);
                 lock (sync)
                     foreach (var destination in subscribers.Values.Distinct())
-                        destination.Write(frame.Bytes, frame.PresentationTimeMicroseconds,
+                        destination?.Write(frame.Bytes, frame.PresentationTimeMicroseconds,
                             frame.ReanchorPresentationTimeline, frame.CaptureDiscontinuity);
             }
         }
@@ -157,7 +166,8 @@ public sealed class SharedDesktopAudioPlatform(IDesktopAudioPlatform inner) : ID
         public CaptureHealth Health => owner.capture?.Health ?? Volatile.Read(ref owner.lastCaptureHealth) ?? new(DateTimeOffset.UtcNow, null, null, 0);
         public event EventHandler<Exception>? CaptureFailed;
         public void Fail(Exception failure) => CaptureFailed?.Invoke(this, failure);
-        public async Task StartAsync(PcmFrameBuffer destination, CancellationToken token)
+        public Task StartAsync(PcmFrameBuffer destination, CancellationToken token) => SubscribeAsync(destination, token);
+        internal async Task SubscribeAsync(PcmFrameBuffer? destination, CancellationToken token)
         {
             if (IsRunning) throw new InvalidOperationException("采集订阅已经启动。");
             await owner.SubscribeAsync(this, destination, token).ConfigureAwait(false);

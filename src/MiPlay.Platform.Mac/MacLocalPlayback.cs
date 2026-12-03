@@ -15,9 +15,29 @@ public sealed class MacLocalPlayback : IDesktopLocalPlayback, IAsyncDisposable
     private readonly Task worker;
     private DesktopLocalOutput[] configured = [];
     private string status = "";
+    private string[] active = [];
+    private bool followNetwork, paused;
     private Reference? reference;
     private int generation;
     public string Status => Volatile.Read(ref status);
+    public IReadOnlyList<string> ActiveDeviceIds => Volatile.Read(ref active);
+    public bool FollowingNetworkClock => Volatile.Read(ref followNetwork) && Volatile.Read(ref reference) is not null;
+
+    public void FollowNetworkClock(bool follow)
+    {
+        lock (referenceGate)
+        {
+            Volatile.Write(ref followNetwork, follow);
+            Volatile.Write(ref reference, null);
+        }
+    }
+
+    public void SetPaused(bool value)
+    {
+        if (Volatile.Read(ref paused) == value) return;
+        Volatile.Write(ref paused, value);
+        EndCapture();
+    }
 
     public MacLocalPlayback() => worker = Task.Run(RenderAsync);
 
@@ -29,7 +49,7 @@ public sealed class MacLocalPlayback : IDesktopLocalPlayback, IAsyncDisposable
 
     public void Write(PcmFrameRead frame, CaptureSelection selection)
     {
-        if (selection is CaptureSelection.InputDevice { EndpointId: "BlackHole2ch_UID" or "BlackHole16ch_UID" } &&
+        if (!Volatile.Read(ref paused) && DesktopLocalPlaybackSource.CanRender(selection) &&
             Volatile.Read(ref configured).Length > 0)
             queue.Writer.TryWrite((frame, Volatile.Read(ref generation)));
     }
@@ -40,6 +60,7 @@ public sealed class MacLocalPlayback : IDesktopLocalPlayback, IAsyncDisposable
             presentationMicroseconds - sourceMicroseconds > 4_500_000) return;
         lock (referenceGate)
         {
+            if (!followNetwork) return;
             var time = PcmPresentationTimestamp.GetElapsedRealtimeNanoseconds() / 1000;
             var delay = (double)(presentationMicroseconds - sourceMicroseconds);
             if (reference is { } previous && time - previous.At < 350_000)
@@ -86,19 +107,18 @@ public sealed class MacLocalPlayback : IDesktopLocalPlayback, IAsyncDisposable
                 foreach (var id in outputs.Keys.Where(id => !desired.Any(device => device.DeviceId == id)).ToArray())
                     Close(id, outputs, attempts);
 
-                if (frame.Bytes is null || capturedGeneration != current || desired.Length == 0)
+                PublishActive(outputs);
+                if (frame.Bytes is null || capturedGeneration != current || desired.Length == 0 || Volatile.Read(ref paused))
                 {
                     if (outputs.Count == 0) Volatile.Write(ref status, "");
                     continue;
                 }
 
                 var now = PcmPresentationTimestamp.GetElapsedRealtimeNanoseconds() / 1000;
-                var clock = Volatile.Read(ref reference);
-                if (clock is null || (long)now - (long)clock.At > 350_000)
+                var clock = Volatile.Read(ref followNetwork) ? Volatile.Read(ref reference) : null;
+                if (clock is not null && (long)now - (long)clock.At > 350_000)
                 {
-                    if (clock is null || now - clock.At > 2_000_000)
-                        foreach (var id in outputs.Keys.ToArray()) Close(id, outputs, attempts);
-                    Volatile.Write(ref status, "等待同步投放");
+                    Volatile.Write(ref status, "等待音箱组恢复");
                     continue;
                 }
 
@@ -118,9 +138,11 @@ public sealed class MacLocalPlayback : IDesktopLocalPlayback, IAsyncDisposable
                     if (frame.CaptureDiscontinuity || frame.ReanchorPresentationTimeline) mp_local_clear(target);
                     mp_local_write(target, frame.Bytes, frame.Bytes.Length / 4,
                         (ulong)Math.Max(0, (long)frame.PresentationTimeMicroseconds + nativeClockOffsetUs),
-                        clock.Offset, (ulong)Math.Max(0, (long)clock.At + nativeClockOffsetUs),
-                        device.Volume, device.DelayMilliseconds);
+                        clock?.Offset ?? Math.Max(30, device.StandaloneDelayMilliseconds) * 1000,
+                        (ulong)Math.Max(0, (long)(clock?.At ?? now) + nativeClockOffsetUs),
+                        device.Volume, clock is null ? 0 : device.DelayMilliseconds);
                 }
+                PublishActive(outputs);
                 Volatile.Write(ref status, outputs.Count == 0 ? "所选本机输出不可用" : $"本机输出 · {outputs.Count}/{desired.Length}");
             }
         }
@@ -128,6 +150,12 @@ public sealed class MacLocalPlayback : IDesktopLocalPlayback, IAsyncDisposable
         {
             foreach (var handle in outputs.Values) mp_local_stop(handle);
         }
+    }
+
+    private void PublishActive(Dictionary<string, IntPtr> outputs)
+    {
+        if (active.Length != outputs.Count || !active.All(outputs.ContainsKey))
+            Volatile.Write(ref active, outputs.Keys.ToArray());
     }
 
     private static void Close(string id, Dictionary<string, IntPtr> outputs, Dictionary<string, ulong> attempts)

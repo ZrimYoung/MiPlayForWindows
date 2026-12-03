@@ -1,5 +1,7 @@
 using System.Net;
 using DLNACast.Core.Abstractions;
+using DLNACast.Core.Audio;
+using MiPlay.Desktop;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 using MiPlay.Desktop.Services;
@@ -23,6 +25,57 @@ public sealed class DesktopSessionTests
         }
         Assert.Equal(20, sessions.Count);
         Assert.All(sessions, s => { Assert.True(s.Stopped); Assert.True(s.Disposed); });
+    }
+
+    [Fact]
+    public async Task LocalReceiverCannotStartButRemoteReceiverWithSameNameCan()
+    {
+        using var platform = new FakePlatform();
+        var local = SpeakerAt("local", "192.168.1.3") with { Name = "FusionPlay-Mac", IsLocalReceiver = true };
+        var remote = SpeakerAt("remote", "192.168.1.4") with { Name = local.Name };
+        var discovery = new FakeDiscovery { Speakers = [local, remote] };
+        var sessions = new List<FakeSession>();
+        var profile = Directory.CreateTempSubdirectory("miplay-local-receiver-");
+        try
+        {
+            await using var controller = new DesktopController(platform, discovery, new DesktopStore(profile.FullName),
+                () => { var session = new FakeSession(); sessions.Add(session); return session; },
+                encoderPath: () => "test", localPlayback: new FakeLocalPlayback());
+            await controller.RefreshAsync();
+            Assert.True(controller.Snapshot.Speakers.Single(speaker => speaker.Id == "local").IsLocalReceiver);
+            Assert.False(controller.Snapshot.Speakers.Single(speaker => speaker.Id == "remote").IsLocalReceiver);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => controller.SetSelectedAsync("local", true));
+            Assert.Empty(sessions);
+            Assert.False(controller.Snapshot.Speakers.Single(speaker => speaker.Id == "local").Selected);
+            await controller.SetSelectedAsync("remote", true);
+            await Eventually(() => sessions.Count == 1 && sessions[0].Request is not null);
+            Assert.Equal("remote", sessions[0].Request!.Renderer.Udn);
+        }
+        finally { profile.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void DiscoveryIdentifiesLocalEndpointsWithoutUsingTheirNames()
+    {
+        var local = new HashSet<IPAddress> { IPAddress.Parse("192.168.1.3") };
+        Assert.True(SpeakerDiscovery.IsLocalAddress(IPAddress.Parse("192.168.1.3"), local));
+        Assert.True(SpeakerDiscovery.IsLocalAddress(IPAddress.Parse("::ffff:192.168.1.3"), local));
+        Assert.True(SpeakerDiscovery.IsLocalAddress(IPAddress.IPv6Loopback, local));
+        Assert.False(SpeakerDiscovery.IsLocalAddress(IPAddress.Parse("192.168.1.4"), local));
+    }
+
+    [Fact]
+    public void LocalOutputCanFollowOnlyAnIsolatedSourceAndNeverDuplicatesDirectProcessAudio()
+    {
+        var process = new CaptureSelection.Process(123, "播放器");
+        var system = new CaptureSelection.SystemMix("default", "默认设备", MuteLocalOutput: true);
+        var driver = new CaptureSelection.InputDevice("BlackHole16ch_UID", "BlackHole");
+        Assert.False(DesktopLocalPlaybackSource.HasIsolatedCapture(system));
+        Assert.False(DesktopLocalPlaybackSource.CanRender(system));
+        Assert.True(DesktopLocalPlaybackSource.HasIsolatedCapture(process));
+        Assert.False(DesktopLocalPlaybackSource.CanRender(process));
+        Assert.True(DesktopLocalPlaybackSource.CanRender(process with { MuteLocalOutput = true }));
+        Assert.True(DesktopLocalPlaybackSource.CanRender(driver));
     }
 
     [Fact]
@@ -179,6 +232,15 @@ public sealed class DesktopSessionTests
             return Speakers;
         }
     }
+    private sealed class FakeLocalPlayback : IDesktopLocalPlayback
+    {
+        public string Status => "";
+        public void Configure(IReadOnlyList<DesktopLocalOutput> devices) { }
+        public void Write(PcmFrameRead frame, CaptureSelection selection) { }
+        public void UpdateReference(ulong sourceMicroseconds, ulong presentationMicroseconds) { }
+        public void EndCapture() { }
+    }
+
     private sealed class FakePlatform : IDesktopAudioPlatform
     {
         public string OutputId = "default";

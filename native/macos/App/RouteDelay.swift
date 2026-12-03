@@ -4,6 +4,24 @@ import SwiftUI
 struct RouteDelay: View {
     let cards: [SpeakerCard]
     @ObservedObject var engine: EngineClient
+    var body: some View {
+        let first = cards.first
+        let group = first?.groupId.flatMap { $0.isEmpty ? nil : $0 }
+        let label = first?.groupName.flatMap { $0.isEmpty ? nil : $0 } ?? first?.name
+        DelayEditor(delays: cards.map(\.delayMilliseconds), name: label ?? "音箱", range: 0...2000,
+                    enabled: engine.connected && cards.contains { $0.selected && $0.isActive }) { value in
+            guard let first else { return }
+            engine.setDelay(id: group ?? first.id, grouped: group != nil, milliseconds: value)
+        }
+    }
+}
+
+struct DelayEditor: View {
+    let delays: [Int]
+    let name: String
+    let range: ClosedRange<Int>
+    let enabled: Bool
+    let submit: (Int) -> Void
     @State private var value = 1000
     @State private var draft = ""
     @State private var draftAtFocus: String?
@@ -11,35 +29,28 @@ struct RouteDelay: View {
     @State private var dragging = false
     @FocusState private var editing: Bool
 
-    private var delays: [Int] { cards.map(\.delayMilliseconds) }
-    private var name: String {
-        if let group = cards.first?.groupName, !group.isEmpty { return group }
-        return cards.first?.name ?? "音箱"
-    }
-    private var canAdjust: Bool { engine.connected && cards.contains { $0.selected && $0.isActive } }
-
     var body: some View {
         HStack(spacing: 6) {
             Text("延迟").foregroundStyle(.secondary).fixedSize()
-            nudge("minus", by: -10).disabled(value == 0)
-            DelaySlider(value: value, name: name, adjust: apply, tracking: track)
+            nudge("minus", by: -10).disabled(value == range.lowerBound)
+            DelaySlider(value: value, name: name, range: range, adjust: apply, tracking: track)
                 .frame(minWidth: 40, maxWidth: .infinity)
                 .frame(height: 20)
-            nudge("plus", by: 10).disabled(value == 2000)
+            nudge("plus", by: 10).disabled(value == range.upperBound)
             TextField("毫秒", text: $draft)
                 .focused($editing)
                 .multilineTextAlignment(.trailing)
                 .monospacedDigit()
                 .frame(width: 52)
                 .accessibilityLabel("\(name)延迟（毫秒）")
-                .help("输入 0–2000 的整数毫秒，按回车或移出输入框应用。")
+                .help("输入 \(range.lowerBound) 至 \(range.upperBound) 的整数毫秒，按回车或移出输入框应用。")
                 .onSubmit { commit(); editing = false }
                 .onExitCommand { draftAtFocus = nil; draft = String(value); editing = false }
             Text("ms").foregroundStyle(.secondary).fixedSize()
         }
         .font(.system(size: 11))
         .controlSize(.small)
-        .disabled(!canAdjust)
+        .disabled(!enabled)
         .onChange(of: delays, initial: true) { _, _ in readReportedDelay() }
         .onChange(of: editing) { _, focused in
             if focused { draftAtFocus = draft } else { commit() }
@@ -78,7 +89,7 @@ struct RouteDelay: View {
         let wasEdited = draftAtFocus.map { $0 != draft } ?? false
         draftAtFocus = nil
         let entered = draft.trimmingCharacters(in: .whitespaces)
-        guard wasEdited, let parsed = Int(entered), (0...2000).contains(parsed), parsed != value else {
+        guard wasEdited, let parsed = Int(entered), range.contains(parsed), parsed != value else {
             draft = String(value)
             return
         }
@@ -86,22 +97,22 @@ struct RouteDelay: View {
     }
 
     private func apply(_ milliseconds: Int) {
-        guard canAdjust, let first = cards.first else { return }
-        let target = min(2000, max(0, milliseconds))
-        let grouped = first.groupId?.isEmpty == false
+        guard enabled else { return }
+        let target = min(range.upperBound, max(range.lowerBound, milliseconds))
         draftAtFocus = nil
         draft = String(target)
         editing = false
         guard target != value else { return }
         value = target
         pending = target
-        engine.setDelay(id: grouped ? first.groupId! : first.id, grouped: grouped, milliseconds: target)
+        submit(target)
     }
 }
 
 private struct DelaySlider: NSViewRepresentable {
     let value: Int
     let name: String
+    let range: ClosedRange<Int>
     let adjust: (Int) -> Void
     let tracking: (Bool) -> Void
     @Environment(\.isEnabled) private var enabled
@@ -109,7 +120,7 @@ private struct DelaySlider: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> PassiveDelaySlider {
-        let slider = PassiveDelaySlider(value: Double(value), minValue: 0, maxValue: 2000,
+        let slider = PassiveDelaySlider(value: Double(value), minValue: Double(range.lowerBound), maxValue: Double(range.upperBound),
             target: context.coordinator, action: #selector(Coordinator.changed(_:)))
         slider.isContinuous = true
         slider.controlSize = .small

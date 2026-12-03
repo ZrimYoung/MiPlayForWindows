@@ -7,11 +7,114 @@ using DLNACast.Core.Audio;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 using MiPlay.Desktop.Services;
+using MiPlay.Desktop;
 
 namespace MiPlay.Tests;
 
 public sealed class SharedDesktopPipelineTests
 {
+    [Fact]
+    public async Task LocalOnlyPlaybackRejectsVirtualDevicesAndSharesCaptureUntilLastOutputStops()
+    {
+        using var platform = new Source
+        {
+            Outputs =
+            [
+                new("built-in", "扬声器") { PhysicalOutput = true },
+                new("usb", "USB 音频") { PhysicalOutput = true },
+                new("loop", "虚拟设备") { PhysicalOutput = true, VirtualDevice = true }
+            ],
+            Inputs = [new("BlackHole16ch_UID", "BlackHole") { VirtualDevice = true }],
+        };
+        var playback = new TestLocalPlayback();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var profile = Directory.CreateTempSubdirectory("miplay-local-output-");
+        try
+        {
+            var store = new DesktopStore(profile.FullName);
+            store.Save(new DesktopSettings(LocalOutputs: [new("loop")]));
+            await using var controller = new DesktopController(platform, new EmptyDiscovery(), store, localPlayback: playback);
+            await controller.RefreshAudioSourcesAsync();
+            Assert.Empty(playback.Outputs);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => controller.SetLocalSelectedAsync("built-in", true));
+            await controller.SetAudioSourceAsync(new DesktopAudioSource("input", InputDeviceId: "BlackHole16ch_UID"));
+            await Assert.ThrowsAsync<ArgumentException>(() => controller.SetLocalSelectedAsync("loop", true));
+            Assert.Empty(platform.Captures);
+            await controller.SetLocalSelectedAsync("built-in", true);
+            await playback.FirstFrame.Task.WaitAsync(timeout.Token);
+            await controller.SetLocalSelectedAsync("usb", true);
+            controller.SetLocalOutputLevel("usb", standaloneDelay: 275, volume: 46);
+            Assert.Equal(275, playback.Outputs.Single(output => output.DeviceId == "usb").StandaloneDelayMilliseconds);
+            Assert.Equal(100, playback.Outputs.Single(output => output.DeviceId == "built-in").StandaloneDelayMilliseconds);
+            Assert.Empty(controller.Snapshot.Speakers);
+            Assert.Single(platform.Captures);
+            await controller.SetPlaybackPausedAsync(true);
+            Assert.True(playback.Paused);
+            Assert.True(controller.Snapshot.PlaybackPaused);
+            await controller.SetPlaybackPausedAsync(false);
+            Assert.False(playback.Paused);
+            await controller.SetLocalSelectedAsync("usb", false);
+            Assert.False(platform.Captures[0].Stopped);
+            await controller.StopAllAsync();
+            Assert.Empty(playback.Outputs);
+            Assert.True(platform.Captures[0].Stopped);
+            Assert.Equal(275, store.Load().LocalOutputs!.Single(output => output.DeviceId == "usb").StandaloneDelayMilliseconds);
+        }
+        finally { profile.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task DriverlessLocalPlaybackMutesTheCapturedProcessWithoutChangingThePreference()
+    {
+        using var platform = new Source
+        {
+            Outputs = [new("built-in", "扬声器") { PhysicalOutput = true }],
+            Processes = [new("player", "播放器", Environment.ProcessId)],
+            SupportsLocalMute = true,
+        };
+        var playback = new TestLocalPlayback();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var profile = Directory.CreateTempSubdirectory("miplay-local-process-");
+        try
+        {
+            var store = new DesktopStore(profile.FullName);
+            await using var controller = new DesktopController(platform, new EmptyDiscovery(), store, localPlayback: playback);
+            await controller.SetAudioSourceAsync(new DesktopAudioSource("process", ProcessId: Environment.ProcessId));
+            await controller.SetLocalSelectedAsync("built-in", true);
+            await playback.FirstFrame.Task.WaitAsync(timeout.Token);
+            var capture = Assert.Single(platform.Captures);
+            Assert.True(Assert.IsType<CaptureSelection.Process>(capture.Selection).MuteLocalOutput);
+            Assert.False(controller.Snapshot.MuteLocalOutput);
+            await controller.SetLocalSelectedAsync("built-in", false);
+            Assert.True(capture.Stopped);
+            Assert.False(store.Load().MuteLocalOutput);
+        }
+        finally { profile.Delete(recursive: true); }
+    }
+
+    private sealed class EmptyDiscovery : ISpeakerDiscovery
+    {
+        public Task<IReadOnlyList<Speaker>> SearchAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<Speaker>>([]);
+    }
+
+    private sealed class TestLocalPlayback : IDesktopLocalPlayback
+    {
+        public TaskCompletionSource FirstFrame { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private DesktopLocalOutput[] outputs = [];
+        public IReadOnlyList<DesktopLocalOutput> Outputs => Volatile.Read(ref outputs);
+        public bool Paused { get; private set; }
+        public string Status => "";
+        public void Configure(IReadOnlyList<DesktopLocalOutput> devices) => Volatile.Write(ref outputs, devices.ToArray());
+        public void Write(PcmFrameRead frame, CaptureSelection selection)
+        {
+            if (Outputs.Count > 0) FirstFrame.TrySetResult();
+        }
+        public void UpdateReference(ulong sourceMicroseconds, ulong presentationMicroseconds) { }
+        public void SetPaused(bool paused) => Paused = paused;
+        public void EndCapture() { }
+    }
+
     [Theory]
     [InlineData(256000)]
     [InlineData(320000)]
@@ -422,10 +525,16 @@ public sealed class SharedDesktopPipelineTests
     private sealed class Source : IDesktopAudioPlatform
     {
         public List<Capture> Captures = [];
+        public AudioSourceItem[] Outputs { get; init; } = [];
+        public AudioSourceItem[] Inputs { get; init; } = [];
+        public bool SupportsInputCapture => Inputs.Length > 0;
+        public bool SupportsLocalMute { get; init; }
+        public AudioSourceItem[] Processes { get; init; } = [];
         public event EventHandler? Suspending { add { } remove { } }
         public AudioSourceItem GetDefaultOutputDevice() => new("default", "default");
-        public IReadOnlyList<AudioSourceItem> GetOutputDevices() => [];
-        public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => [];
+        public IReadOnlyList<AudioSourceItem> GetOutputDevices() => Outputs;
+        public IReadOnlyList<AudioSourceItem> GetInputDevices() => Inputs;
+        public IReadOnlyList<AudioSourceItem> GetCandidateProcesses() => Processes;
         public IMediaPacingClock CreateMediaClock() => new MonotonicMediaPacingClock();
         public IAudioCaptureSource CreateCapture(CaptureSelection selection)
         {
