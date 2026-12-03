@@ -16,6 +16,7 @@ public interface IDesktopAudioPlatform : IAudioSourceCatalog, IDisposable
 public sealed record Speaker(string Id, string Name, string Model, RendererDevice Renderer,
     SpeakerIdentity? Identity = null, string Transport = "MiPlay")
 {
+    public bool IsLocalReceiver { get; init; }
     public override string ToString() => string.IsNullOrEmpty(Model) ? Name : $"{Name} · {Model}";
 }
 

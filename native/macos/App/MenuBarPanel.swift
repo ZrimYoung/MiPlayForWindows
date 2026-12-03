@@ -124,6 +124,7 @@ struct CompactSpeakerRow: View {
     @State private var hovering = false
     private var grouped: Bool { cards.first?.groupId?.isEmpty == false }
     private var selected: Bool { cards.contains(where: \.selected) }
+    private var localReceiver: Bool { cards.contains { $0.isLocalReceiver == true } }
     private var partial: Bool { selected && !cards.allSatisfy { $0.selected && $0.isActive } }
     private var selectionPartial: Bool { selected && !cards.allSatisfy(\.selected) }
     private var busy: Bool { cards.contains { $0.selected && $0.isConnecting } }
@@ -144,6 +145,7 @@ struct CompactSpeakerRow: View {
             ? "另一侧已暂停" : "另一侧继续播放"
     }
     private var message: String? {
+        if localReceiver && !selected { return "本机接收器 · 请使用本机同步输出" }
         if let waiting = cards.first(where: { $0.selected && $0.isWaitingForDevice }) {
             if grouped && cards.contains(where: { $0.selected && $0.isActive }) {
                 return waiting.message.contains("继续投放后") ? "一侧已重新发现，继续投放后自动补连" : "一侧等待恢复 · \(remainingPlayback)"
@@ -174,7 +176,7 @@ struct CompactSpeakerRow: View {
                 engine.send(grouped ? "selectGroup" : "select", id: grouped ? first.groupId : first.id, value: !selected)
             } label: {
                 HStack(spacing: 11) {
-                    Image(systemName: grouped ? "hifispeaker.2.fill" : "hifispeaker.fill")
+                    Image(systemName: localReceiver ? "laptopcomputer" : grouped ? "hifispeaker.2.fill" : "hifispeaker.fill")
                         .font(.system(size: 19)).foregroundStyle(selected ? Color.accentColor : .secondary)
                         .frame(width: 25)
                     VStack(alignment: .leading, spacing: 3) {
@@ -187,10 +189,12 @@ struct CompactSpeakerRow: View {
                     }
                     Spacer(minLength: 4)
                     if busy { ProgressView().controlSize(.small) }
-                    Image(systemName: partial ? "minus.circle.fill" : selected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 20)).foregroundStyle(selected ? Color.accentColor : .secondary.opacity(0.4))
+                    if !localReceiver || selected {
+                        Image(systemName: partial ? "minus.circle.fill" : selected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 20)).foregroundStyle(selected ? Color.accentColor : .secondary.opacity(0.4))
+                    }
                 }.frame(minHeight: 30).contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(!engine.connected || (!selected && !ready) || joiningBlocked)
+            }.buttonStyle(.plain).disabled(!engine.connected || (!selected && (!ready || localReceiver)) || joiningBlocked)
                 .accessibilityLabel("\(selected ? "停止投放到" : "投放到")\(name)")
                 .help(joiningBlocked ? "请先继续投放，再加入音箱。" : message.map { "\(name)：\($0)" } ?? name)
             if selected {

@@ -29,18 +29,26 @@ public sealed class SpeakerDiscovery : ISpeakerDiscovery
     public async Task<IReadOnlyList<Speaker>> SearchAsync(CancellationToken cancellationToken)
     {
         var dlnaScan = DlnaEnabled ? dlna.SearchAsync(cancellationToken) : Task.FromResult<IReadOnlyList<Speaker>>([]);
-        var addresses = NetworkInterface.GetAllNetworkInterfaces()
+        var localAddresses = NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.OperationalStatus == OperationalStatus.Up &&
                         n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel))
             .SelectMany(n => n.GetIPProperties().UnicastAddresses)
             .Select(a => a.Address)
-            .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a))
-            .Distinct().ToArray();
+            .ToHashSet();
+        var addresses = localAddresses.Where(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a));
         var results = await Task.WhenAll(addresses.Select(a => SearchInterfaceAsync(a, cancellationToken))).ConfigureAwait(false);
         var speakers = results.SelectMany(r => r).Select(FromAdvertisement).OfType<Speaker>()
             .DistinctBy(s => s.Id, StringComparer.OrdinalIgnoreCase).ToArray();
         var enriched = await Task.WhenAll(speakers.Select(s => EnrichAsync(s, cancellationToken))).ConfigureAwait(false);
-        return enriched.Concat(await dlnaScan.ConfigureAwait(false)).OrderBy(s => s.Name).ToArray();
+        return enriched.Concat(await dlnaScan.ConfigureAwait(false))
+            .Select(s => s with { IsLocalReceiver = IsLocalAddress(s.Renderer.Address, localAddresses) })
+            .OrderBy(s => s.Name).ToArray();
+    }
+
+    internal static bool IsLocalAddress(IPAddress address, IReadOnlySet<IPAddress> localAddresses)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return IPAddress.IsLoopback(address) || localAddresses.Contains(address);
     }
 
     internal async Task<Speaker> EnrichAsync(Speaker speaker, CancellationToken token)
