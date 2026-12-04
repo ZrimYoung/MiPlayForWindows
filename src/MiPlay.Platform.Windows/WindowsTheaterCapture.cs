@@ -81,8 +81,8 @@ public static class WindowsTheaterCapture
         Func<TheaterAudioBlock, TheaterAudioBlock> preprocess,
         Action<TheaterCaptureReading>? reading = null, TheaterCaptureMode mode = TheaterCaptureMode.EndpointFormat,
         CancellationToken token = default, TheaterSurroundMode surroundMode = TheaterSurroundMode.All,
-        bool routePlaybackEndpoint = false) => ReadWithRouteLeaseAsync(
-            ReadProcessedAsync(endpointId, strength, preprocess, reading, mode, token, surroundMode),
+        bool routePlaybackEndpoint = false, TheaterPlaybackScene? scene = null) => ReadWithRouteLeaseAsync(
+            ReadProcessedAsync(endpointId, strength, preprocess, reading, mode, token, surroundMode, scene),
             routePlaybackEndpoint ? () => WindowsDefaultRouteCoordinator.Shared.Acquire(endpointId) : null, token);
 
     public static IAsyncEnumerable<TheaterAudioBlock> ReadSystemSceneAsync(string endpointId, TheaterPlaybackScene scene,
@@ -177,10 +177,11 @@ public static class WindowsTheaterCapture
     public static IAsyncEnumerable<TheaterAudioBlock> ReadProcessedAsync(
         string endpointId, float surroundStrength, Func<TheaterAudioBlock, TheaterAudioBlock> preprocess,
         Action<TheaterCaptureReading>? onReading = null, TheaterCaptureMode mode = TheaterCaptureMode.EndpointFormat,
-        CancellationToken cancellationToken = default, TheaterSurroundMode surroundMode = TheaterSurroundMode.All)
+        CancellationToken cancellationToken = default, TheaterSurroundMode surroundMode = TheaterSurroundMode.All,
+        TheaterPlaybackScene? scene = null)
     {
         ArgumentNullException.ThrowIfNull(preprocess);
-        return ReadCoreAsync(endpointId, surroundStrength, preprocess, onReading, mode, cancellationToken, surroundMode);
+        return ReadCoreAsync(endpointId, surroundStrength, preprocess, onReading, mode, cancellationToken, surroundMode, scene);
     }
 
     private static async IAsyncEnumerable<TheaterAudioBlock> ReadCoreAsync(

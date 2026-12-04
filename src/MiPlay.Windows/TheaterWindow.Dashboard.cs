@@ -167,7 +167,8 @@ public sealed partial class TheaterWindow
         var applies = SurroundMode != TheaterSurroundMode.Original &&
             (layout is null || TheaterSurroundProcessor.ShouldAddAmbience(layout, SurroundMode));
         Strength.Visibility = applies ? Visibility.Visible : Visibility.Collapsed;
-        Strength.IsEnabled = playback is null && audition is null && applies;
+        Strength.IsEnabled = CanAdjustSurround && applies;
+        UpdateSurroundHint();
         if (lastReading is not null && observing)
             InputSummary.Text += applies ? " · 环境环绕" : " · 原声道播放";
 

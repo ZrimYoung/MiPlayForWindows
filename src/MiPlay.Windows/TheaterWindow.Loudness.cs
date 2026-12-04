@@ -118,12 +118,13 @@ public sealed partial class TheaterWindow
 
     private IAsyncEnumerable<TheaterAudioBlock> ReadProcessedSource(string endpoint, float strength,
         Action<TheaterCaptureReading> notify, TheaterCaptureMode format, CancellationToken token, TheaterSurroundMode surround) =>
-        WindowsTheaterCapture.ReadProcessedAsync(endpoint, strength, ProcessTrackLoudness, notify, format, token, surround);
+        WindowsTheaterCapture.ReadProcessedAsync(endpoint, strength, ProcessTrackLoudness, notify, format, token, surround,
+            processingScene);
 
     private IAsyncEnumerable<TheaterAudioBlock> ReadProcessedSystemSource(string endpoint, float strength,
         Action<TheaterCaptureReading>? notify, TheaterCaptureMode format, CancellationToken token,
         TheaterSurroundMode surround, bool route) => WindowsTheaterCapture.ReadSystemProcessedAsync(
-            endpoint, strength, ProcessTrackLoudness, notify, format, token, surround, route);
+            endpoint, strength, ProcessTrackLoudness, notify, format, token, surround, route, processingScene);
 
     private void OnLoudnessEnabled(object sender, RoutedEventArgs args)
     {

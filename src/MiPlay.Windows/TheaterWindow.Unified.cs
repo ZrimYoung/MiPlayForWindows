@@ -152,26 +152,27 @@ public sealed partial class TheaterWindow
         var generation = ++captureGeneration;
         void Notify(TheaterCaptureReading reading) => OnReading(reading, generation);
         var surround = mode == UnifiedPlaybackMode.Cinema ? SurroundMode : TheaterSurroundMode.Original;
+        if (allowLiveScene) processingScene = new(mode == UnifiedPlaybackMode.Cinema, SurroundStrength, SurroundMode);
         if (snapshot.AudioSource is { ProcessId: { } pid } app)
         {
             captureId = null;
             unifiedLocalBlocked = "单应用采集仍会由播放器在电脑直接出声。请切换为虚拟音频设备采集后选择电脑输出，避免重复播放。";
             if (allowLiveScene)
             {
-                unifiedScene = new(mode == UnifiedPlaybackMode.Cinema, SurroundStrength, SurroundMode);
+                unifiedScene = processingScene;
                 unifiedSceneProcessId = pid;
             }
             return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform,
                 new CaptureSelection.Process(pid, app.DisplayName) { StartedAt = app.ProcessStartedAt },
-                SurroundStrength, surround, Notify, ProcessTrackLoudness, scene: allowLiveScene ? unifiedScene : null);
+                SurroundStrength, surround, Notify, ProcessTrackLoudness, scene: allowLiveScene ? processingScene : null);
         }
         if (allowLiveScene && ResolveUnifiedSceneEndpoint(snapshot) is { } common)
         {
             captureId = common.Id;
             unifiedLocalBlocked = null;
-            unifiedScene = new(mode == UnifiedPlaybackMode.Cinema, SurroundStrength, SurroundMode);
+            unifiedScene = processingScene;
             unifiedSceneRoutesSystemOutput = common.RouteSystemOutput;
-            return UnifiedSceneCapture(common.Id, unifiedScene, Notify, common.RouteSystemOutput);
+            return UnifiedSceneCapture(common.Id, unifiedScene!, Notify, common.RouteSystemOutput);
         }
         if (mode == UnifiedPlaybackMode.Cinema && SelectedEndpoint is { } endpoint)
         {
@@ -205,7 +206,8 @@ public sealed partial class TheaterWindow
             captureId = output.Id;
             selection = new CaptureSelection.SystemMix(output.Id, output.DisplayName, snapshot.MuteLocalOutput);
         }
-        return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform, selection, SurroundStrength, surround, Notify, ProcessTrackLoudness);
+        return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform, selection, SurroundStrength, surround,
+            Notify, ProcessTrackLoudness, scene: allowLiveScene ? processingScene : null);
     }
 
     private (string Id, bool RouteSystemOutput)? ResolveUnifiedSceneEndpoint(DesktopSnapshot snapshot)
@@ -385,6 +387,7 @@ public sealed partial class TheaterWindow
         unifiedLocals?.Dispose();
         unifiedLocals = null;
         unifiedScene = null;
+        processingScene = null;
         unifiedSceneProcessId = null;
         unifiedSceneRoutesSystemOutput = false;
         unifiedSession = unifiedRequiresApply = false;

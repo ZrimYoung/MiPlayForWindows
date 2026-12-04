@@ -71,7 +71,8 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         };
         localTimingLog.Tick += (_, _) => ReportLocalPlaybackTiming();
         speakerLayout.EditChannel = EditChannel;
-        Strength.ValueChanged += (_, _) => { preview?.Cancel(); RefreshDraft(); };
+        Strength.ValueChanged += (_, _) => OnSurroundChanged();
+        surroundSave.Tick += (_, _) => FlushSurroundSettings();
         Title = "MiPlay — 影院音源与处理";
         SystemBackdrop = new MicaBackdrop();
         var handle = WindowNative.GetWindowHandle(this);
@@ -153,6 +154,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
 
     private async Task StopPlaybackCoreAsync()
     {
+        FlushSurroundSettings();
         localTimingLog.Stop();
         Volatile.Write(ref groupPlaybackReference, null);
         playback?.Cancel();
@@ -192,8 +194,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
 
     private void OnModeChanged(object sender, SelectionChangedEventArgs args)
     {
-        preview?.Cancel();
-        if (dashboardReady) RefreshRoutingPresentation();
+        OnSurroundChanged();
     }
 
     private async void OnRefresh(object sender, RoutedEventArgs args) => await RunAsync(async () =>
@@ -237,8 +238,17 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         var captureId = applicationSource is null ? SelectedEndpoint?.Id : null;
         var local = LocalEnabled.IsOn ? PrepareLocal(null, captureId) : null;
         var generation = ++captureGeneration;
-        await StartAsync(ReadSelectedInput(generation, default),
-            assignments, rowIds, local, captureId, true, false);
+        processingScene = new(true, SurroundStrength, SurroundMode);
+        try
+        {
+            await StartAsync(ReadSelectedInput(generation, default),
+                assignments, rowIds, local, captureId, true, false);
+        }
+        catch
+        {
+            if (playback is null) processingScene = null;
+            throw;
+        }
     }
 
     private async void OnCalibration(object sender, RoutedEventArgs args) => await RunAsync(async () =>
@@ -307,7 +317,8 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     {
         void Notify(TheaterCaptureReading reading) => OnReading(reading, generation);
         return applicationSource is { } source
-            ? WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform, source, SurroundStrength, SurroundMode, Notify, ProcessTrackLoudness, token)
+            ? WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform, source, SurroundStrength, SurroundMode,
+                Notify, ProcessTrackLoudness, token, processingScene)
             : ReadSource(SelectedEndpoint!.Id, SurroundStrength, Notify, (TheaterCaptureMode)CaptureFormat.SelectedIndex, token, SurroundMode);
     }
 
@@ -679,8 +690,9 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
             $"当前只采集「{applicationSource.DisplayName}」的立体声。选择系统声音可使用下方配置的录音端。";
         Endpoint.IsEnabled = CaptureFormat.IsEnabled = idle && preview is null && applicationSource is null;
         FollowMainSource.IsEnabled = idle && preview is null;
-        Mode.IsEnabled = Refresh.IsEnabled = AddOutput.IsEnabled = idle;
-        Strength.IsEnabled = idle && SurroundMode != TheaterSurroundMode.Original;
+        Refresh.IsEnabled = AddOutput.IsEnabled = idle;
+        Mode.IsEnabled = CanAdjustSurround;
+        Strength.IsEnabled = CanAdjustSurround && SurroundMode != TheaterSurroundMode.Original;
         Meter.Content = preview is null ? "检测输入" : "停止检测";
         Meter.IsEnabled = idle;
         Stop.IsEnabled = playback is not null || audition is not null || preview is not null;

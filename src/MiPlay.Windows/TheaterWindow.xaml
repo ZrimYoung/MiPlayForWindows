@@ -36,6 +36,8 @@
               <ComboBoxItem Content="均处理" />
             </ComboBox>
             <Slider x:Name="Strength" Header="环绕强度" Minimum="1" Maximum="100" Value="50" StepFrequency="1" />
+            <TextBlock x:Name="SurroundHint" Text="声道处理和环绕强度可在播放中调整；音源和采集格式需停止播放后更改。"
+                       TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
             <Grid ColumnSpacing="12">
               <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>

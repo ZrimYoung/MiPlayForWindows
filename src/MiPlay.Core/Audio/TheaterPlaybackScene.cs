@@ -26,16 +26,29 @@ public sealed class TheaterPlaybackScene(bool cinema, float strength, TheaterSur
 {
     private static readonly TheaterAudioModeBlend StandardOnly = new(null, 0, 0);
     private static readonly TheaterAudioModeBlend CinemaOnly = new(null, TheaterAudioModeBlend.TransitionFrames, 0);
-    private readonly TheaterSurroundProcessor surround = new(strength, mode);
+    private readonly TheaterSurroundProcessor surround = new(strength, mode, keepHistory: true);
+    private SurroundSettings requestedSurround = new(strength, mode);
+    private SurroundSettings? appliedSurround;
     private bool requestedCinema = cinema;
     private int position = cinema ? TheaterAudioModeBlend.TransitionFrames : 0;
 
     /// <summary>May be called concurrently with capture. The next source block begins the transition.</summary>
     public void RequestMode(bool cinema) => Volatile.Write(ref requestedCinema, cinema);
 
+    /// <summary>Publishes one complete setting; capture applies it at its next block without restarting the source.</summary>
+    public void RequestSurround(float strength, TheaterSurroundMode mode) =>
+        Volatile.Write(ref requestedSurround, new SurroundSettings(strength, mode));
+
     /// <summary>Call from the single capture producer after any track gain, before output routing.</summary>
     public TheaterAudioBlock Process(TheaterAudioBlock raw)
     {
+        var settings = Volatile.Read(ref requestedSurround);
+        if (!ReferenceEquals(settings, appliedSurround))
+        {
+            surround.SetSurround(settings.Strength, settings.Mode);
+            appliedSurround = settings;
+        }
+
         var target = Volatile.Read(ref requestedCinema) ? TheaterAudioModeBlend.TransitionFrames : 0;
         var step = Math.Sign(target - position);
         if (step == 0)
@@ -53,4 +66,6 @@ public sealed class TheaterPlaybackScene(bool cinema, float strength, TheaterSur
         position = (int)Math.Clamp(position + (long)step * raw.FrameCount, 0, TheaterAudioModeBlend.TransitionFrames);
         return standardBlock with { ModeBlend = blend };
     }
+
+    private sealed record SurroundSettings(float Strength, TheaterSurroundMode Mode);
 }

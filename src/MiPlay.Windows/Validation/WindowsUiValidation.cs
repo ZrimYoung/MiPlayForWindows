@@ -433,14 +433,20 @@ internal static class WindowsUiValidation
     {
         var endpoint = (ComboBox)editor.RootElement.FindName("Endpoint");
         var format = (ComboBox)editor.RootElement.FindName("CaptureFormat");
+        var surroundMode = (ComboBox)editor.RootElement.FindName("Mode");
+        var strength = (Slider)editor.RootElement.FindName("Strength");
         var previousEndpoint = endpoint.SelectedItem;
         var previousFormat = format.SelectedIndex;
+        var previousSurroundMode = surroundMode.SelectedIndex;
+        var previousStrength = strength.Value;
         var previousOutput = controller.Snapshot.FixedOutputDevice;
         var opens = Volatile.Read(ref capture.OpenCalls);
         var ordinaryOpens = audio!.SyntheticCaptureCalls;
         controller.SetFixedOutputDevice(audio.GetDefaultOutputDevice());
         endpoint.SelectedItem = null;
         format.SelectedIndex = (int)MiPlay.Platform.Windows.TheaterCaptureMode.EndpointFormat;
+        surroundMode.SelectedIndex = (int)TheaterSurroundMode.Original;
+        Volatile.Write(ref capture.SurroundProbe, true);
         try
         {
             // The fake network transport does not subscribe to AAC. Exercise actual synthetic PCM
@@ -458,6 +464,42 @@ internal static class WindowsUiValidation
                 "相同输入和格式时，普通与影院模式提示可在投送中切换");
             await outputs.ApplyModeAsync();
             await Until(() => Volatile.Read(ref monitor.LastCinemaWeight) == 1);
+            Check(surroundMode.IsEnabled && !endpoint.IsEnabled && !format.IsEnabled,
+                "播放期间可编辑声道处理，采集端点与格式保持锁定");
+            Check(Volatile.Read(ref monitor.LastRearRms) < .000001f,
+                "原始声源模式保留合成7.1素材中的静音后方声道");
+
+            strength.Value = 100;
+            var beforeEnable = Volatile.Read(ref monitor.Blocks);
+            surroundMode.SelectedIndex = (int)TheaterSurroundMode.All;
+            await Until(() => Volatile.Read(ref monitor.Blocks) >= beforeEnable + 4 &&
+                Volatile.Read(ref monitor.LastRearRms) > .004f);
+            Check(strength.IsEnabled && strength.Visibility == Visibility.Visible,
+                "播放中切到均处理立即启用环绕强度，无需应用或重新投放");
+            var strongRms = Volatile.Read(ref monitor.LastRearRms);
+            var originalFrontRms = Volatile.Read(ref monitor.LastFrontRms);
+            var observedBlocks = Volatile.Read(ref monitor.Blocks);
+            strength.Value = 20;
+            await Until(() => Volatile.Read(ref monitor.Blocks) >= observedBlocks + 4 &&
+                Volatile.Read(ref monitor.LastRearRms) < strongRms * .35f);
+            Check(Volatile.Read(ref monitor.LastRearRms) > .0005f &&
+                Math.Abs(Volatile.Read(ref monitor.LastFrontRms) - originalFrontRms) < .00001f,
+                "环绕强度从100实时降至20只减弱后方环境声，前置原信号保持不变");
+            await Until(() => SavedSurround(TheaterSurroundMode.All, .2f));
+            Check(SavedSurround(TheaterSurroundMode.All, .2f), "实时声道处理和环绕强度自动保存到独立验证配置");
+
+            surroundMode.SelectedIndex = (int)TheaterSurroundMode.Automatic;
+            await Until(() => Volatile.Read(ref monitor.LastRearRms) < .000001f);
+            Check(strength.Visibility == Visibility.Collapsed,
+                "实时切回自动后完整7.1不额外生成后方信号，并隐藏不适用的强度");
+            surroundMode.SelectedIndex = (int)TheaterSurroundMode.All;
+            await Until(() => Volatile.Read(ref monitor.LastRearRms) > .0005f);
+            surroundMode.SelectedIndex = (int)TheaterSurroundMode.Original;
+            await Until(() => Volatile.Read(ref monitor.LastRearRms) < .000001f);
+            Check(outputs.IsPlaying && !outputs.HasPendingMode && ReferenceEquals(localSinks[localRow.Key[6..]], monitor) &&
+                !monitor.Disposed && !monitor.SampleGap && Volatile.Read(ref capture.OpenCalls) == opens + 1 &&
+                audio.SyntheticCaptureCalls == ordinaryOpens,
+                "实时启停环绕和调节强度保留同一采集与本地输出，连续PCM无采样缺口");
             modes.SelectedItem = modes.Items[0];
             await outputs.ApplyModeAsync();
             await Until(() => Volatile.Read(ref monitor.LastCinemaWeight) == 0);
@@ -481,6 +523,16 @@ internal static class WindowsUiValidation
             await outputs.ApplyModeAsync();
             Check(outputs.IsPlaying && !outputs.HasPendingMode && Sessions.Count == currentSessions + 2 &&
                 pair.All(session => !session.Disposed), "平滑切到影院保留同一立体声组合会话");
+            Check(surroundMode.IsEnabled, "网络音响投送期间也可实时修改声道处理");
+            surroundMode.SelectedIndex = (int)TheaterSurroundMode.All;
+            strength.Value = 65;
+            Check(strength.IsEnabled && !outputs.HasPendingMode && !((IUnifiedOutputBackend)editor).RequiresApply,
+                "网络投送的环绕参数变更不要求重新应用会话");
+            await Until(() => SavedSurround(TheaterSurroundMode.All, .65f));
+            surroundMode.SelectedIndex = (int)TheaterSurroundMode.Original;
+            Check(outputs.IsPlaying && Sessions.Count == currentSessions + 2 && pair.All(session => !session.Disposed) &&
+                Volatile.Read(ref theaterEncoderStarts) == encoderStarts + 2,
+                "网络环绕开关和强度变更保留现有组合会话与AAC编码器");
             modes.SelectedItem = modes.Items[0];
             await outputs.ApplyModeAsync();
             Check(outputs.IsPlaying && !outputs.HasPendingMode && Sessions.Count == currentSessions + 2 &&
@@ -493,7 +545,23 @@ internal static class WindowsUiValidation
             localRow.IsSelected = true;
             format.SelectedIndex = previousFormat;
             endpoint.SelectedItem = previousEndpoint;
+            surroundMode.SelectedIndex = previousSurroundMode;
+            strength.Value = previousStrength;
+            Volatile.Write(ref capture.SurroundProbe, false);
             controller.SetFixedOutputDevice(previousOutput);
+        }
+
+        static bool SavedSurround(TheaterSurroundMode mode, float strength)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(profileDirectory!, "theater.json")));
+                var saved = document.RootElement;
+                return saved.TryGetProperty("SurroundMode", out var selectedMode) && selectedMode.GetInt32() == (int)mode &&
+                    saved.TryGetProperty("SurroundStrength", out var selectedStrength) &&
+                    Math.Abs(selectedStrength.GetSingle() - strength) < .00001f;
+            }
+            catch (Exception ex) when (ex is IOException or JsonException) { return false; }
         }
     }
 
@@ -967,6 +1035,7 @@ internal static class WindowsUiValidation
     {
         internal int OpenCalls;
         internal int Blocks;
+        internal bool SurroundProbe;
         internal string? EndpointId;
         internal TheaterAudioBlock? FirstBlock;
 
@@ -993,7 +1062,19 @@ internal static class WindowsUiValidation
             while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
             {
                 var pcm = new float[960 * layout.Count];
-                for (var frame = 0; frame < 960; frame++) peaks.CopyTo(pcm, frame * layout.Count);
+                if (Volatile.Read(ref SurroundProbe))
+                {
+                    // A full native 7.1 layout with silent rear channels distinguishes Automatic
+                    // bypass from All processing without confusing generated ambience with input.
+                    for (var frame = 0; frame < 960; frame++)
+                    {
+                        var tone = .2f * MathF.Sin(2 * MathF.PI * 1_000 * ((sample + frame) % 48_000) / 48_000);
+                        pcm[frame * layout.Count] = tone;
+                        pcm[frame * layout.Count + 1] = -tone;
+                    }
+                }
+                else
+                    for (var frame = 0; frame < 960; frame++) peaks.CopyTo(pcm, frame * layout.Count);
                 var block = new TheaterAudioBlock(sample, layout, pcm);
                 FirstBlock ??= block;
                 sample += block.FrameCount;
@@ -1070,6 +1151,7 @@ internal static class WindowsUiValidation
         public bool Disposed;
         public bool SampleGap;
         public float LastCinemaWeight;
+        public float LastRearRms, LastFrontRms;
         public TheaterAudioBlock? FirstBlock;
         public int Volume = settings.Volume, Delay = settings.DelayMilliseconds;
         private long nextSample;
@@ -1080,7 +1162,27 @@ internal static class WindowsUiValidation
             nextSample = block.FirstSample + block.FrameCount;
             Volatile.Write(ref LastSample, block.FirstSample);
             Volatile.Write(ref LastCinemaWeight, block.ModeBlend?.GetCinemaWeight(block.FrameCount - 1) ?? 0);
+            Volatile.Write(ref LastRearRms, ChannelRms(TheaterChannel.BackLeft));
+            Volatile.Write(ref LastFrontRms, ChannelRms(TheaterChannel.FrontLeft));
             Interlocked.Increment(ref Blocks);
+
+            float ChannelRms(TheaterChannel channel)
+            {
+                var index = -1;
+                for (var i = 0; i < block.Channels.Count; i++)
+                    if (block.Channels[i] == channel) { index = i; break; }
+                if (index < 0 || block.FrameCount == 0) return 0;
+                double squares = 0;
+                for (var frame = 0; frame < block.FrameCount; frame++)
+                {
+                    var offset = frame * block.Channels.Count + index;
+                    var value = block.InterleavedSamples[offset];
+                    if (block.ModeBlend is { CinemaSamples: { } cinema } blend)
+                        value += (cinema[offset] - value) * blend.GetCinemaWeight(frame);
+                    squares += value * value;
+                }
+                return (float)Math.Sqrt(squares / block.FrameCount);
+            }
         }
         public void SetDelay(int value) => Delay = value;
         public void SetVolume(int value) => Volume = value;

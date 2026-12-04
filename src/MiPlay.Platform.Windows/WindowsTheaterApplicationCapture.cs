@@ -24,12 +24,13 @@ public static class WindowsTheaterApplicationCapture
     public static IAsyncEnumerable<TheaterAudioBlock> ReadProcessedAsync(
         IAudioSourceCatalog platform, AudioSourceItem application, float strength,
         TheaterSurroundMode mode, Action<TheaterCaptureReading> notify,
-        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess, CancellationToken token = default)
+        Func<TheaterAudioBlock, TheaterAudioBlock> preprocess, CancellationToken token = default,
+        TheaterPlaybackScene? scene = null)
     {
         if (application.ProcessId is not { } pid) throw new ArgumentException("请选择音频应用。", nameof(application));
         var process = new CaptureSelection.Process(pid, application.DisplayName)
             { StartedAt = application.ProcessStartedAt };
-        return ReadProcessedAsync(platform, process, strength, mode, notify, preprocess, token);
+        return ReadProcessedAsync(platform, process, strength, mode, notify, preprocess, token, scene);
     }
 
     /// <summary>Adapts the ordinary system/application capture to the shared PCM processing bus.</summary>
