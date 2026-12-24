@@ -177,7 +177,7 @@ public sealed class WindowsTheaterLocalOutputsTests
             CinemaMix = new([TheaterChannel.FrontRight], [TheaterChannel.FrontLeft]),
         }, 250, 40);
         var stereoFrame = Block(51);
-        const int transitionFrames = 1_441;
+        const int transitionFrames = TheaterAudioModeBlend.TransitionFrames + 1;
         var transition = scene.Process(stereoFrame with
         {
             InterleavedSamples = Enumerable.Range(0, transitionFrames)

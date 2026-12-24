@@ -52,6 +52,7 @@ public sealed partial class SettingsWindow : Window
         }
         Activated += OnAudioRouteActivated;
         InitializePreferences();
+        InitializeStandardGain();
         SettingsNavigation.SelectedItem = AppearanceCategory;
     }
 

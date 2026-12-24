@@ -4,7 +4,11 @@ using MiPlay.Core.Audio;
 namespace MiPlay.Platform.Windows;
 
 /// <summary>A network presentation estimate on the same 48 kHz source timeline as local output.</summary>
-public readonly record struct WindowsTheaterSyncAnchor(double SourceSample, long StopwatchTicks, long Epoch, long PublishedTicks);
+public readonly record struct WindowsTheaterSyncAnchor(double SourceSample, long StopwatchTicks, long Epoch, long PublishedTicks)
+{
+    // A change only opens a quiet-splice opportunity. Never rebase the clock on metadata.
+    public long TrackGeneration { get; init; }
+}
 
 public sealed record WindowsTheaterEndpointSyncDiagnostics(long StopwatchTicks, double? PlayedSourceSample,
     bool FollowingReference, long? ReferenceEpoch, double? PhaseErrorMilliseconds, double CorrectionPpm,
@@ -14,6 +18,7 @@ public sealed record WindowsTheaterEndpointSyncDiagnostics(long StopwatchTicks, 
     public int ConfiguredDelayMilliseconds { get; init; }
     public long ConfiguredDelayRevision { get; init; }
     public long? LastConfiguredDelayChangeTicks { get; init; }
+    public bool LastRealignmentInQuietAudio { get; init; }
 }
 
 internal sealed class TheaterLocalSyncFollower
@@ -23,6 +28,7 @@ internal sealed class TheaterLocalSyncFollower
     private const double AcquisitionSpread = Rate * .008;
     private const int RequiredStepPublications = 3;
     internal const int PhaseStepFrames = Rate * 40 / 1000;
+    internal const int TrackOpportunityFrames = Rate * 10 / 1000;
     private long? epoch;
     private int acquisitionCount;
     private int stepPublications;
@@ -36,10 +42,12 @@ internal sealed class TheaterLocalSyncFollower
     internal long? ReferenceEpoch => epoch;
     internal bool HasBaseline => initialDifference.HasValue;
     internal bool ConfirmedPhaseStep { get; private set; }
+    internal double? StablePhaseFrames { get; private set; }
 
     internal double? Observe(double? playedSourceSample, long stopwatchTicks, WindowsTheaterSyncAnchor? anchor)
     {
         ConfirmedPhaseStep = false;
+        StablePhaseFrames = null;
         if (playedSourceSample is not { } played || !double.IsFinite(played) || anchor is not { } reference ||
             !double.IsFinite(reference.SourceSample))
         {
@@ -80,7 +88,10 @@ internal sealed class TheaterLocalSyncFollower
         else
         {
             var error = difference - initialDifference!.Value;
-            if (Math.Abs(error - filteredError) >= PhaseStepFrames)
+            var jump = Math.Abs(error - filteredError) >= PhaseStepFrames;
+            // After a gap the filter may already contain the full offset. Also check
+            // sustained absolute error against the user's original calibration.
+            if (jump || Math.Abs(error) >= TrackOpportunityFrames)
             {
                 // Do not steer the clock with an unconfirmed jump. A polling timer
                 // can read the same sender anchor more than once.
@@ -96,9 +107,18 @@ internal sealed class TheaterLocalSyncFollower
                     lastStepPublication = reference.PublishedTicks;
                     stepPublications++;
                 }
-                if (!acquired || stepPublications < RequiredStepPublications) return null;
-                filteredError = average - initialDifference.Value;
-                ConfirmedPhaseStep = true;
+                if (!acquired || stepPublications < RequiredStepPublications)
+                {
+                    if (jump) return null;
+                    filteredError += (error - filteredError) * .2;
+                    return filteredError;
+                }
+                var stable = average - initialDifference.Value;
+                StablePhaseFrames = stable;
+                ConfirmedPhaseStep = Math.Abs(stable) >= PhaseStepFrames;
+                // A confirmed quiet splice must use the measured displacement. A lagging
+                // low-pass estimate would remove only part of it and trigger a second splice.
+                filteredError = stable;
             }
             else filteredError += (error - filteredError) * .2;
             ClearAcquisition();
@@ -132,6 +152,8 @@ internal sealed class TheaterLocalSyncFollower
     internal void Suspend()
     {
         ClearAcquisition();
+        ConfirmedPhaseStep = false;
+        StablePhaseFrames = null;
         tracking = false;
     }
 

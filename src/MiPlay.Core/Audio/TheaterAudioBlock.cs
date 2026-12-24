@@ -34,15 +34,20 @@ public sealed record TheaterAudioBlock(
     public int FrameCount => InterleavedSamples.Length / Channels.Count;
 
     public TheaterAudioModeBlend? ModeBlend { get; init; }
+    public TheaterAmbienceTarget AmbienceTarget { get; init; }
+    internal IReadOnlyDictionary<string, TheaterStereoMix>? ChannelOverrides { get; init; }
 }
 
 /// <summary>Maps capture to the 7.1 layout with optional rear ambience derived from the front stereo difference.</summary>
 public sealed class TheaterSurroundProcessor
 {
+    public const int GainTransitionFrames = TheaterAudioBlock.SampleRate * 30 / 1_000;
     private const int FrontLeft = 0;
     private const int FrontRight = 1;
     private const int BackLeft = 4;
     private const int BackRight = 5;
+    private const int SideLeft = 6;
+    private const int SideRight = 7;
     private const float BackCenterGain = 0.70710678f;
     private const float NativeRearAmbienceGain = 0.2f;
     private const float RearAllPassFeedback = 0.5f;
@@ -59,32 +64,43 @@ public sealed class TheaterSurroundProcessor
     private int delayPosition;
     private float lowFrequency;
     private float highFrequency;
-    private double currentGain;
-    private float targetGain;
-    private double gainStep;
-    private int gainFramesRemaining;
+    private readonly TheaterSurroundDetector detector = new();
+    private TheaterDetectionMode detection;
+    private bool watchActivity;
+    private TheaterAmbienceTarget target;
+    private GainRamp rearLeft, rearRight, sides;
 
-    public TheaterSurroundProcessor(float strength, TheaterSurroundMode mode = TheaterSurroundMode.All)
-        : this(strength, mode, keepHistory: false) { }
+    public TheaterSurroundProcessor(float strength, TheaterSurroundMode mode = TheaterSurroundMode.All,
+        TheaterDetectionMode detection = TheaterDetectionMode.TrackStart)
+        : this(strength, mode, keepHistory: false, detection) { }
 
-    internal TheaterSurroundProcessor(float strength, TheaterSurroundMode mode, bool keepHistory)
+    internal TheaterSurroundProcessor(float strength, TheaterSurroundMode mode, bool keepHistory,
+        TheaterDetectionMode detection = TheaterDetectionMode.TrackStart)
     {
         this.keepHistory = keepHistory;
+        this.detection = detection;
         this.mode = mode;
         gain = NormalizeGain(strength, mode);
         rearDelay = keepHistory || gain > 0 ? new float[TheaterAudioBlock.SampleRate / 200] : [];
     }
 
-    /// <summary>Single capture producer only. Live gain changes leave the rear filter and delay history intact.</summary>
-    internal void SetSurround(float strength, TheaterSurroundMode mode)
+    /// <summary>Single capture producer only. Live changes preserve the filter history and signal detector.</summary>
+    internal void SetSurround(float strength, TheaterSurroundMode mode, TheaterDetectionMode detection)
     {
+        if (this.detection != detection)
+        {
+            this.detection = detection;
+            detector.Reset();
+        }
         this.mode = mode;
         gain = NormalizeGain(strength, mode);
-        var next = ShouldAddAmbience(inputLayout, mode) ? gain : 0f;
-        if (next == targetGain) return;
-        targetGain = next;
-        gainFramesRemaining = TheaterAudioModeBlend.TransitionFrames;
-        gainStep = (targetGain - currentGain) / gainFramesRemaining;
+        if (inputLayout.Length > 0) UpdateTarget(immediate: false);
+    }
+
+    internal void BeginTrack()
+    {
+        detector.Reset();
+        if (watchActivity && mode == TheaterSurroundMode.Automatic) UpdateTarget(immediate: false);
     }
 
     public TheaterAudioBlock Process(TheaterAudioBlock input) => Process(input, emitAmbience: true, includeDry: false, out _);
@@ -102,65 +118,79 @@ public sealed class TheaterSurroundProcessor
 
         var layoutChanged = !inputLayout.SequenceEqual(input.Channels);
         if (layoutChanged) UpdateLayout(input.Channels);
-        if (addAmbience && (layoutChanged || input.Discontinuity))
+        if (layoutChanged || input.Discontinuity)
         {
             lowFrequency = highFrequency = 0;
             delayPosition = 0;
             Array.Clear(rearDelay);
+            if (layoutChanged)
+            {
+                detector.Reset();
+                UpdateTarget(immediate: true);
+            }
+            else detector.CaptureGap();
         }
 
-        var rendersAmbience = addAmbience && (!keepHistory || currentGain > 0 || targetGain > 0);
-        if (!rendersAmbience && isCanonical71)
+        dry = isCanonical71 ? input : MapToBus(input);
+        if (!addAmbience) return dry;
+        var samples = dry.InterleavedSamples;
+        float[]? wet = null;
+        for (var offset = 0; offset < samples.Length; offset += Layout.Count)
         {
-            // Full native 7.1 remains a zero-copy bus while bypassed. Warm filters allow a later
-            // live enable to fade in the existing signal instead of replaying a cold filter attack.
-            if (addAmbience)
-                for (var frame = 0; frame < input.FrameCount; frame++)
-                {
-                    var source = frame * inputChannels;
-                    AdvanceRear(ClampSample(input.InterleavedSamples[source + FrontLeft]) -
-                        ClampSample(input.InterleavedSamples[source + FrontRight]), out _, out _);
-                }
-            return dry = input;
-        }
+            var frame = samples.AsSpan(offset, Layout.Count);
+            if (watchActivity)
+            {
+                var previous = detector.Target;
+                detector.Observe(frame, detection);
+                if (previous != detector.Target && mode == TheaterSurroundMode.Automatic)
+                    UpdateTarget(immediate: false);
+            }
 
-        var leftAmbienceGain = sourceIndices[BackLeft] >= 0 || backCenter >= 0 ? NativeRearAmbienceGain : 1f;
-        var rightAmbienceGain = sourceIndices[BackRight] >= 0 || backCenter >= 0 ? NativeRearAmbienceGain : 1f;
-        var outputChannels = Layout.Count;
-        var frames = input.FrameCount;
-        var result = new float[checked(frames * outputChannels)];
-        var drySamples = rendersAmbience && includeDry ? new float[result.Length] : null;
-        for (var frame = 0; frame < frames; frame++)
+            // Keep filters and decisions warm in standard mode, but never mix into the dry bus.
+            var difference = ClampSample(frame[FrontLeft]) - ClampSample(frame[FrontRight]);
+            AdvanceRear(difference, out var ambience, out var decorrelated);
+            var leftGain = rearLeft.Take();
+            var rightGain = rearRight.Take();
+            var sideGain = sides.Take();
+            if (!emitAmbience || (leftGain == 0 && rightGain == 0 && sideGain == 0)) continue;
+
+            // Native 7.1 needs no copy until the first wet sample. Never edit capture memory.
+            wet ??= isCanonical71 || includeDry ? (float[])samples.Clone() : samples;
+            var mid = .75f * ambience;
+            var side = .25f * decorrelated;
+            if (leftGain > 0) wet[offset + BackLeft] = AddWithHeadroom(frame[BackLeft], (mid + side) * leftGain);
+            if (rightGain > 0) wet[offset + BackRight] = AddWithHeadroom(frame[BackRight], (mid - side) * rightGain);
+            if (sideGain > 0)
+            {
+                wet[offset + SideLeft] = AddWithHeadroom(frame[SideLeft], (mid + side) * sideGain);
+                wet[offset + SideRight] = AddWithHeadroom(frame[SideRight], (mid - side) * sideGain);
+            }
+        }
+        return wet is null ? dry : dry with { InterleavedSamples = wet, AmbienceTarget = target };
+    }
+
+    private TheaterAudioBlock MapToBus(TheaterAudioBlock input)
+    {
+        var result = new float[checked(input.FrameCount * Layout.Count)];
+        for (var frame = 0; frame < input.FrameCount; frame++)
         {
-            var source = frame * inputChannels;
-            var target = frame * outputChannels;
-            for (var channel = 0; channel < outputChannels; channel++)
+            var source = frame * input.Channels.Count;
+            var offset = frame * Layout.Count;
+            for (var channel = 0; channel < Layout.Count; channel++)
             {
                 var index = sourceIndices[channel];
-                if (index >= 0) result[target + channel] = input.InterleavedSamples[source + index];
+                if (index >= 0) result[offset + channel] = input.InterleavedSamples[source + index];
             }
 
             // A 6.1 back-center channel folds into the rear pair of the 7.1 layout.
             if (backCenter >= 0)
             {
                 var center = ClampSample(input.InterleavedSamples[source + backCenter]) * BackCenterGain;
-                result[target + BackLeft] = AddWithHeadroom(result[target + BackLeft], center);
-                result[target + BackRight] = AddWithHeadroom(result[target + BackRight], center);
+                result[offset + BackLeft] = AddWithHeadroom(result[offset + BackLeft], center);
+                result[offset + BackRight] = AddWithHeadroom(result[offset + BackRight], center);
             }
-
-            if (!addAmbience) continue;
-            if (drySamples is not null) result.AsSpan(target, outputChannels).CopyTo(drySamples.AsSpan(target));
-            var difference = ClampSample(result[target + FrontLeft]) - ClampSample(result[target + FrontRight]);
-            AdvanceRear(difference, out var ambience, out var decorrelated);
-            if (!emitAmbience) continue;
-            var mid = .75f * ambience;
-            var side = .25f * decorrelated;
-            result[target + BackLeft] = AddWithHeadroom(result[target + BackLeft], (mid + side) * leftAmbienceGain);
-            result[target + BackRight] = AddWithHeadroom(result[target + BackRight], (mid - side) * rightAmbienceGain);
         }
-        var processed = new TheaterAudioBlock(input.FirstSample, Layout, result, input.Discontinuity);
-        dry = drySamples is null ? processed : processed with { InterleavedSamples = drySamples };
-        return processed;
+        return new(input.FirstSample, Layout, result, input.Discontinuity);
     }
 
     private void UpdateLayout(IReadOnlyList<TheaterChannel> channels)
@@ -169,22 +199,65 @@ public sealed class TheaterSurroundProcessor
         for (var index = 0; index < channels.Count; index++)
         {
             if (!resolved.TryAdd(channels[index], index))
-                throw new InvalidDataException("影院 PCM 声道布局包含重复声道。");
+                throw new ArgumentException("The input layout contains duplicate channels.", nameof(channels));
         }
 
         inputLayout = channels.ToArray();
         sourceIndices = Layout.Select(channel => resolved.GetValueOrDefault(channel, -1)).ToArray();
         backCenter = resolved.GetValueOrDefault(TheaterChannel.BackCenter, -1);
         isCanonical71 = inputLayout.SequenceEqual(Layout);
-
+        watchActivity = sourceIndices.All(index => index >= 0);
         addAmbience = keepHistory
             ? channels.Contains(TheaterChannel.FrontLeft) && channels.Contains(TheaterChannel.FrontRight)
             : gain > 0 && ShouldAddAmbience(channels, mode);
-        if (keepHistory)
+    }
+
+    private void UpdateTarget(bool immediate)
+    {
+        target = TheaterAmbienceTarget.None;
+        if (gain > 0 && ShouldAddAmbience(inputLayout, mode))
         {
-            // A source format change already resets the filter history and is not a settings fade.
-            currentGain = targetGain = ShouldAddAmbience(channels, mode) ? gain : 0f;
-            gainFramesRemaining = 0;
+            target = mode switch
+            {
+                TheaterSurroundMode.Automatic when watchActivity => detector.Target,
+                TheaterSurroundMode.Automatic when sourceIndices[BackLeft] >= 0 && sourceIndices[BackRight] >= 0 &&
+                    sourceIndices[SideLeft] < 0 && sourceIndices[SideRight] < 0 => TheaterAmbienceTarget.Side,
+                _ => TheaterAmbienceTarget.Rear
+            };
+        }
+        var rearGain = target == TheaterAmbienceTarget.Rear ? gain : 0f;
+        // Manual "All" still overlays a small amount on native rears. A detected empty pair gets full strength.
+        float RearScale(int channel) => !watchActivity || mode != TheaterSurroundMode.Automatic
+            ? (sourceIndices[channel] >= 0 || backCenter >= 0 ? NativeRearAmbienceGain : 1f) : 1f;
+        rearLeft.Set(rearGain * RearScale(BackLeft), immediate);
+        rearRight.Set(rearGain * RearScale(BackRight), immediate);
+        sides.Set(target == TheaterAmbienceTarget.Side ? gain : 0f, immediate);
+    }
+
+    private struct GainRamp
+    {
+        private double current, step;
+        private float destination;
+        private int remaining;
+
+        public void Set(float next, bool immediate)
+        {
+            if (!immediate && destination == next) return;
+            destination = next;
+            remaining = immediate ? 0 : GainTransitionFrames;
+            if (immediate) current = next;
+            else step = (next - current) / remaining;
+        }
+
+        public float Take()
+        {
+            var value = (float)current;
+            if (remaining > 0)
+            {
+                current += step;
+                if (--remaining == 0) current = destination;
+            }
+            return value;
         }
     }
 
@@ -195,18 +268,10 @@ public sealed class TheaterSurroundProcessor
         highFrequency += .6005f * (difference - lowFrequency - highFrequency);
         // A live processor keeps a unit-gain history, then fades its wet contribution. This avoids
         // gain-dependent delay tails and permits reversing or retargeting a fade on any block.
-        ambience = highFrequency * (keepHistory ? 1f : gain);
+        ambience = highFrequency;
         decorrelated = rearDelay[delayPosition] - RearAllPassFeedback * ambience;
         rearDelay[delayPosition] = ambience + RearAllPassFeedback * decorrelated;
         if (++delayPosition == rearDelay.Length) delayPosition = 0;
-        if (!keepHistory) return;
-        ambience *= (float)currentGain;
-        decorrelated *= (float)currentGain;
-        if (gainFramesRemaining > 0)
-        {
-            currentGain += gainStep;
-            if (--gainFramesRemaining == 0) currentGain = targetGain;
-        }
     }
 
     private static float NormalizeGain(float strength, TheaterSurroundMode mode) =>
@@ -214,10 +279,10 @@ public sealed class TheaterSurroundProcessor
 
     public static bool ShouldAddAmbience(IReadOnlyList<TheaterChannel> channels, TheaterSurroundMode mode)
     {
-        // Native 7.1 is a complete set of physical positions in any order, regardless of signal level.
+        // Eligibility only. An eight-lane device may contain stereo, 5.1 or native 7.1 at different times.
         return channels.Contains(TheaterChannel.FrontLeft) && channels.Contains(TheaterChannel.FrontRight) && (mode switch
         {
-            TheaterSurroundMode.Automatic => channels.Count != Layout.Count || !Layout.All(channels.Contains),
+            TheaterSurroundMode.Automatic => true,
             TheaterSurroundMode.StereoOnly => channels.Count == 2,
             TheaterSurroundMode.All => true,
             _ => false,

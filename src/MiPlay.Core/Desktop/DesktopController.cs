@@ -33,6 +33,14 @@ public sealed class DesktopController : IAsyncDisposable
     private readonly DesktopStore store;
     private readonly DesktopCastGroup group;
     private readonly MiPlayMediaState mediaState = new();
+    public event Action<MiPlayReceiverMediaCommand, CancellationToken> ReceiverMediaCommandReceived
+    {
+        add => mediaState.ReceiverMediaCommandReceived += value;
+        remove => mediaState.ReceiverMediaCommandReceived -= value;
+    }
+    public void LogReceiverMediaCommand(MiPlayReceiverMediaAction action, string outcome) =>
+        store.Log("receiver-media", $"action={action};outcome={outcome}");
+
     public void UpdateMedia(MiPlayMediaSnapshot? media) => mediaState.Update(media);
     private readonly Func<ICastSession>? sessionFactory;
     private readonly Func<ICastSession> theaterSessionFactory;

@@ -1,5 +1,7 @@
 namespace MiPlay.Windows.Media;
 
+internal enum MediaAction { Previous, PlayPause, Next, Seek, Pause, Resume }
+
 /// <summary>Conservative source matching: never attach another player's metadata to app capture.</summary>
 internal static class MediaSessionPolicy
 {
@@ -8,6 +10,19 @@ internal static class MediaSessionPolicy
 
     public static bool BindingMatches(MediaControlBinding expected, MediaControlBinding current, string commandToken) =>
         expected == current && expected.Token == commandToken;
+
+    // Only the local play/pause button requests a toggle. Repeated absolute commands must
+    // never reverse playback, even when the player has not published its new state yet.
+    public static MediaAction? ResolveAction(MediaAction action, bool playing, bool canPause, bool canPlay, bool canToggle) =>
+        action switch
+        {
+            MediaAction.Pause => playing && canPause ? MediaAction.Pause : null,
+            MediaAction.Resume => !playing && canPlay ? MediaAction.Resume : null,
+            MediaAction.PlayPause when playing && canPause => MediaAction.Pause,
+            MediaAction.PlayPause when !playing && canPlay => MediaAction.Resume,
+            MediaAction.PlayPause => canToggle ? MediaAction.PlayPause : null,
+            _ => action
+        };
 
     public static bool Matches(string sessionId, IReadOnlyCollection<string>? allowedSources) =>
         allowedSources is null || allowedSources.Any(id => string.Equals(id, sessionId, StringComparison.OrdinalIgnoreCase));

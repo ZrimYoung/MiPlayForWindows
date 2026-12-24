@@ -831,6 +831,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
         long previousMediaWriteCompletedAt = 0;
         var minimumMediaSendGapMilliseconds = double.PositiveInfinity;
         double maximumMediaSendGapMilliseconds = 0;
+        double maximumMediaWriteMilliseconds = 0;
         long lateMediaSends = 0;
         long catchUpMediaSends = 0;
         long mediaTimelineRebases = 0;
@@ -996,6 +997,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                     offset += packet.WireFrame.Length;
                 }
                 var packetCount = packets.Count;
+                // Measure this member's write separately from the group barrier and encoder wait.
+                var mediaWriteStartedAt = Stopwatch.GetTimestamp();
                 if (sharedSubscription is null)
                 {
                     await WriteAsync(audioStream, wireWrite, cancellationToken).ConfigureAwait(false);
@@ -1011,6 +1014,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                         .ConfigureAwait(false);
                 }
                 var mediaWriteCompletedAt = Stopwatch.GetTimestamp();
+                maximumMediaWriteMilliseconds = Math.Max(maximumMediaWriteMilliseconds,
+                    Stopwatch.GetElapsedTime(mediaWriteStartedAt, mediaWriteCompletedAt).TotalMilliseconds);
                 mediaTimeline.Update(packetizer.NextMediaPosition90Khz);
                 double sendGapMilliseconds = 0;
                 if (previousMediaWriteCompletedAt != 0)
@@ -1258,6 +1263,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                         CaptureBuffer: captureBufferHealth)
                     {
                         MediaTrackGeneration = trackBoundary?.Generation,
+                        MaximumMediaWriteMilliseconds = maximumMediaWriteMilliseconds,
                         MediaTrackObservedAtStopwatchTicks = trackBoundary?.StopwatchTicks,
                         MaximumCaptureTimestampDeviationMilliseconds = maximumCaptureTimestampDeviationMilliseconds,
                         SharedOutputPtsCorrectionCount = outputTimestamp?.CorrectionCount,
@@ -1266,6 +1272,7 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                     });
                     minimumMediaSendGapMilliseconds = double.PositiveInfinity;
                     maximumMediaSendGapMilliseconds = 0;
+                    maximumMediaWriteMilliseconds = 0;
                     lateMediaSends = 0;
                     catchUpMediaSends = 0;
                     mediaTimelineRebases = 0;
@@ -1666,7 +1673,8 @@ public sealed class MiPlayLegacySystemAudioSessionRunner(
                         sourcePlaybackControl.SetReceiverPaused(notification.IntegerValue == 3);
                     }
                 }, responseReceived: observer.Receive,
-                allowStatusOnlyVolumeAcknowledgement: stream.IsEncrypted)
+                allowStatusOnlyVolumeAcknowledgement: stream.IsEncrypted,
+                mediaCommandReceived: mediaState is null ? null : mediaState.ReceiveCommand)
             : null;
         Task ExecuteAsync(MiPlayLegacyRuntimeControlCommand command) => sharedControl is null
             ? ExecuteRuntimeControlAsync(stream, command, cancellationToken)

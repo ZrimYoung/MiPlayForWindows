@@ -1,7 +1,6 @@
 using System.Text.Json;
 using DLNACast.Core.Models;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
 using MiPlay.Core.Audio;
 using MiPlay.Desktop.Services;
 using MiPlay.Platform.Windows;
@@ -17,6 +16,15 @@ public sealed partial class TheaterWindow
     private readonly HashSet<string> unifiedDesired = new(StringComparer.OrdinalIgnoreCase);
     private WindowsTheaterLocalOutputs? unifiedLocals;
     private TheaterPlaybackScene? unifiedScene;
+    private TheaterLiveRouting? liveRouting;
+    private double standardGainDb;
+
+    internal void SetStandardGain(double decibels)
+    {
+        standardGainDb = decibels;
+        if (unifiedSession) processingScene?.RequestStandardGain(decibels);
+    }
+
     private int? unifiedSceneProcessId;
     private bool unifiedSceneRoutesSystemOutput;
     private UnifiedPlaybackMode unifiedMode;
@@ -39,7 +47,7 @@ public sealed partial class TheaterWindow
     bool IUnifiedOutputBackend.IsBusy => unifiedBusy || audition is not null || calibrating || preview is not null;
     bool IUnifiedOutputBackend.RequiresApply => unifiedRequiresApply;
     bool IUnifiedOutputBackend.CanSwitchModeInPlace => CanSwitchUnifiedScene;
-    string IUnifiedOutputBackend.Status => unifiedRequiresApply ? "声道或输出配置已变化，请应用并重新投放" :
+    string IUnifiedOutputBackend.Status => unifiedRequiresApply ? "加入新输出需要重新投放" :
         Error.IsOpen ? Error.Message : !unifiedSession ? "选择输出设备后开始播放" : Status.Text;
 
     private void InitializeUnifiedOutputs()
@@ -126,6 +134,7 @@ public sealed partial class TheaterWindow
             BindCaptureSourceSnapshot(snapshot);
             var source = SelectUnifiedSource(snapshot, mode, out var captureId, allowLiveScene: true);
             activeCaptureId = captureId;
+            liveRouting = new();
             unifiedSession = true;
             EnsureUnifiedLocals();
             foreach (var key in keys.Where(IsLocalKey)) TryAddUnifiedLocal(key);
@@ -152,7 +161,7 @@ public sealed partial class TheaterWindow
         var generation = ++captureGeneration;
         void Notify(TheaterCaptureReading reading) => OnReading(reading, generation);
         var surround = mode == UnifiedPlaybackMode.Cinema ? SurroundMode : TheaterSurroundMode.Original;
-        if (allowLiveScene) processingScene = new(mode == UnifiedPlaybackMode.Cinema, SurroundStrength, SurroundMode);
+        if (allowLiveScene) processingScene = new(mode == UnifiedPlaybackMode.Cinema, SurroundStrength, SurroundMode, standardGainDb, DetectionMode);
         if (snapshot.AudioSource is { ProcessId: { } pid } app)
         {
             captureId = null;
@@ -164,7 +173,7 @@ public sealed partial class TheaterWindow
             }
             return WindowsTheaterApplicationCapture.ReadProcessedAsync(capturePlatform,
                 new CaptureSelection.Process(pid, app.DisplayName) { StartedAt = app.ProcessStartedAt },
-                SurroundStrength, surround, Notify, ProcessTrackLoudness, scene: allowLiveScene ? processingScene : null);
+                SurroundStrength, surround, Notify, ProcessTrackLoudness, scene: processingScene);
         }
         if (allowLiveScene && ResolveUnifiedSceneEndpoint(snapshot) is { } common)
         {
@@ -275,9 +284,9 @@ public sealed partial class TheaterWindow
     private IReadOnlyList<TheaterStereoMix> PreparedUnifiedMixes(IReadOnlyList<OutputChoice> choices)
     {
         var mixes = new List<TheaterStereoMix>();
-        // A live scene already reserves both modes for every selected output. Additional
-        // default variants would start encoders that even the active broadcast waits for.
-        if (unifiedScene is null)
+        // Only static stereo sessions can share anonymous encoders with new speakers.
+        // Editable outputs keep a separate encoder per side even for identical initial mixes.
+        if (unifiedScene is null && unifiedMode == UnifiedPlaybackMode.Standard)
         {
             var defaultMix = TheaterStereoMix.DefaultStereo;
             mixes.AddRange([defaultMix, PairMix(defaultMix, false), PairMix(defaultMix, true)]);
@@ -296,15 +305,14 @@ public sealed partial class TheaterWindow
         var side = right ? 1 : -1;
         return mix with { DownmixSide = side, CinemaMix = mix.CinemaMix is { } cinema ? cinema with { DownmixSide = side } : null };
     }
-    private TheaterStereoMix UnifiedDefaultMix() => unifiedScene is null ? TheaterStereoMix.DefaultStereo :
-        TheaterStereoMix.DefaultStereo with { CinemaMix = TheaterStereoMix.DefaultStereo };
 
     private TheaterStereoMix ResolveUnifiedMix(string key)
     {
         if (unifiedScene is null && unifiedMode == UnifiedPlaybackMode.Standard) return TheaterStereoMix.DefaultStereo;
         var mix = UnifiedSettings(key)?.Mix;
-        if (mix is null || mix.Left.Count + mix.Right.Count == 0) return UnifiedDefaultMix();
-        return unifiedScene is null ? mix : TheaterStereoMix.DefaultStereo with { CinemaMix = mix };
+        if (mix is null || mix.Left.Count + mix.Right.Count == 0) mix = TheaterStereoMix.DefaultStereo;
+        return unifiedScene is null ? mix with { LiveKey = key } :
+            TheaterStereoMix.DefaultStereo with { CinemaMix = mix, LiveKey = key };
     }
 
     Task IUnifiedOutputBackend.UpdateSelectionAsync(IReadOnlyCollection<string> keys) => UpdateUnifiedSelectionAsync(keys);
@@ -316,6 +324,10 @@ public sealed partial class TheaterWindow
             unifiedDesired.Clear();
             unifiedDesired.UnionWith(keys);
             if (!unifiedSession || playback is null || unifiedBusy) return;
+            // Recompute from the current selection. Removing an unprepared output cancels its restart request.
+            var needsRestart = false;
+            foreach (var removed in unifiedFailures.Keys.Where(key => !unifiedDesired.Contains(key)).ToArray())
+                unifiedFailures.Remove(removed);
             foreach (var id in unifiedLocals!.ActiveEndpointIds.Where(id => !unifiedDesired.Contains(LocalKey(id))).ToArray())
                 unifiedLocals.Remove(id);
             foreach (var key in keys.Where(IsLocalKey)) if (!unifiedLocals.Contains(LocalId(key))) TryAddUnifiedLocal(key);
@@ -327,7 +339,7 @@ public sealed partial class TheaterWindow
             var choices = GetNetworkChoices();
             foreach (var assignment in assignments)
             {
-                var key = choices.FirstOrDefault(c => c.SpeakerIds.Contains(assignment.SpeakerId))?.Key;
+                var key = assignment.Mix?.LiveKey ?? choices.FirstOrDefault(c => c.SpeakerIds.Contains(assignment.SpeakerId))?.Key;
                 try
                 {
                     var member = group.Members.FirstOrDefault(m => m.Assignment.SpeakerId == assignment.SpeakerId);
@@ -338,16 +350,18 @@ public sealed partial class TheaterWindow
                         if (key is not null) unifiedFailures.Remove(key);
                         continue;
                     }
-                    if (localFeed is not null || group.Members.Count == 0) { unifiedRequiresApply = true; continue; }
+                    if (localFeed is not null || group.Members.Count == 0) { needsRestart = true; continue; }
                     await group.AddMemberAsync(assignment, online.First(s => s.Id == assignment.SpeakerId));
                     if (key is not null) unifiedFailures.Remove(key);
                 }
                 catch (Exception ex)
                 {
-                    if (key is not null) unifiedFailures[key] = ex.Message;
-                    if (ex.Message.Contains("应用设置") || ex.Message.Contains("所有影院音箱均已离线")) unifiedRequiresApply = true;
+                    var restart = ex.Message.Contains("应用设置") || ex.Message.Contains("所有影院音箱均已离线");
+                    needsRestart |= restart;
+                    if (key is not null) unifiedFailures[key] = restart ? "加入此输出需要重新投放" : ex.Message;
                 }
             }
+            unifiedRequiresApply = unifiedSession && needsRestart;
             if (keys.Count == 0) await StopAsync();
         }
         finally { unifiedSelectionGate.Release(); RaiseUnifiedChanged(); }
@@ -386,6 +400,7 @@ public sealed partial class TheaterWindow
     {
         unifiedLocals?.Dispose();
         unifiedLocals = null;
+        liveRouting = null;
         unifiedScene = null;
         processingScene = null;
         unifiedSceneProcessId = null;
@@ -469,56 +484,62 @@ public sealed partial class TheaterWindow
         if (IsLocalKey(key))
         {
             var id = LocalId(key);
-            unifiedLocalSettings[id] = update(unifiedLocalSettings.GetValueOrDefault(id) ?? new(id, descriptor.Name, null, 1000, 25));
+            var next = update(unifiedLocalSettings.GetValueOrDefault(id) ?? new(id, descriptor.Name, null, 1000, 25));
+            var staged = new Dictionary<string, OutputSettings>(unifiedLocalSettings, unifiedLocalSettings.Comparer) { [id] = next };
             var temporary = UnifiedLocalPath + ".tmp";
-            File.WriteAllText(temporary, JsonSerializer.Serialize(unifiedLocalSettings.Values.ToArray()));
+            File.WriteAllText(temporary, JsonSerializer.Serialize(staged.Values.ToArray()));
             File.Move(temporary, UnifiedLocalPath, true);
+            unifiedLocalSettings[id] = next;
         }
         else
         {
             var row = networkRows.FirstOrDefault(r => r.SavedDeviceKey == key);
+            var created = row is null;
             if (row is null)
             {
                 var id = GetNetworkChoices().FirstOrDefault(c => c.Key == key)?.Members.FirstOrDefault()?.Id;
                 row = AddOutputRow(false, new(key, descriptor.Name, null, id is null ? 1000 : EffectiveUnifiedDelay(key, id), GetUnifiedVolume(key)));
                 SetChoices(row, GetNetworkChoices());
             }
-            var next = update(row.ToSettings());
-            row.DelayTrim = next.DelayTrim;
-            row.Delay.Value = next.DelayMilliseconds;
-            row.Volume.Value = next.Volume;
-            row.SetMix(next.Mix ?? new([], []));
-            SaveProfile();
+            var original = row.ToSettings();
+            void SetRow(OutputSettings value)
+            {
+                row.DelayTrim = value.DelayTrim;
+                row.Delay.Value = value.DelayMilliseconds;
+                row.Volume.Value = value.Volume;
+                row.SetMix(value.Mix ?? new([], []));
+            }
+            try
+            {
+                SetRow(update(original));
+                SaveProfile();
+            }
+            catch
+            {
+                if (created)
+                {
+                    networkRows.Remove(row);
+                    SpeakerRows.Children.Remove(row.Card);
+                }
+                else SetRow(original);
+                throw;
+            }
         }
     }
-    async void IUnifiedOutputBackend.EditChannels(string key)
+
+    private bool CanPreviewChannels(string key) =>
+        unifiedSession && liveRouting is not null && unifiedMode == UnifiedPlaybackMode.Cinema &&
+        playback is { IsCancellationRequested: false } && unifiedDesired.Contains(key) &&
+        (IsLocalKey(key) ? unifiedLocals?.Contains(LocalId(key)) == true :
+            group.Members.Any(m => string.Equals(m.Assignment.Mix?.LiveKey, key, StringComparison.OrdinalIgnoreCase) &&
+                m.Status.State == DesktopCastState.Casting));
+
+    private void PreviewChannels(string key, TheaterStereoMix mix) => liveRouting?.Update(key, mix);
+
+    private void CommitChannels(string key, TheaterStereoMix mix, TheaterLiveRouting? session)
     {
-        try
-        {
-            var saved = UnifiedSettings(key)?.Mix;
-            var useDefault = new CheckBox { Content = "默认立体声（多声道自动下混）", IsChecked = saved is null || saved.IsDownmix || saved.Left.Count + saved.Right.Count == 0 };
-            var left = new ChannelPicker("左声道");
-            var right = new ChannelPicker("右声道");
-            left.Set(saved?.Left ?? []); right.Set(saved?.Right ?? []);
-            void Toggle() => left.Control.IsEnabled = right.Control.IsEnabled = useDefault.IsChecked != true;
-            useDefault.Checked += (_, _) => Toggle(); useDefault.Unchecked += (_, _) => Toggle(); Toggle();
-            if (ShowUnifiedOwner is { } show) show();
-            else ShowAndActivate();
-            var dialogRoot = UnifiedDialogRoot?.Invoke() ?? Root.XamlRoot
-                ?? throw new InvalidOperationException("请先打开主窗口后配置声道。");
-            var dialog = new ContentDialog
-            {
-                XamlRoot = dialogRoot, Title = "配置此设备的影院声道", PrimaryButtonText = "保存", CloseButtonText = "取消",
-                Content = new StackPanel { Spacing = 12, Children = { useDefault, Pair(left.Control, right.Control),
-                    new TextBlock { Text = "普通模式始终播放立体声；影院声道配置会保留。", TextWrapping = TextWrapping.Wrap } } }
-            };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-            var mix = useDefault.IsChecked == true ? TheaterStereoMix.DefaultStereo : new(left.Get(), right.Get());
-            ValidateMix(mix, "此设备");
-            SaveUnifiedSettings(key, s => s with { Mix = mix });
-            if (unifiedSession && (unifiedMode == UnifiedPlaybackMode.Cinema || unifiedScene is not null)) unifiedRequiresApply = true;
-            RaiseUnifiedChanged();
-        }
-        catch (Exception ex) { ShowError(ex.Message); }
+        SaveUnifiedSettings(key, s => s with { Mix = mix });
+        session?.Update(key, mix);
+        RaiseUnifiedChanged();
     }
 }

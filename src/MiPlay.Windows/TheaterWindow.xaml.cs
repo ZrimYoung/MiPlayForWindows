@@ -43,7 +43,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     private readonly DispatcherTimer signalTimeout = new() { Interval = TimeSpan.FromSeconds(1.5) };
     private readonly DispatcherTimer localTimingLog = new() { Interval = TimeSpan.FromSeconds(2) };
     private long captureGeneration;
-    private (long Input, long Drop, long Reopen) lastCaptureTimingCounts;
+    private (long Input, long Drop, long Reopen)? lastCaptureTimingCounts;
     internal FrameworkElement RootElement => Root;
 
     internal TheaterWindow(DesktopController controller, string profileDirectory, IAudioSourceCatalog capturePlatform)
@@ -108,6 +108,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         var legacyMode = saved.SurroundStrength > 0 ? TheaterSurroundMode.All : TheaterSurroundMode.Original;
         var savedMode = saved.SurroundMode is { } mode && Enum.IsDefined(mode) ? mode : legacyMode;
         Mode.SelectedIndex = (int)savedMode;
+        AutoDetection.SelectedIndex = Enum.IsDefined(saved.DetectionMode) ? (int)saved.DetectionMode : 0;
         Strength.Value = saved.SurroundStrength > 0 ? Math.Clamp(saved.SurroundStrength * 100, 1, 100) : 50;
         LoadRoutes(saved);
         RefreshChoices(saved.EndpointId);
@@ -190,6 +191,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
 
     private TheaterCaptureEndpoint? SelectedEndpoint => Endpoint.SelectedItem as TheaterCaptureEndpoint;
     private TheaterSurroundMode SurroundMode => (TheaterSurroundMode)Math.Max(0, Mode.SelectedIndex);
+    private TheaterDetectionMode DetectionMode => (TheaterDetectionMode)Math.Max(0, AutoDetection.SelectedIndex);
     private float SurroundStrength => (float)(Strength.Value / 100);
 
     private void OnModeChanged(object sender, SelectionChangedEventArgs args)
@@ -238,7 +240,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         var captureId = applicationSource is null ? SelectedEndpoint?.Id : null;
         var local = LocalEnabled.IsOn ? PrepareLocal(null, captureId) : null;
         var generation = ++captureGeneration;
-        processingScene = new(true, SurroundStrength, SurroundMode);
+        processingScene = new(true, SurroundStrength, SurroundMode, detection: DetectionMode);
         try
         {
             await StartAsync(ReadSelectedInput(generation, default),
@@ -287,6 +289,8 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         preview = cancellation;
         previewStopped = stopped;
+        processingScene = new(true, SurroundStrength, SurroundMode, detection: DetectionMode);
+        surroundRecording = null;
         lastReading = null;
         try
         {
@@ -298,6 +302,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         {
             preview = null;
             previewStopped = null;
+            processingScene = null;
             try { if (!closing) UpdateControls(); }
             finally { stopped.TrySetResult(); }
         }
@@ -363,7 +368,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
                         new LatestValueSender(120, value => SendGroupValueAsync(ids, value, false, token), () => { })));
                 UpdateControls();
                 SetStatus(beat ? "正在准备校准节拍" : audition is not null ? "正在连接试听音响" : "正在准备播放");
-                var source = FeedLocalAsync(audio, token);
+                var source = FeedLocalAsync(audio, liveRouting, token);
                 if (assignments.Count == 0)
                 {
                     localFeed = Task.Run(() => DrainLocalAsync(source, token));
@@ -405,10 +410,11 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     }
 
     private async IAsyncEnumerable<TheaterAudioBlock> FeedLocalAsync(
-        IAsyncEnumerable<TheaterAudioBlock> audio, [EnumeratorCancellation] CancellationToken token)
+        IAsyncEnumerable<TheaterAudioBlock> audio, TheaterLiveRouting? routing, [EnumeratorCancellation] CancellationToken token)
     {
-        await foreach (var block in audio.WithCancellation(token).ConfigureAwait(false))
+        await foreach (var captured in audio.WithCancellation(token).ConfigureAwait(false))
         {
+            var block = routing?.Apply(captured) ?? captured;
             // The network senders may discard audio during their handshake.
             WindowsTheaterLocalOutput? failed = null;
             Exception? failure = null;
@@ -458,7 +464,8 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
 
     private WindowsTheaterSyncAnchor? ReadLocalSyncReference() =>
         Volatile.Read(ref groupPlaybackReference)?.Latest is { } sample
-            ? new(sample.SourceSample, sample.PresentationTimestamp, sample.Epoch, sample.PublishedTimestamp) : null;
+            ? new(sample.SourceSample, sample.PresentationTimestamp, sample.Epoch, sample.PublishedTimestamp)
+                { TrackGeneration = Volatile.Read(ref localSyncTrackGeneration) } : null;
 
     private void ReportLocalPlaybackTiming()
     {
@@ -479,7 +486,7 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
         var timing = FormattableString.Invariant(
             $"endpoint={id};sampleTicks={reading.StopwatchTicks};tickFrequency={Stopwatch.Frequency};sourceSample={reading.PlayedSourceSample:F2};following={reading.FollowingReference};referenceEpoch={reading.ReferenceEpoch}");
         var correction = FormattableString.Invariant(
-            $";phaseMs={reading.PhaseErrorMilliseconds:F3};correctionPpm={reading.CorrectionPpm:F1};realignments={reading.CoarseRealignments};lastRealignmentFrames={reading.LastRealignmentFrames}");
+            $";phaseMs={reading.PhaseErrorMilliseconds:F3};correctionPpm={reading.CorrectionPpm:F1};realignments={reading.CoarseRealignments};lastRealignmentFrames={reading.LastRealignmentFrames};lastRealignmentQuiet={reading.LastRealignmentInQuietAudio}");
         var buffer = FormattableString.Invariant(
             $";bufferedFrames={reading.BufferedFrames};underflows={reading.Underflows};reprimes={reading.Reprimes};discardedFrames={reading.SafetyDiscardedFrames}");
         var configuredDelay = FormattableString.Invariant(
@@ -643,12 +650,13 @@ public sealed partial class TheaterWindow : Window, Unified.IUnifiedOutputBacken
     {
         var counts = (reading.InputDiscontinuityFlags, reading.DroppedCaptureBlocks, reading.CaptureReopenAttempts);
         if (lastCaptureTimingCounts == counts && reading.MaximumReadGapMilliseconds < 80 &&
-            reading.MaximumDevicePositionGapMilliseconds < 20 && reading.CaptureWaitTimeouts == 0) return;
+            reading.MaximumDevicePositionGapMilliseconds == 0 && reading.CaptureWaitTimeouts == 0 &&
+            reading.WindowProcessingPeakMilliseconds < 20) return;
         lastCaptureTimingCounts = counts;
         var timing = FormattableString.Invariant(
             $"sampleTicks={sampledAt};tickFrequency={Stopwatch.Frequency};readGapMs={reading.MaximumReadGapMilliseconds:F2};deviceGapMs={reading.MaximumDevicePositionGapMilliseconds:F2};waitTimeouts={reading.CaptureWaitTimeouts}");
         var details = FormattableString.Invariant(
-            $";inputFlags={reading.InputDiscontinuityFlags};droppedBlocks={reading.DroppedCaptureBlocks};reopens={reading.CaptureReopenAttempts};maxProcessingMs={reading.MaximumProcessingMilliseconds:F2}");
+            $";inputFlags={reading.InputDiscontinuityFlags};droppedBlocks={reading.DroppedCaptureBlocks};reopens={reading.CaptureReopenAttempts};maxProcessingMs={reading.WindowProcessingPeakMilliseconds:F2};capacityMs={reading.CaptureCapacityMilliseconds:F2};pollMs={reading.CapturePollMilliseconds}");
         group.ReportCaptureTiming(timing + details);
     }
 

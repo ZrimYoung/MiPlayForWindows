@@ -164,13 +164,41 @@ public sealed partial class TheaterWindow
                 TheaterChannel.LowFrequency, TheaterChannel.SideLeft, TheaterChannel.SideRight],
             _ => lastReading?.Channels
         };
-        var applies = SurroundMode != TheaterSurroundMode.Original &&
-            (layout is null || TheaterSurroundProcessor.ShouldAddAmbience(layout, SurroundMode));
+        // A 7.1 endpoint can carry stereo packed into the front pair. Keep the control
+        // available while Auto is monitoring, including when the native surrounds return.
+        var applies = SurroundMode switch
+        {
+            TheaterSurroundMode.Original => false,
+            TheaterSurroundMode.Automatic => true,
+            _ => layout is null || TheaterSurroundProcessor.ShouldAddAmbience(layout, SurroundMode)
+        };
         Strength.Visibility = applies ? Visibility.Visible : Visibility.Collapsed;
         Strength.IsEnabled = CanAdjustSurround && applies;
         UpdateSurroundHint();
-        if (lastReading is not null && observing)
-            InputSummary.Text += applies ? " · 环境环绕" : " · 原声道播放";
+        if (observing && lastReading is { } reading)
+        {
+            InputSummary.Text += reading.AmbienceTarget switch
+            {
+                TheaterAmbienceTarget.Rear => " · 正在补后环绕",
+                TheaterAmbienceTarget.Side => " · 正在补侧环绕",
+                _ => " · 未补环绕"
+            };
+        }
+
+        ChannelMeters.Visibility = lastReading is null ? Visibility.Collapsed : Visibility.Visible;
+        var bus = lastReading?.BusPeaks;
+        var hasBusLevels = bus is { Count: >= 8 };
+        ProcessedLevelsLabel.Visibility = ProcessedLevels.Visibility = hasBusLevels ? Visibility.Visible : Visibility.Collapsed;
+        ProcessedLevels.Text = hasBusLevels
+            ? $"后左 {Level(TheaterChannel.BackLeft)}    后右 {Level(TheaterChannel.BackRight)}    " +
+              $"侧左 {Level(TheaterChannel.SideLeft)}    侧右 {Level(TheaterChannel.SideRight)}"
+            : "";
+
+        string Level(TheaterChannel channel)
+        {
+            var peak = bus![(int)channel];
+            return peak > .0001f ? $"{20 * Math.Log10(peak):F0} dBFS" : "—";
+        }
 
         bool Assigned(TheaterChannel ch) => room.Any(o => o.Mix.Left.Contains(ch) || o.Mix.Right.Contains(ch));
         bool Available(TheaterChannel ch) => room.Any(o =>

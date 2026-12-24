@@ -96,6 +96,9 @@ public sealed class FusionPlaySenderIntegrationTests
             await runner.PauseReceiverAsync(lifetime.Token);
             await runner.ResumeReceiverAsync(lifetime.Token);
             await runner.SetPlaybackDelayAsync(700_000, lifetime.Token);
+            // A completed send can precede the synthetic receiver reading the RTSP
+            // update. Wait for the receiver's observation before checking its count.
+            await Until(receiver.RuntimeOffsetReceived.Task);
             Assert.False(running.IsCompleted);
             if (fusion)
                 Assert.Contains(evidence, e => e.ProtocolEvidence?.Contains("controlProfile=FusionPlayEncrypted") == true);
@@ -162,6 +165,7 @@ public sealed class FusionPlaySenderIntegrationTests
         internal TaskCompletionSource AudioReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource MetadataReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource VolumeNotificationSent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource RuntimeOffsetReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Failure { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal async Task WaitForAudioAdvanceAsync(int bytes)
@@ -300,7 +304,11 @@ public sealed class FusionPlaySenderIntegrationTests
                             else Assert.Contains("wfd_audio_codecs: AAC 00000001 00", body);
                             break;
                         case "TIME_OFFSET":
-                            if (timeOffsetSeen) Interlocked.Increment(ref runtimeOffsets);
+                            if (timeOffsetSeen)
+                            {
+                                Interlocked.Increment(ref runtimeOffsets);
+                                RuntimeOffsetReceived.TrySetResult();
+                            }
                             timeOffsetSeen = true;
                             await Send("RTSP/1.0 200 OK", sequence);
                             break;

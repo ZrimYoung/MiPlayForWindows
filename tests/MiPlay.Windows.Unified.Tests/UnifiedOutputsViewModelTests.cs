@@ -181,7 +181,7 @@ public sealed class UnifiedOutputsViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task RoutingChangeRequiresApplyEvenWhenModeDidNotChange()
+    public async Task UnpreparedOutputRequiresApplyEvenWhenModeDidNotChange()
     {
         var backend = Backend(Network("a"));
         using var vm = Create(backend);
@@ -190,7 +190,14 @@ public sealed class UnifiedOutputsViewModelTests : IDisposable
         backend.RequiresApply = true; backend.Signal();
         Assert.True(vm.HasPendingMode);
         Assert.True(vm.ApplyModeCommand.CanExecute(null));
-        Assert.Contains("声道", vm.PendingModeHint);
+        Assert.Contains("新输出", vm.PendingModeHint);
+        Assert.Contains("重新投放", vm.PendingModeHint);
+        Assert.DoesNotContain("声道", vm.PendingModeHint);
+        backend.RequiresApply = false; backend.Signal();
+        Assert.False(vm.HasPendingMode);
+        Assert.False(vm.ApplyModeCommand.CanExecute(null));
+        Assert.Single(backend.Starts);
+        backend.RequiresApply = true; backend.Signal();
         await vm.ApplyModeAsync();
         Assert.False(vm.HasPendingMode);
         Assert.Equal(2, backend.Starts.Count);

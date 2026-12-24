@@ -112,6 +112,83 @@ public sealed class MiPlaySharedRuntimeControlChannelTests
         Assert.False(harness.Control.Completion.IsCompleted);
     }
 
+    [Fact]
+    public async Task FusionPlayNotifyKeysReachMediaStateWithMillisecondSeekAndConnectionLifetime()
+    {
+        var media = new MiPlayMediaState();
+        var received = new List<MiPlayReceiverMediaCommand>();
+        CancellationToken session = default;
+        media.ReceiverMediaCommandReceived += (key, token) => { received.Add(key); session = token; };
+        await using (var harness = new Harness(mediaCommandReceived: media.ReceiveCommand))
+        {
+            const ushort notify = 0x0022;
+            await harness.Receive(notify, 1, "\u0009key-pause\0\u0001"u8.ToArray());
+            await harness.Receive(notify, 2, "\u000akey-resume\0\u0001"u8.ToArray());
+            await harness.Receive(notify, 3, "\u0008key-prev\0\u0001"u8.ToArray());
+            await harness.Receive(notify, 4, "\u0008key-next\0\u0001"u8.ToArray());
+            await harness.Receive(notify, 5, [.. "\u0008key-seek\u0009"u8, 0, 0, 0, 0, 0, 1, 0xe2, 0x40]);
+            Assert.Equal(new MiPlayReceiverMediaCommand[]
+            {
+                new(MiPlayReceiverMediaAction.Pause), new(MiPlayReceiverMediaAction.Resume),
+                new(MiPlayReceiverMediaAction.Previous), new(MiPlayReceiverMediaAction.Next),
+                new(MiPlayReceiverMediaAction.Seek, 123456)
+            }, received);
+            Assert.False(session.IsCancellationRequested);
+        }
+        Assert.True(session.IsCancellationRequested);
+        media.ReceiveCommand(new(MiPlayReceiverMediaAction.Next), session);
+        Assert.Equal(5, received.Count);
+    }
+
+    [Fact]
+    public async Task ReceiverStateReleaseDamagedKeysAndNonNotifyFramesNeverOperateThePlayer()
+    {
+        var received = new List<MiPlayReceiverMediaCommand>();
+        await using var harness = new Harness(mediaCommandReceived: (key, _) => received.Add(key));
+        const ushort notify = MiPlayProtocolConstants.NotifyCommand;
+        await harness.Receive(notify, 1, NotifyScalar("state", 3));
+        await harness.Receive(notify, 2, "\u0008key-next\0\0"u8.ToArray());
+        await harness.Receive(notify, 3, "\u0008key-next\0\u0001\0"u8.ToArray());
+        await harness.Receive(notify, 4, "\u0009key-next\0\u0001"u8.ToArray());
+        await harness.Receive(notify, 5, [.. "\u0008key-seek\u0009"u8, 0, 0, 0]);
+        await harness.Receive(notify, 6, [.. "\u0008key-seek\u0009"u8, 0, 0, 0, 0, 0x80, 0, 0, 0]);
+        await harness.Receive(0x7777, 7, "\u0008key-next\0\u0001"u8.ToArray());
+        Assert.Empty(received);
+    }
+
+    [Fact]
+    public async Task ReplayedKeyIsSuppressedButNewPressWorksAndVolumeStillNeedsItsOwnAck()
+    {
+        var clock = new TestClock();
+        var received = new List<MiPlayReceiverMediaCommand>();
+        await using var harness = new Harness(clock, mediaCommandReceived: (key, _) => received.Add(key));
+        var volume = new MiPlayLegacyRuntimeControlSequence(0x22).PrepareSetVolume(24);
+        var pending = harness.Control.ExecuteAsync(volume, harness.Token);
+        await harness.NextWritten();
+        var next = "\u0008key-next\0\u0001"u8.ToArray();
+        await harness.Receive(MiPlayProtocolConstants.NotifyCommand, volume.Sequence, next);
+        await harness.Receive(MiPlayProtocolConstants.NotifyCommand, volume.Sequence, next);
+        Assert.Single(received);
+        await harness.Receive(MiPlayProtocolConstants.NotifyCommand, (ushort)(volume.Sequence + 1), next);
+        Assert.Equal(2, received.Count);
+        Assert.False(pending.IsCompleted);
+        await harness.Receive(volume.AcknowledgementCommand, volume.Sequence, volume.Payload);
+        await pending.WaitAsync(harness.Token);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        await harness.Receive(MiPlayProtocolConstants.NotifyCommand, (ushort)(volume.Sequence + 1), next);
+        Assert.Equal(3, received.Count);
+    }
+
+    [Fact]
+    public async Task PlayerFailureDoesNotBreakHeartbeatHandling()
+    {
+        await using var harness = new Harness(mediaCommandReceived: (_, _) => throw new InvalidOperationException());
+        await harness.Receive(MiPlayProtocolConstants.NotifyCommand, 1, "\u0008key-prev\0\u0001"u8.ToArray());
+        await harness.Receive(MiPlayProtocolConstants.HeartbeatCommand, 2);
+        Assert.Equal(MiPlayProtocolConstants.HeartbeatAcknowledgementCommand, (await harness.NextWritten()).Command);
+        Assert.False(harness.Control.Completion.IsCompleted);
+    }
+
     [Theory]
     [InlineData(MiPlayProtocolConstants.HeartbeatCommand)]
     [InlineData(MiPlayProtocolConstants.HeartbeatAcknowledgementCommand)]
@@ -257,7 +334,8 @@ public sealed class MiPlaySharedRuntimeControlChannelTests
 
         public Harness(TimeProvider? clock = null,
             Func<ReadOnlyMemory<byte>, CancellationToken, Task>? writeOverride = null,
-            Action<MiPlayNotifyPayload>? notificationReceived = null)
+            Action<MiPlayNotifyPayload>? notificationReceived = null,
+            Action<MiPlayReceiverMediaCommand, CancellationToken>? mediaCommandReceived = null)
         {
             Control = new(
                 token => Inbound.Reader.ReadAsync(token).AsTask(),
@@ -265,7 +343,8 @@ public sealed class MiPlaySharedRuntimeControlChannelTests
                 evidence => observed.Writer.TryWrite(evidence),
                 Token,
                 clock,
-                notificationReceived);
+                notificationReceived,
+                mediaCommandReceived: mediaCommandReceived);
         }
 
         public async Task Receive(ushort command, ushort sequence, byte[]? payload = null)

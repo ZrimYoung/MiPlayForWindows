@@ -1,9 +1,10 @@
 # Windows system media
 
 `WindowsMediaBridge` observes the public Windows GSMTC API. Constructing it does not
-request media access or start observation. `StartAsync()` starts observation only;
-it never opens an audio capture device, selects a speaker, launches a player, or
-sends a playback command. Dispose it before disposing `DesktopController`.
+request media access or start observation. `StartAsync()` starts observation and
+subscribes to explicit playback keys from connected MiPlay receivers. Startup
+never opens a capture device, selects a speaker, launches a player or sends a
+playback command. Dispose the bridge before disposing `DesktopController`.
 
 The main window and tray can each host a `NowPlayingCard` with the same
 `bridge.ViewModel`. `ArtworkBytes` contains a bounded display preview for
@@ -147,6 +148,14 @@ the same title/artist/album but have different durations. Process birth identity
 uses UTC instants, matching the audio catalog's UTC timestamps. Accepted requests do not synthesize playback
 state: the displayed state continues to come from Windows. No control request is
 sent during startup, observation, tests or shutdown.
+
+The receiver path accepts only complete NOTIFY payloads for `key-pause`,
+`key-resume`, `key-prev`, `key-next` and `key-seek` (big-endian milliseconds).
+Playback state reports and key releases never operate the player. The control
+reader queues the current binding and connection token without waiting for WinRT.
+The worker rechecks the selected session, track and capabilities. Explicit pause
+and resume never toggle. The `receiver-media` log records the action and outcome
+without media details. No global keyboard events are sent.
 
 Observation uses a single cancellable worker, event wakeups and a one-second poll.
 Metadata/image refresh is cached separately from progress. Changing source or

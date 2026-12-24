@@ -275,6 +275,8 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private const int MaximumSameEpochRealignmentFrames = 100 * FramesPerMillisecond;
     private const int RealignmentReserveFrames = 60 * FramesPerMillisecond;
     private const int RealignmentWindowFrames = 3 * TheaterAudioBlock.SampleRate;
+    private const int QuietSearchFrames = TheaterAudioBlock.SampleRate * 3 / 2;
+    private const float QuietPeak = .00316f; // About -50 dBFS before the endpoint volume control.
     private const int InterpolationTaps = 16;
     private const int InterpolationHistory = InterpolationTaps / 2 - 1;
     private const int InterpolationPhases = 1024;
@@ -312,6 +314,11 @@ internal sealed class TheaterStereoDelay : IWaveProvider
     private long referenceWrittenFrames;
     private long realignmentDeadlineFrame;
     private bool sameEpochRealignment;
+    private double pendingPhase;
+    private bool quietOnly;
+    private long? lastTrack;
+    private long trackOpportunityUntil;
+    private bool lastRealignmentInQuietAudio;
     private long realignmentFirstAudioFrame;
     private int realignmentHoldFrames;
     private int coarseRealignments;
@@ -344,18 +351,38 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             var played = outputFrame >= realignmentFirstAudioFrame ? renderPositions?.SourceSampleAt(outputFrame) : null;
             referencePhase = syncFollower?.Observe(played, stopwatchTicks, anchor);
             referenceWrittenFrames = renderPositions?.WrittenFrames ?? 0;
+            if (anchor is { } currentAnchor)
+            {
+                if (hadBaseline && lastTrack is { } prior && currentAnchor.TrackGeneration > prior)
+                    trackOpportunityUntil = referenceWrittenFrames + RealignmentWindowFrames;
+                lastTrack = currentAnchor.TrackGeneration;
+            }
+            // A quiet opportunity can be deferred across multiple render calls. Revoke
+            // it if the observed offset changes or the clock becomes unavailable.
+            if (sameEpochRealignment && (referencePhase is not { } currentPhase ||
+                Math.Abs(currentPhase - pendingPhase) > 8 * FramesPerMillisecond))
+            {
+                realignmentDeadlineFrame = 0;
+                sameEpochRealignment = false;
+            }
             if (previousEpoch is { } previous && syncFollower?.ReferenceEpoch is { } current && previous != current)
             {
+                trackOpportunityUntil = 0;
                 sameEpochRealignment = false;
                 realignmentDeadlineFrame = hadBaseline && current > previous ? referenceWrittenFrames + RealignmentWindowFrames : 0;
             }
-            else if (syncFollower?.ConfirmedPhaseStep == true && referencePhase is { } phase)
+            else if (syncFollower?.StablePhaseFrames is { } phase && referencePhase.HasValue &&
+                (syncFollower.ConfirmedPhaseStep || (referenceWrittenFrames < trackOpportunityUntil &&
+                    Math.Abs(phase) >= TheaterLocalSyncFollower.TrackOpportunityFrames)))
             {
-                clockRecovery.RetireOpposingCorrection(phase);
-                if (referenceWrittenFrames >= realignmentDeadlineFrame)
+                if (syncFollower.ConfirmedPhaseStep) clockRecovery.RetireOpposingCorrection(phase);
+                if (referenceWrittenFrames >= realignmentDeadlineFrame ||
+                    (sameEpochRealignment && quietOnly && syncFollower.ConfirmedPhaseStep))
                 {
                     sameEpochRealignment = true;
-                    realignmentDeadlineFrame = referenceWrittenFrames + RealignmentWindowFrames;
+                    pendingPhase = phase;
+                    quietOnly = !syncFollower.ConfirmedPhaseStep;
+                    realignmentDeadlineFrame = quietOnly ? trackOpportunityUntil : referenceWrittenFrames + RealignmentWindowFrames;
                 }
             }
             if (referencePhase is null) clockRecovery.LoseReference();
@@ -366,6 +393,7 @@ internal sealed class TheaterStereoDelay : IWaveProvider
                 ConfiguredDelayMilliseconds = delayFrames / FramesPerMillisecond,
                 ConfiguredDelayRevision = configuredDelayRevision,
                 LastConfiguredDelayChangeTicks = lastConfiguredDelayChangeTicks,
+                LastRealignmentInQuietAudio = lastRealignmentInQuietAudio,
             };
         }
     }
@@ -481,7 +509,11 @@ internal sealed class TheaterStereoDelay : IWaveProvider
             realignmentDeadlineFrame = 0;
             sameEpochRealignment = false;
         }
-        if (discardBaseline) syncFollower?.Reset();
+        if (discardBaseline)
+        {
+            trackOpportunityUntil = 0;
+            syncFollower?.Reset();
+        }
         else syncFollower?.Suspend();
         referencePhase = null;
         clockRecovery.LoseReference();
@@ -492,7 +524,8 @@ internal sealed class TheaterStereoDelay : IWaveProvider
 
     private void TryRealignToReference(int renderFrames)
     {
-        var minimum = sameEpochRealignment ? TheaterLocalSyncFollower.PhaseStepFrames : MinimumRealignmentFrames;
+        var minimum = !sameEpochRealignment ? MinimumRealignmentFrames :
+            quietOnly ? TheaterLocalSyncFollower.TrackOpportunityFrames : TheaterLocalSyncFollower.PhaseStepFrames;
         if (renderPositions is null || !primed || pauseFrames != 0 || realignmentHoldFrames != 0 ||
             renderPositions.WrittenFrames >= realignmentDeadlineFrame || FreshReferencePhase is not { } phase ||
             Math.Abs(phase) < minimum) return;
@@ -505,6 +538,16 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         var adjustment = (int)Math.Round(Math.Min(Math.Abs(phase), Math.Min(available, maximum)));
         if (adjustment < minimum) return;
 
+        // In an inter-track gap check the entire region that would be removed, including
+        // both sides of the splice. A track change on its own never cuts audible PCM.
+        var quiet = IsQuietSplice(phase > 0 ? adjustment : 0);
+        if (sameEpochRealignment && !quiet &&
+            (quietOnly || (Math.Abs(phase) <= MaximumSameEpochRealignmentFrames &&
+                renderPositions.WrittenFrames < realignmentDeadlineFrame - RealignmentWindowFrames + QuietSearchFrames)))
+            return;
+
+        lastRealignmentInQuietAudio = quiet;
+        trackOpportunityUntil = 0;
         realignmentDeadlineFrame = 0;
         InvalidateSyncReference();
         if (phase > 0) Trim(adjustment, resetClock: false);
@@ -516,6 +559,17 @@ internal sealed class TheaterStereoDelay : IWaveProvider
         clockRecovery.RecenterBuffer();
         coarseRealignments++;
         lastRealignmentFrames = phase > 0 ? adjustment : -adjustment;
+    }
+
+    private bool IsQuietSplice(int skippedFrames)
+    {
+        if (queuedFrames < skippedFrames + FadeFrames || !Quiet(lastFrame)) return false;
+        for (var i = 0; i < skippedFrames + FadeFrames; i++)
+            if (!Quiet(ring[(head + i) % ring.Length])) return false;
+        return true;
+
+        static bool Quiet(TheaterStereoFrame frame) =>
+            Math.Abs(frame.Left) <= QuietPeak && Math.Abs(frame.Right) <= QuietPeak;
     }
 
     private void AppendSilence(int frames)

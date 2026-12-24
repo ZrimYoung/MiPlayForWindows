@@ -17,6 +17,8 @@ public sealed partial class TheaterWindow
     private readonly DispatcherTimer loudnessTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private TrackLoudnessStore loudnessStore = null!;
     private NowPlayingViewModel? loudnessMedia;
+    private MediaTrack? surroundRecording;
+    private long localSyncTrackGeneration;
     private bool updatingLoudness, loudnessReady;
     private bool loudnessMetadataMissing;
     private bool invalidLoudnessDraft;
@@ -92,6 +94,18 @@ public sealed partial class TheaterWindow
         var candidate = track is null ? null : TrackLoudnessBinding.Create(track.SourceId,
             track.Title, track.Artist, track.Album, track.DurationSeconds, media!.Position, media.Playing, LoudnessCaptureContext());
         loudnessMetadataMissing = candidate is null;
+        // The Windows media session can temporarily lose metadata or fill in details later.
+        // Neither a seek nor a change to artwork, duration, or the control token starts a new song.
+        if (candidate is { Playing: true } && track is not null)
+        {
+            if (surroundRecording is not { } previous ||
+                !MediaSessionPolicy.SameRecording(previous, track with { DurationSeconds = previous.DurationSeconds }))
+            {
+                if (surroundRecording is not null) Interlocked.Increment(ref localSyncTrackGeneration);
+                processingScene?.BeginTrack();
+            }
+            surroundRecording = track;
+        }
         if (candidate is null) trackLoudness.SuspendTrack();
         else trackLoudness.UpdateTrack(candidate);
         RefreshLoudnessPresentation();
@@ -99,6 +113,7 @@ public sealed partial class TheaterWindow
 
     private void BeginTrackLoudnessSession()
     {
+        surroundRecording = null;
         trackLoudness.EndSession();
         UpdateLoudnessTrack();
         Volatile.Write(ref loudnessCaptureActive, 1);

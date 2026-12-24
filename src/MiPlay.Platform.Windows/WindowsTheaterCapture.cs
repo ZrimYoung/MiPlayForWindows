@@ -27,6 +27,7 @@ public sealed record TheaterCaptureReading(
 {
     // Peaks on the canonical 7.1 bus, after the selected surround processing and before speaker routing.
     public IReadOnlyList<float> BusPeaks { get; init; } = [];
+    public TheaterAmbienceTarget AmbienceTarget { get; init; }
     public uint? SourceChannelMask { get; init; }
     public bool LayoutAssumed { get; init; }
     public bool IsLoopback { get; init; }
@@ -35,6 +36,9 @@ public sealed record TheaterCaptureReading(
     public long CaptureReopenAttempts { get; init; }
     public double MaximumReadGapMilliseconds { get; init; }
     public double MaximumDevicePositionGapMilliseconds { get; init; }
+    public double WindowProcessingPeakMilliseconds { get; init; }
+    public double CaptureCapacityMilliseconds { get; init; }
+    public int CapturePollMilliseconds { get; init; }
     public int CaptureWaitTimeouts { get; init; }
 }
 
@@ -198,10 +202,12 @@ public static class WindowsTheaterCapture
             SingleReader = true,
             SingleWriter = true
         });
-        var worker = Task.Run(() =>
+        // Keep the blocking WASAPI loop off the pool used for encoding, control traffic and UI updates.
+        var worker = Task.Factory.StartNew(() =>
         {
             try
             {
+                using var schedule = TheaterCaptureScheduling.Enter();
                 CaptureWithRecovery(endpointId, surroundStrength, mode, surroundMode, preprocess, scene, queue.Writer, onReading, stop.Token);
                 queue.Writer.TryComplete();
             }
@@ -213,7 +219,7 @@ public static class WindowsTheaterCapture
             {
                 queue.Writer.TryComplete(ex);
             }
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
         try
         {
             await foreach (var block in queue.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
@@ -274,18 +280,20 @@ public static class WindowsTheaterCapture
             TheaterCaptureMode.Exclusive71 => new WaveFormatExtensible(48_000, 16, 8, 0x63F),
             _ => null
         };
-        using var client = OpenClient(device, requested, out var format);
+        using var client = OpenClient(device, requested, out var format, out var pollMs);
+        var capacityMs = client.BufferSize * 1000d / format.SampleRate;
         var decoder = new TheaterPcmDecoder(format, ReadPhysicalSpeakers(device), loopback ? GetExplicitLoopbackLayout(format.Channels, mode) : 0);
-        client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
+        if (pollMs == 0) client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
         var capture = client.AudioCaptureClient;
         var wake = new[] { ready, token.WaitHandle };
         Func<TheaterAudioBlock, TheaterAudioBlock> process = scene is null
             ? new TheaterSurroundProcessor(strength, surroundMode).Process : scene.Process;
         var peaks = new float[decoder.Channels.Count];
         var busPeaks = new float[TheaterAudioBlock.Surround71Layout.Count];
+        var ambienceTarget = TheaterAmbienceTarget.None;
         var meter = Stopwatch.StartNew();
         long clippedSamples = 0;
-        double maximumProcessing = 0;
+        double maximumProcessing = 0, windowProcessingPeak = 0;
         long? lastPacketReadAt = null, expectedDevicePosition = null;
         double maximumReadGap = 0, maximumDevicePositionGap = 0;
         var waitTimeouts = 0;
@@ -294,10 +302,18 @@ public static class WindowsTheaterCapture
         {
             while (!token.IsCancellationRequested)
             {
-                var signal = WaitHandle.WaitAny(wake, 500);
-                if (signal == 1) break;
-                if (signal == WaitHandle.WaitTimeout) waitTimeouts++;
-                var exclusivePacket = requested is not null && signal == 0;
+                var exclusivePacket = false;
+                if (pollMs > 0)
+                {
+                    if (token.WaitHandle.WaitOne(pollMs)) break;
+                }
+                else
+                {
+                    var signal = WaitHandle.WaitAny(wake, 500);
+                    if (signal == 1) break;
+                    if (signal == WaitHandle.WaitTimeout) waitTimeouts++;
+                    exclusivePacket = requested is not null && signal == 0;
+                }
                 while (!token.IsCancellationRequested && (requested is null ? capture.GetNextPacketSize() > 0 : exclusivePacket))
                 {
                     exclusivePacket = false;
@@ -355,6 +371,7 @@ public static class WindowsTheaterCapture
                         var source = new TheaterAudioBlock(progress.NextSample, decoder.Channels, normalized, progress.PendingDiscontinuity);
                         var block = process(ApplyPreprocess(source, preprocess));
                         progress.OutputChannels = block.Channels;
+                        ambienceTarget = block.AmbienceTarget;
                         if (onReading is not null)
                         {
                             for (var ch = 0; ch < busPeaks.Length; ch++)
@@ -365,20 +382,23 @@ public static class WindowsTheaterCapture
                         if (progress.PendingDiscontinuity) progress.DroppedBlocks++;
                         else progress.NextSample += block.FrameCount;
                     }
-                    maximumProcessing = Math.Max(maximumProcessing, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                    windowProcessingPeak = Math.Max(windowProcessingPeak, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                    maximumProcessing = Math.Max(maximumProcessing, windowProcessingPeak);
                     if (onReading is not null && meter.ElapsedMilliseconds >= 200)
                     {
                         onReading(new(format.SampleRate, format.BitsPerSample, decoder.Mask, decoder.Channels,
                             peaks.ToArray(), progress.Discontinuities, clippedSamples, maximumProcessing)
-                            { BusPeaks = busPeaks.ToArray(), SourceChannelMask = decoder.SourceMask,
+                            { BusPeaks = busPeaks.ToArray(), SourceChannelMask = decoder.SourceMask, AmbienceTarget = ambienceTarget,
                                 LayoutAssumed = decoder.LayoutAssumed, IsLoopback = loopback,
                                 InputDiscontinuityFlags = progress.InputFlags, DroppedCaptureBlocks = progress.DroppedBlocks,
                                 CaptureReopenAttempts = progress.ReopenAttempts, CaptureWaitTimeouts = waitTimeouts,
+                                CaptureCapacityMilliseconds = capacityMs, CapturePollMilliseconds = pollMs,
+                                WindowProcessingPeakMilliseconds = windowProcessingPeak,
                                 MaximumReadGapMilliseconds = maximumReadGap,
                                 MaximumDevicePositionGapMilliseconds = maximumDevicePositionGap });
                         Array.Clear(peaks);
                         Array.Clear(busPeaks);
-                        maximumReadGap = maximumDevicePositionGap = 0;
+                        maximumReadGap = maximumDevicePositionGap = windowProcessingPeak = 0;
                         waitTimeouts = 0;
                         meter.Restart();
                     }
@@ -403,16 +423,37 @@ public static class WindowsTheaterCapture
         return result;
     }
 
-    private static AudioClient OpenClient(MMDevice device, WaveFormat? requested, out WaveFormat format)
+    // Shared event streams require zero duration. Polling lets loopback retain a scheduling
+    // burst in the endpoint buffer while we drain all available packets on each short wake.
+    internal static (AudioClientStreamFlags Flags, long Duration100ns, int PollMs) SharedPlan(
+        DataFlow flow, bool fallback = false) =>
+        flow == DataFlow.Render && !fallback
+            ? (AudioClientStreamFlags.Loopback, 100 * TimeSpan.TicksPerMillisecond, 5)
+            : (GetStreamFlags(flow, false), 0, 0);
+
+    private static AudioClient OpenClient(MMDevice device, WaveFormat? requested, out WaveFormat format, out int pollMs)
     {
+        pollMs = 0;
         var client = device.AudioClient;
         try
         {
             format = requested ?? client.MixFormat;
             if (requested is null)
             {
-                client.Initialize(AudioClientShareMode.Shared, GetStreamFlags(device.DataFlow, false),
-                    0, 0, format, Guid.Empty);
+                var plan = SharedPlan(device.DataFlow);
+                try
+                {
+                    client.Initialize(AudioClientShareMode.Shared, plan.Flags, plan.Duration100ns, 0, format, Guid.Empty);
+                    pollMs = plan.PollMs;
+                }
+                catch (COMException) when (plan.PollMs > 0)
+                {
+                    client.Dispose();
+                    client = device.AudioClient;
+                    format = client.MixFormat;
+                    var fallback = SharedPlan(device.DataFlow, fallback: true);
+                    client.Initialize(AudioClientShareMode.Shared, fallback.Flags, fallback.Duration100ns, 0, format, Guid.Empty);
+                }
             }
             else
             {

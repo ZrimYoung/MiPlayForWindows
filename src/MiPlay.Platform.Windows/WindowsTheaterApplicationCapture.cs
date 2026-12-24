@@ -73,7 +73,7 @@ public static class WindowsTheaterApplicationCapture
             var peaks = new float[2];
             var busPeaks = new float[8];
             long sample = 0, inputFlags = 0, overruns = 0;
-            double maximumProcessing = 0;
+            double maximumProcessing = 0, windowProcessingPeak = 0;
             var meter = Stopwatch.StartNew();
             while (true)
             {
@@ -98,11 +98,15 @@ public static class WindowsTheaterApplicationCapture
                 sample += block.FrameCount;
                 for (var i = 0; i < block.InterleavedSamples.Length; i++)
                     busPeaks[i % 8] = Math.Max(busPeaks[i % 8], Math.Abs(block.InterleavedSamples[i]));
-                maximumProcessing = Math.Max(maximumProcessing, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                windowProcessingPeak = Math.Max(windowProcessingPeak, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                maximumProcessing = Math.Max(maximumProcessing, windowProcessingPeak);
                 if (meter.ElapsedMilliseconds >= 200)
                 {
                     notify(new(48000, 16, 3, stereo, peaks.ToArray(), inputFlags + overruns, 0, maximumProcessing)
-                        { BusPeaks = busPeaks.ToArray(), InputDiscontinuityFlags = inputFlags, DroppedCaptureBlocks = overruns });
+                        { BusPeaks = busPeaks.ToArray(), AmbienceTarget = block.AmbienceTarget,
+                            WindowProcessingPeakMilliseconds = windowProcessingPeak,
+                            InputDiscontinuityFlags = inputFlags, DroppedCaptureBlocks = overruns });
+                    windowProcessingPeak = 0;
                     Array.Clear(peaks);
                     Array.Clear(busPeaks);
                     meter.Restart();

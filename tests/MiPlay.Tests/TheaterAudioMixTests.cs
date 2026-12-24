@@ -29,7 +29,7 @@ public sealed class TheaterAudioMixTests
         Assert.Equal(addsTo51, surround51.InterleavedSamples[5] > 0f);
         Assert.Equal<float>([.25f, -.25f], surround51.InterleavedSamples[6..]);
 
-        // A padded eight-channel stream is still native 7.1 for the purposes of the policy.
+        // An eight-channel stream must remain untouched until there is sustained evidence of padding.
         var padded71 = new TheaterAudioBlock(2, TheaterAudioBlock.Surround71Layout, [.5f, -.5f, 0f, 0f, 0f, 0f, 0f, 0f]);
         var surround71 = surround.Process(padded71);
         Assert.Equal(addsTo71, surround71.InterleavedSamples[4] > 0f);

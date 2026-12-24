@@ -13,6 +13,10 @@ public sealed record TheaterStereoMix(IReadOnlyList<TheaterChannel> Left, IReadO
     [JsonIgnore]
     public TheaterStereoMix? CinemaMix { get; init; }
 
+    /// <summary>Identifies an independently editable output for this session only.</summary>
+    [JsonIgnore]
+    public string? LiveKey { get; init; }
+
     public static TheaterStereoMix DefaultStereo { get; } = new(
         [TheaterChannel.FrontLeft, TheaterChannel.FrontCenter, TheaterChannel.LowFrequency,
             TheaterChannel.BackLeft, TheaterChannel.SideLeft, TheaterChannel.BackCenter],
@@ -24,11 +28,17 @@ public sealed record TheaterStereoMix(IReadOnlyList<TheaterChannel> Left, IReadO
         if (CinemaMix?.CinemaMix is not null)
             throw new ArgumentException("A theater output cannot contain a nested cinema mix.");
 
-        return CopyMatrix(this) with { CinemaMix = CinemaMix is { } cinema ? CopyMatrix(cinema) : null };
+        return CopyMatrix(this) with { LiveKey = LiveKey, CinemaMix = CinemaMix is { } cinema ? CopyMatrix(cinema) : null };
     }
 
-    public bool Matches(TheaterStereoMix other) => SameMatrix(this, other) &&
-        (CinemaMix is null ? other.CinemaMix is null : other.CinemaMix is { } cinema && SameMatrix(CinemaMix, cinema));
+    public bool Matches(TheaterStereoMix other)
+    {
+        // Do not merge two independently editable speakers just because their initial matrices match.
+        if (LiveKey is not null || other.LiveKey is not null)
+            return string.Equals(LiveKey, other.LiveKey, StringComparison.OrdinalIgnoreCase) && DownmixSide == other.DownmixSide;
+        return SameMatrix(this, other) &&
+            (CinemaMix is null ? other.CinemaMix is null : other.CinemaMix is { } cinema && SameMatrix(CinemaMix, cinema));
+    }
 
     private static TheaterStereoMix CopyMatrix(TheaterStereoMix matrix)
     {
@@ -54,6 +64,7 @@ public sealed class TheaterStereoMixer
     private readonly ChannelRoute[] routes;
     private readonly int mixSide;
     private readonly TheaterStereoMixer? cinemaMixer;
+    private readonly LiveOutput? live;
 
     public TheaterStereoMixer(TheaterStereoMix mix, IReadOnlyList<TheaterChannel> sourceLayout)
     {
@@ -89,36 +100,44 @@ public sealed class TheaterStereoMixer
             .Where(route => route.Left != 0 || route.Right != 0).ToArray();
         if (mix.CinemaMix is { } cinema && !TheaterStereoMix.SameMatrix(mix, cinema))
             cinemaMixer = new(cinema, sourceLayout);
+        if (mix.LiveKey is not null) live = new(this, mix.Snapshot(), sourceLayout.ToArray());
     }
 
     public void Mix(TheaterAudioBlock block, int frameIndex, out float left, out float right)
     {
+        if (live is not null && block.ChannelOverrides is not null)
+            live.Render(block, frameIndex, out left, out right);
+        else
+            MixBlock(block, frameIndex, out left, out right);
+    }
+
+    private void MixBlock(TheaterAudioBlock block, int frameIndex, out float left, out float right)
+    {
         int offset = frameIndex * sourceChannelCount;
         var standard = block.InterleavedSamples.AsSpan(offset, sourceChannelCount);
         var blend = block.ModeBlend;
-        if (blend is null || cinemaMixer is null && blend.CinemaSamples is null)
+        if (blend is null)
         {
             Mix(standard, out left, out right);
             return;
         }
 
         var weight = blend.GetCinemaWeight(frameIndex);
-        if (weight == 0)
-        {
-            Mix(standard, out left, out right);
-            return;
-        }
-
         var cinema = blend.CinemaSamples is { } samples ? samples.AsSpan(offset, sourceChannelCount) : standard;
-        (cinemaMixer ?? this).Mix(cinema, out var cinemaLeft, out var cinemaRight);
         if (weight == 1)
         {
-            left = cinemaLeft;
-            right = cinemaRight;
+            (cinemaMixer ?? this).Mix(cinema, out left, out right);
             return;
         }
 
+        // Apply the trim after downmix and overload protection, even when both matrices are identical.
         Mix(standard, out left, out right);
+        var gain = blend.GetStandardGain(frameIndex);
+        left *= gain;
+        right *= gain;
+        if (weight == 0) return;
+
+        (cinemaMixer ?? this).Mix(cinema, out var cinemaLeft, out var cinemaRight);
         left += (cinemaLeft - left) * weight;
         right += (cinemaRight - right) * weight;
     }
@@ -176,4 +195,42 @@ public sealed class TheaterStereoMixer
     }
 
     private readonly record struct ChannelRoute(int Index, float Left, float Right);
+
+    // Each renderer owns its transition. Consume in sample order, never update the matrix in place.
+    private sealed class LiveOutput(TheaterStereoMixer initial, TheaterStereoMix original, TheaterChannel[] layout)
+    {
+        private const int FadeFrames = TheaterAudioBlock.SampleRate * 30 / 1_000;
+        private TheaterStereoMixer current = initial;
+        private TheaterStereoMixer? previous;
+        private IReadOnlyDictionary<string, TheaterStereoMix>? observed;
+        private TheaterStereoMix? selection;
+        private long fadeStart;
+
+        public void Render(TheaterAudioBlock block, int index, out float left, out float right)
+        {
+            var sample = block.FirstSample + index;
+            if (previous is not null && sample - fadeStart >= FadeFrames) previous = null;
+            // Finish a short fade before taking the newest edit. Rapid clicks cannot build up a queue.
+            if (previous is null && !ReferenceEquals(observed, block.ChannelOverrides))
+            {
+                observed = block.ChannelOverrides;
+                if (observed!.TryGetValue(original.LiveKey!, out var next) && !ReferenceEquals(next, selection))
+                {
+                    selection = next;
+                    var side = next with { DownmixSide = original.DownmixSide };
+                    var updated = original.CinemaMix is null ? side : original with { LiveKey = null, CinemaMix = side };
+                    previous = current;
+                    current = new(updated, layout);
+                    fadeStart = sample;
+                }
+            }
+            current.MixBlock(block, index, out left, out right);
+            if (previous is null) return;
+            previous.MixBlock(block, index, out var oldLeft, out var oldRight);
+            var t = Math.Clamp((sample - fadeStart) / (float)FadeFrames, 0f, 1f);
+            var weight = t * t * (3f - 2f * t);
+            left = oldLeft + (left - oldLeft) * weight;
+            right = oldRight + (right - oldRight) * weight;
+        }
+    }
 }

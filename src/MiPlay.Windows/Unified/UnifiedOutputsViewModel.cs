@@ -80,7 +80,7 @@ public sealed class UnifiedOutputsViewModel : UnifiedObservable, IDisposable
             ? backend.CanSwitchModeInPlace && !backend.RequiresApply
                 ? $"应用后平滑切换到{ModeName(mode)}。"
                 : $"应用后将切换到{ModeName(mode)}并重新投放，设备选择会保留。"
-            : "声道或输出配置已更改。应用后将重新开始，其他设备选择会保留。" : "";
+            : "加入新输出需要重新投放。取消勾选该设备可继续当前播放。" : "";
     public string ToggleLabel => IsPlaying ? "停止播放" : "开始播放";
     public string Status => IsBusy ? "正在更新输出…" : HasPendingMode ? $"正在按{ModeName(activeMode)}播放" :
         !string.IsNullOrWhiteSpace(backend.Status) ? backend.Status :

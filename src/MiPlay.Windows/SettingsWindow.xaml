@@ -115,6 +115,24 @@
             </Border>
           </StackPanel>
           <StackPanel x:Name="PlaybackPage" Spacing="18" Visibility="Collapsed">
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="20">
+              <StackPanel Spacing="10">
+                <Grid ColumnSpacing="12">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                  <TextBlock Text="普通投放音量补偿" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                  <ToggleSwitch x:Name="StandardGainToggle" Grid.Column="1" OnContent="开启" OffContent="关闭" AutomationProperties.Name="普通投放音量补偿" />
+                </Grid>
+                <TextBlock Text="如果普通投放比家庭影院响，向左调低音量。播放时立即生效，家庭影院和各设备的音量设置保持不变。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Style="{StaticResource CaptionTextBlockStyle}" />
+                <Grid ColumnSpacing="12">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                  <local:PassiveWheelSlider x:Name="StandardGainSlider" Minimum="-12" Maximum="0" StepFrequency="0.5" SmallChange="0.5" LargeChange="2"
+                        VerticalAlignment="Center" AutomationProperties.Name="普通投放音量补偿，每格 0.5 分贝" />
+                  <TextBlock x:Name="StandardGainValue" Grid.Column="1" VerticalAlignment="Center" MinWidth="68" TextAlignment="Right" AutomationProperties.LiveSetting="Polite" />
+                </Grid>
+                <Button x:Name="ResetStandardGain" Content="恢复默认（−4 dB）" AutomationProperties.Name="恢复普通投放音量补偿为负 4 分贝" />
+                <InfoBar x:Name="StandardGainError" IsClosable="False" Severity="Warning" />
+              </StackPanel>
+            </Border>
             <StackPanel x:Name="UnifiedOutputSettings" Spacing="10">
               <ToggleSwitch x:Name="ShowLocalOutputsToggle" Header="显示电脑音频设备" IsOn="{Binding ShowLocalOutputs, Mode=TwoWay}" OnContent="显示在播放列表" OffContent="隐藏未选设备" />
               <TextBlock Text="主窗口中单独列出电脑输出，可同时选择多个并分别设置音量和延迟。已选设备仍保留显示，取消选择后才隐藏。" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />

@@ -48,6 +48,13 @@ public sealed record MiPlayMediaSnapshot(string Title, string Artist, string Alb
 
 public sealed class MiPlayMediaState
 {
+    internal event Action<MiPlayReceiverMediaCommand, CancellationToken>? ReceiverMediaCommandReceived;
+
+    internal void ReceiveCommand(MiPlayReceiverMediaCommand command, CancellationToken token)
+    {
+        if (!token.IsCancellationRequested) ReceiverMediaCommandReceived?.Invoke(command, token);
+    }
+
     private readonly object updateGate = new();
     private sealed record Sample(MiPlayMediaSnapshot? Value, long Timestamp, TrackIdentity? LastTrack,
         ObservedTrackBoundary? TrackBoundary);

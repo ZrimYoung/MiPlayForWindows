@@ -48,6 +48,7 @@ public partial class App : Application
                 controller = new DesktopController(platform, new SpeakerDiscovery(), store);
             }
             desktopController = controller;
+            StandardGain = StandardGainPreferences.Load(store.DirectoryPath);
             viewModel = new WindowsViewModel(controller, DispatcherQueue.GetForCurrentThread());
             InitializePresentation(controller);
             viewModel.StopTheater = async () =>
@@ -102,6 +103,7 @@ public partial class App : Application
             if (theaterWindow is null)
             {
                 theaterWindow = new TheaterWindow(desktopController, store.DirectoryPath, platform);
+                theaterWindow.SetStandardGain(StandardGain.EffectiveDecibels);
                 theaterWindow.BindLoudnessMedia(NowPlaying);
                 theaterWindow.OpenSynchronization = () => ShowSynchronization();
                 theaterWindow.UnifiedDialogRoot = () => window?.RootElement.XamlRoot;

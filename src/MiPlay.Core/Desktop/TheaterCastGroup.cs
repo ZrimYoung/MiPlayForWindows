@@ -367,10 +367,10 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
             // Streaming writes also run off the audio/status callback thread.
             var sampledAt = Stopwatch.GetTimestamp();
             if (member is not null && member.Diagnostics.TrySample(status, sampledAt,
-                Stopwatch.Frequency, out var epoch))
+                Stopwatch.Frequency, delay, out var epoch, out var sample, out var latency))
             {
                 streamingDiagnostics!.Enqueue("theater-audio",
-                    $"speaker={id};name={name};epoch={epoch};route={member.Route};delayMs={delay};sampleTicks={sampledAt};tickFrequency={Stopwatch.Frequency}", status);
+                    $"speaker={id};name={name};epoch={epoch};route={member.Route};delayMs={delay};sampleTicks={sampledAt};tickFrequency={Stopwatch.Frequency}{latency}", sample);
             }
             if (name is not null && startupComplete && status.State == DesktopCastState.Error)
                 diagnosticsStore.Log("theater", $"「{name}」{status.Diagnostics?.LastError ?? status.Message}", status);
@@ -419,32 +419,67 @@ public sealed class TheaterCastGroup(IDesktopAudioPlatform platform, ISpeakerDis
 internal sealed class TheaterStreamingDiagnosticThrottle
 {
     private readonly Lock gate = new();
+    private readonly ReceiverLatencyMonitor receiverLatency = new();
     private long? lastSample;
-    private long lastAccessUnits;
+    private MiPlayCastDiagnostics? lastReading;
     private long epoch;
-    private bool streaming;
+    private double maximumSendGap;
+    private double maximumWrite;
+    private double maximumSendSkew;
 
-    internal bool TrySample(CastStatus status, long timestamp, long timestampFrequency, out long connectionEpoch)
+    internal bool TrySample(CastStatus status, long timestamp, long timestampFrequency, out long connectionEpoch) =>
+        TrySample(status, timestamp, timestampFrequency, out connectionEpoch, out _);
+
+    internal bool TrySample(CastStatus status, long timestamp, long timestampFrequency,
+        out long connectionEpoch, out CastStatus sample) =>
+        TrySample(status, timestamp, timestampFrequency, 0, out connectionEpoch, out sample, out _);
+
+    internal bool TrySample(CastStatus status, long timestamp, long timestampFrequency, int delayMilliseconds,
+        out long connectionEpoch, out CastStatus sample, out ReceiverLatencyObservation latency)
     {
         lock (gate)
         {
+            latency = default;
+            sample = status;
             connectionEpoch = epoch;
             if (status.State != DesktopCastState.Casting)
             {
-                streaming = false;
+                lastReading = null;
                 return false;
             }
             if (status.Diagnostics is not { State: MiPlayCastState.Streaming } diagnostic)
                 return false;
-            if (!streaming || diagnostic.AccessUnits < lastAccessUnits)
+            // Volume changes can republish the exact same reading.
+            if (ReferenceEquals(lastReading, diagnostic)) return false;
+            if (lastReading is null || diagnostic.AccessUnits < lastReading.AccessUnits)
+            {
                 epoch++;
-            streaming = true;
-            lastAccessUnits = diagnostic.AccessUnits;
+                maximumSendGap = maximumSendSkew = maximumWrite = 0;
+            }
+            lastReading = diagnostic;
             connectionEpoch = epoch;
+            // The sender resets these peaks every 25 access units, faster than we log.
+            maximumWrite = Math.Max(maximumWrite, diagnostic.MaximumMediaWriteMilliseconds);
+            maximumSendGap = Math.Max(maximumSendGap, diagnostic.MaximumMediaSendGapMilliseconds);
+            maximumSendSkew = Math.Max(maximumSendSkew, diagnostic.MaximumInterReceiverSendSkewMilliseconds);
             // Preserve the rate limit across a reconnect/counter reset too.
             if (lastSample is { } previous && timestamp - previous < timestampFrequency)
                 return false;
             lastSample = timestamp;
+            latency = receiverLatency.Observe(diagnostic, epoch, delayMilliseconds, timestamp, timestampFrequency);
+            if (maximumWrite > diagnostic.MaximumMediaWriteMilliseconds ||
+                maximumSendGap > diagnostic.MaximumMediaSendGapMilliseconds ||
+                maximumSendSkew > diagnostic.MaximumInterReceiverSendSkewMilliseconds)
+            {
+                var peaks = diagnostic with
+                {
+                    MaximumMediaSendGapMilliseconds = maximumSendGap,
+                    MaximumMediaWriteMilliseconds = maximumWrite,
+                    MaximumInterReceiverSendSkewMilliseconds = maximumSendSkew,
+                };
+                sample = status with { Diagnostics = peaks };
+            }
+            maximumSendGap = maximumSendSkew = maximumWrite = 0;
             return true;
         }
     }

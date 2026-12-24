@@ -8,7 +8,6 @@ using global::Windows.Storage.Streams;
 
 namespace MiPlay.Windows.Media;
 
-internal enum MediaAction { Previous, PlayPause, Next, Seek }
 internal sealed record MediaPresentation(MediaTrack? Track = null, string SourceName = "", double Position = 0,
     bool Playing = false, bool Previous = false, bool PlayPause = false, bool Next = false, bool Seek = false,
     byte[]? Artwork = null, string ArtworkSummary = "当前没有封面", string Status = "正在读取系统媒体信息…", bool Busy = false,

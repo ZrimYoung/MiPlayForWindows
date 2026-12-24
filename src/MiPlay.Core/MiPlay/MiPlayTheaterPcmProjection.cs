@@ -85,15 +85,17 @@ internal static class MiPlayTheaterPcmProjection
         {
             var sourceOffset = frameIndex * layout.Length;
             var blend = block.ModeBlend;
-            if (blend?.CinemaSamples is not { } cinema)
+            var primary = MixRole(block.InterleavedSamples, sourceOffset, gains);
+            if (blend is null)
             {
-                left = right = MixRole(block.InterleavedSamples, sourceOffset, gains);
+                left = right = primary;
                 return;
             }
 
-            var standardValue = MixRole(block.InterleavedSamples, sourceOffset, gains);
-            var cinemaValue = MixRole(cinema, sourceOffset, gains);
-            left = right = standardValue + (cinemaValue - standardValue) * blend.GetCinemaWeight(frameIndex);
+            var weight = blend.GetCinemaWeight(frameIndex);
+            var standardValue = primary * blend.GetStandardGain(frameIndex);
+            var cinemaValue = blend.CinemaSamples is { } cinema ? MixRole(cinema, sourceOffset, gains) : primary;
+            left = right = weight == 1 ? cinemaValue : standardValue + (cinemaValue - standardValue) * weight;
         };
     }
 

@@ -16,6 +16,7 @@ internal sealed class MiPlaySharedRuntimeControlChannel : IAsyncDisposable
     private readonly Action<string> reportEvidence;
     private readonly Action<MiPlayNotifyPayload>? notificationReceived;
     private readonly Action<MiPlayCommandFrame>? responseReceived;
+    private readonly Action<MiPlayReceiverMediaCommand, CancellationToken>? mediaCommandReceived;
     private readonly bool allowStatusOnlyVolumeAcknowledgement;
     private readonly TimeProvider clock;
     private readonly CancellationTokenSource lifetime;
@@ -35,13 +36,15 @@ internal sealed class MiPlaySharedRuntimeControlChannel : IAsyncDisposable
         TimeProvider? clock = null,
         Action<MiPlayNotifyPayload>? notificationReceived = null,
         Action<MiPlayCommandFrame>? responseReceived = null,
-        bool allowStatusOnlyVolumeAcknowledgement = false)
+        bool allowStatusOnlyVolumeAcknowledgement = false,
+        Action<MiPlayReceiverMediaCommand, CancellationToken>? mediaCommandReceived = null)
     {
         this.readFrame = readFrame ?? throw new ArgumentNullException(nameof(readFrame));
         this.writeFrame = writeFrame ?? throw new ArgumentNullException(nameof(writeFrame));
         this.reportEvidence = reportEvidence ?? throw new ArgumentNullException(nameof(reportEvidence));
         this.notificationReceived = notificationReceived;
         this.responseReceived = responseReceived;
+        this.mediaCommandReceived = mediaCommandReceived;
         this.allowStatusOnlyVolumeAcknowledgement = allowStatusOnlyVolumeAcknowledgement;
         this.clock = clock ?? TimeProvider.System;
         lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -138,6 +141,7 @@ internal sealed class MiPlaySharedRuntimeControlChannel : IAsyncDisposable
 
     private async Task ReadLoopAsync(CancellationToken cancellationToken)
     {
+        (ushort Sequence, MiPlayReceiverMediaCommand Key, long At)? lastKey = null;
         while (true)
         {
             // Never cancel a partially read frame just because a heartbeat or
@@ -170,6 +174,22 @@ internal sealed class MiPlaySharedRuntimeControlChannel : IAsyncDisposable
             }
 
             responseReceived?.Invoke(frame);
+            if (frame.Command == MiPlayProtocolConstants.NotifyCommand &&
+                MiPlayReceiverMediaCommand.TryDecode(frame.Payload, out var key))
+            {
+                var now = clock.GetTimestamp();
+                var duplicate = lastKey is { } last && frame.Sequence == last.Sequence && key == last.Key &&
+                    clock.GetElapsedTime(last.At, now) < TimeSpan.FromSeconds(2);
+                if (!duplicate && !cancellationToken.IsCancellationRequested)
+                {
+                    lastKey = (frame.Sequence, key, now);
+                    try { mediaCommandReceived?.Invoke(key, cancellationToken); }
+                    catch (Exception) { reportEvidence("runtimeMediaKey dispatch failed"); }
+                }
+                reportEvidence($"runtimeMediaKey command=0x{frame.Command:X4}, sequence=0x{frame.Sequence:X4}, " +
+                    $"action={key.Action}, duplicate={duplicate}");
+                continue;
+            }
             if (frame.Command == MiPlayProtocolConstants.NotifyCommand &&
                 MiPlayNotifyPayloadCodec.TryDecode(
                     frame.Payload,

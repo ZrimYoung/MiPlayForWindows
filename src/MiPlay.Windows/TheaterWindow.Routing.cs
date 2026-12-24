@@ -301,7 +301,7 @@ public sealed partial class TheaterWindow
 
     private TheaterProfile CurrentProfile() => new(SelectedEndpoint?.Id ?? preferredEndpointId, SurroundStrength,
         (TheaterCaptureMode)CaptureFormat.SelectedIndex, networkRows.Select(row => row.ToSettings()).ToArray(),
-        LocalEnabled.IsOn, localRow?.ToSettings(), SurroundMode: SurroundMode);
+        LocalEnabled.IsOn, localRow?.ToSettings(), SurroundMode: SurroundMode, DetectionMode: DetectionMode);
 
     private void SaveProfile()
     {
@@ -337,7 +337,7 @@ public sealed partial class TheaterWindow
     private sealed record TheaterProfile(string? EndpointId = null, float SurroundStrength = 0,
         TheaterCaptureMode CaptureMode = TheaterCaptureMode.EndpointFormat, OutputSettings[]? Outputs = null,
         bool LocalEnabled = false, OutputSettings? Local = null, SavedSpeaker[]? Speakers = null,
-        TheaterSurroundMode? SurroundMode = null);
+        TheaterSurroundMode? SurroundMode = null, TheaterDetectionMode DetectionMode = TheaterDetectionMode.TrackStart);
 
     private sealed class OutputRow
     {

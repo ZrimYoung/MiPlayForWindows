@@ -30,13 +30,28 @@
             </ComboBox>
             <ComboBox x:Name="Mode" Header="声道处理" HorizontalAlignment="Stretch" SelectedIndex="0"
                       SelectionChanged="OnModeChanged">
-              <ComboBoxItem Content="自动（对 7.1 不处理）" />
+              <ComboBoxItem Content="自动（按声道信号补环绕）" />
               <ComboBoxItem Content="原始声源（不处理）" />
               <ComboBoxItem Content="仅处理立体声" />
               <ComboBoxItem Content="均处理" />
             </ComboBox>
-            <Slider x:Name="Strength" Header="环绕强度" Minimum="1" Maximum="100" Value="50" StepFrequency="1" />
-            <TextBlock x:Name="SurroundHint" Text="声道处理和环绕强度可在播放中调整；音源和采集格式需停止播放后更改。"
+            <StackPanel x:Name="DetectionOptions" Spacing="4" Visibility="Collapsed">
+              <ComboBox x:Name="AutoDetection" Header="判断方式" HorizontalAlignment="Stretch" SelectedIndex="0"
+                        SelectionChanged="OnModeChanged">
+                <ComboBoxItem Content="开头判断，原生优先" />
+                <ComboBoxItem Content="仅开头判断，整首固定" />
+                <ComboBoxItem Content="持续判断" />
+              </ComboBox>
+              <TextBlock x:Name="DetectionHint" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"
+                         Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+            <Slider x:Name="Strength" Minimum="1" Maximum="100" Value="50" StepFrequency="1"
+                    AutomationProperties.Name="环绕强度" AutomationProperties.HelpText="只调节合成的环境声，原声道音量不变。">
+              <Slider.Header>
+                <TextBlock Text="环绕强度（只调节合成的环境声，原声道音量不变）" TextWrapping="Wrap" />
+              </Slider.Header>
+            </Slider>
+            <TextBlock x:Name="SurroundHint" Text="播放时可调整声道处理与环绕强度。更换音源或采集格式前请停止播放。"
                        TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
             <Grid ColumnSpacing="12">
@@ -45,7 +60,15 @@
                          TextWrapping="Wrap" VerticalAlignment="Center" />
               <Button x:Name="Meter" Grid.Column="1" Content="检测输入" Click="OnMeter" />
             </Grid>
-            <TextBlock x:Name="ChannelLevels" TextWrapping="Wrap" />
+            <Grid x:Name="ChannelMeters" ColumnSpacing="12" RowSpacing="6" Visibility="Collapsed">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+              <TextBlock Text="原始输入" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              <TextBlock x:Name="ChannelLevels" Grid.Column="1" TextWrapping="Wrap" />
+              <TextBlock x:Name="ProcessedLevelsLabel" Grid.Row="1" Text="处理后" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              <TextBlock x:Name="ProcessedLevels" Grid.Row="1" Grid.Column="1" TextWrapping="Wrap"
+                         ToolTipService.ToolTip="分配到音响前的环绕声道峰值，包含原声和合成的环境声。" />
+            </Grid>
             <TextBlock x:Name="CaptureDetails" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
           </StackPanel>
         </Expander>

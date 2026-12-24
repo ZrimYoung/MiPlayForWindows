@@ -35,7 +35,7 @@ public sealed class TheaterLiveSurroundTests
             Assert.Equal(raw.Discontinuity, actual.Discontinuity);
             for (var frame = 0; frame < frames; frame++, fadeFrame++)
                 AssertWetGain(raw, expected, actual, frame,
-                    Math.Min(1, fadeFrame / (float)TheaterAudioModeBlend.TransitionFrames));
+                    Math.Min(1, fadeFrame / (float)TheaterSurroundProcessor.GainTransitionFrames));
             first += frames;
         }
 
@@ -48,7 +48,7 @@ public sealed class TheaterLiveSurroundTests
             var actual = live.Process(raw);
             for (var frame = 0; frame < frames; frame++, fadeFrame++)
                 AssertWetGain(raw, expected, actual, frame,
-                    Math.Max(0, 1 - fadeFrame / (float)TheaterAudioModeBlend.TransitionFrames));
+                    Math.Max(0, 1 - fadeFrame / (float)TheaterSurroundProcessor.GainTransitionFrames));
             AssertNativeLanes(raw, actual);
             first += frames;
         }
@@ -76,7 +76,7 @@ public sealed class TheaterLiveSurroundTests
         var actual = live.Process(first);
         AssertWetGain(first, expected, actual, 0, 1);
         AssertWetGain(first, expected, actual, firstFadeLength - 1,
-            1 - (firstFadeLength - 1) / (float)TheaterAudioModeBlend.TransitionFrames);
+            1 - (firstFadeLength - 1) / (float)TheaterSurroundProcessor.GainTransitionFrames);
 
         live.RequestSurround(.25f, TheaterSurroundMode.StereoOnly);
         var second = Signal(first.FirstSample + first.FrameCount, 1_700, Stereo);
@@ -85,7 +85,7 @@ public sealed class TheaterLiveSurroundTests
         const float start = 2f / 3;
         for (var frame = 0; frame < second.FrameCount; frame++)
         {
-            var weight = Math.Min(1, frame / (float)TheaterAudioModeBlend.TransitionFrames);
+            var weight = Math.Min(1, frame / (float)TheaterSurroundProcessor.GainTransitionFrames);
             AssertWetGain(second, expected, actual, frame, start + (.25f - start) * weight);
         }
     }
@@ -99,7 +99,7 @@ public sealed class TheaterLiveSurroundTests
         var scene = new TheaterPlaybackScene(true, 1, TheaterSurroundMode.All);
         scene.Process(Signal(0, 4_096, TheaterAudioBlock.Surround71Layout));
         scene.RequestSurround(1, mode);
-        scene.Process(Signal(4_096, TheaterAudioModeBlend.TransitionFrames, TheaterAudioBlock.Surround71Layout));
+        scene.Process(Signal(4_096, TheaterSurroundProcessor.GainTransitionFrames, TheaterAudioBlock.Surround71Layout));
         var raw = Signal(5_536, 512, TheaterAudioBlock.Surround71Layout);
         for (var frame = 0; frame < raw.FrameCount; frame++)
             raw.InterleavedSamples.AsSpan(frame * 8 + 4, 4).Clear();
@@ -126,14 +126,14 @@ public sealed class TheaterLiveSurroundTests
         Assert.Equal(0, standard.ModeBlend!.GetCinemaWeight(0));
 
         scene.RequestMode(true);
-        var raw = Signal(4_608, 2_048, Stereo);
+        var raw = Signal(4_608, TheaterAudioModeBlend.TransitionFrames + 1, Stereo);
         var expected = reference.Process(raw);
         var actual = scene.Process(raw);
 
         Assert.Equal(raw.FirstSample, actual.FirstSample);
         Assert.Equal(raw.FrameCount, actual.FrameCount);
         Assert.Equal(0, actual.ModeBlend!.GetCinemaWeight(0));
-        Assert.Equal(1, actual.ModeBlend.GetCinemaWeight(1_440));
+        Assert.Equal(1, actual.ModeBlend.GetCinemaWeight(raw.FrameCount - 1));
         Assert.Equal(expected.InterleavedSamples, actual.ModeBlend.CinemaSamples!);
     }
 

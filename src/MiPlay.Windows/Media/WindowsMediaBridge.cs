@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 using DLNACast.Core.MiPlay;
 using DLNACast.Core.Models;
 using Microsoft.UI.Dispatching;
@@ -13,7 +14,7 @@ namespace MiPlay.Windows.Media;
 
 /// <summary>
 /// Observes Windows' public GSMTC sessions. This service never opens an audio device,
-/// launches a player, or sends a playback command without an explicit UI action.
+/// launches a player, or sends a command without an explicit local or receiver action.
 /// </summary>
 public sealed partial class WindowsMediaBridge : IAsyncDisposable
 {
@@ -22,6 +23,9 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
     private readonly object stateGate = new();
     private readonly SemaphoreSlim refresh = new(0, 1), commands = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
+    private readonly Channel<(MiPlayReceiverMediaCommand Command, MediaControlBinding? Binding, CancellationToken Token)>
+        receiverCommands = Channel.CreateBounded<(MiPlayReceiverMediaCommand, MediaControlBinding?, CancellationToken)>(
+            new BoundedChannelOptions(8) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
     private readonly AppleMusicArtworkEnhancer artworkEnhancer;
     private readonly QqExactLyricsSource qqExactSource;
     private readonly QqLyricsCoordinator qqLyrics;
@@ -30,7 +34,7 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
     private Session? session;
     private AudioSourceItem? captureSource;
     private MediaPresentation current = new();
-    private MediaControlBinding? currentBinding;
+    private volatile MediaControlBinding? currentBinding;
     private MediaTrack? track;
     private string sourceName = "";
     private byte[]? sourceArtwork;
@@ -40,7 +44,7 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
     private ArtworkOptions? failedEnhancedOptions;
     private string artworkSourceStatus = "", artworkOrigin = "";
     private ArtworkOptions? preparedOptions;
-    private Task? worker;
+    private Task? worker, receiverWorker;
     private long contentRevision, uiRevision, bindingRevision, recordingRevision;
     private int metadataDirty = 1;
     private volatile bool disposed, busy;
@@ -65,7 +69,7 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
         qqExactSource = new();
         qqBindings = new(profileDirectory);
         qqLyrics = new(new QqLyricsResolver(qqExactSource, identitySource: new QqNativeIdentityReader()), () => Signal());
-        ViewModel.SetExecutor(ExecuteAsync);
+        ViewModel.SetExecutor((action, seconds, identity) => ExecuteAsync(action, seconds, identity));
     }
 
     public Task StartAsync()
@@ -78,6 +82,8 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
             captureSource = EffectiveSource(snapshot);
             ordinaryMediaSuspended = snapshot.SuppressOrdinaryMedia;
             controller.Changed += OnCaptureChanged; Preferences.Changed += OnPreferencesChanged;
+            controller.ReceiverMediaCommandReceived += OnReceiverMediaCommand;
+            receiverWorker = Task.Run(ProcessReceiverCommandsAsync);
             worker = Task.Run(ObserveAsync);
         }
         return Task.CompletedTask;
@@ -184,21 +190,26 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
         finally { DetachSession(); DetachManager(); ResetContent(); }
     }
 
-    private async Task ReadSessionAsync(CancellationToken token)
+    private static Session? SelectSession(GlobalSystemMediaTransportControlsSessionManager manager, AudioSourceItem? source)
     {
-        AudioSourceItem? source;
-        long revision;
-        lock (stateGate) { source = captureSource; revision = contentRevision; }
         var allowed = source?.ProcessId is not null ? ProcessMediaIdentity.Read(source) : null;
-        var sessions = manager!.GetSessions();
+        var sessions = manager.GetSessions();
         var systemCurrent = manager.GetCurrentSession();
         var currentId = systemCurrent?.SourceAppUserModelId;
         var id = MediaSessionPolicy.Select(currentId, sessions.Select(s => s.SourceAppUserModelId).ToArray(), allowed);
         // Several browser tabs can share an AUMID. Keep the exact Windows-selected
         // session object rather than selecting another tab with the same app ID.
-        var selected = systemCurrent is not null && sessions.Any(s => Equals(s, systemCurrent)) &&
+        return systemCurrent is not null && sessions.Any(s => Equals(s, systemCurrent)) &&
             MediaSessionPolicy.Matches(systemCurrent.SourceAppUserModelId, allowed) ? systemCurrent
             : sessions.FirstOrDefault(s => s.SourceAppUserModelId == id);
+    }
+
+    private async Task ReadSessionAsync(CancellationToken token)
+    {
+        AudioSourceItem? source;
+        long revision;
+        lock (stateGate) { source = captureSource; revision = contentRevision; }
+        var selected = SelectSession(manager!, source);
         if (!Equals(selected, session))
         {
             DetachSession(); ResetContent();
@@ -376,66 +387,116 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
         return id.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? Path.GetFileNameWithoutExtension(id) : id;
     }
 
-    private async Task ExecuteAsync(MediaAction action, double seconds, string identity)
+    // This callback runs on the control reader. Capture the binding before queueing so
+    // a late command cannot follow the observer to a new player, tab or recording.
+    private void OnReceiverMediaCommand(MiPlayReceiverMediaCommand command, CancellationToken token)
     {
-        lock (stateGate) { if (disposed) return; }
-        try { if (!await commands.WaitAsync(0)) return; }
-        catch (ObjectDisposedException) { return; }
+        if (!disposed && !token.IsCancellationRequested)
+            receiverCommands.Writer.TryWrite((command, currentBinding, token));
+    }
+
+    private async Task ProcessReceiverCommandsAsync()
+    {
+        await foreach (var (command, binding, token) in receiverCommands.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            if (disposed) break;
+            var action = command.Action switch
+            {
+                MiPlayReceiverMediaAction.Pause => MediaAction.Pause,
+                MiPlayReceiverMediaAction.Resume => MediaAction.Resume,
+                MiPlayReceiverMediaAction.Previous => MediaAction.Previous,
+                MiPlayReceiverMediaAction.Next => MediaAction.Next,
+                MiPlayReceiverMediaAction.Seek when command.PositionMilliseconds >= 0 => MediaAction.Seek,
+                _ => (MediaAction?)null
+            };
+            var outcome = token.IsCancellationRequested ? "canceled" : binding is null ? "unbound" :
+                action is null ? "unsupported" : await ExecuteAsync(action.Value, command.PositionMilliseconds / 1000d,
+                    binding.Token, token).ConfigureAwait(false);
+            try { controller.LogReceiverMediaCommand(command.Action, outcome); }
+            catch (Exception) { /* Diagnostics must not interrupt subsequent commands. */ }
+        }
+    }
+
+    private async Task<string> ExecuteAsync(MediaAction action, double seconds, string identity, CancellationToken? castToken = null)
+    {
+        lock (stateGate) { if (disposed) return "canceled"; }
+        try
+        {
+            // A local operation may still be completing when a receiver key arrives.
+            // Bound this wait and recheck the original binding after acquiring the gate.
+            if (!await commands.WaitAsync(castToken.HasValue ? 500 : 0, castToken ?? CancellationToken.None))
+                return "busy";
+        }
+        catch (OperationCanceledException) { return "canceled"; }
+        catch (ObjectDisposedException) { return "canceled"; }
         Session? target = null;
         MediaControlBinding? binding = null;
         MediaTrack? observedTrack = null;
         try
         {
+            using var linked = castToken is { } cast ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cast) : null;
+            var token = linked?.Token ?? lifetime.Token;
+            token.ThrowIfCancellationRequested();
+            AudioSourceItem? source;
             lock (stateGate)
             {
-                if (session is null || currentBinding is null || !IsBindingCurrentLocked(currentBinding, session, identity)) return;
+                if (session is null || currentBinding is null || !IsBindingCurrentLocked(currentBinding, session, identity)) return "stale";
+                source = captureSource;
                 target = session; binding = currentBinding; observedTrack = current.Track; busy = true;
             }
-            if (target is null) return;
             // Re-read the actual player before executing. A song can change before
             // its notification reaches our observer, especially during scrubbing.
-            var token = lifetime.Token;
             var actualProperties = await target.TryGetMediaPropertiesAsync().AsTask(token).WaitAsync(TimeSpan.FromSeconds(4), token);
+            if (castToken.HasValue && (manager is not { } active || !Equals(SelectSession(active, source), target))) return "stale";
             var actualTimeline = target.GetTimelineProperties();
             var actualTrack = new MediaTrack(target.SourceAppUserModelId, Text(actualProperties.Title), Text(actualProperties.Artist),
                 Text(actualProperties.AlbumTitle), Math.Max(0, (actualTimeline.EndTime - actualTimeline.StartTime).TotalSeconds));
             lock (stateGate)
             {
-                if (!IsBindingCurrentLocked(binding!, target, identity)) return;
+                if (!IsBindingCurrentLocked(binding!, target, identity)) return "stale";
                 if (!MediaSessionPolicy.CommandMatches(observedTrack, actualTrack, observedTrack!.Identity))
-                { commandStatus = "曲目或播放器已变化，请重新操作。"; return; }
+                { commandStatus = "曲目或播放器已变化，请重新操作。"; return "stale"; }
             }
             var playback = target.GetPlaybackInfo();
+            if (playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed) return "stale";
             var controls = playback.Controls;
             var playing = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            var resolved = MediaSessionPolicy.ResolveAction(action, playing, controls.IsPauseEnabled,
+                controls.IsPlayEnabled, controls.IsPlayPauseToggleEnabled);
+            if (resolved is null)
+                return (action == MediaAction.Pause && !playing) || (action == MediaAction.Resume && playing) ? "unchanged" : "unsupported";
             global::Windows.Foundation.IAsyncOperation<bool>? operation;
             lock (stateGate)
             {
                 // Source changes and command creation share the same lock. A delayed
                 // metadata read cannot issue a command against an obsolete capture binding.
-                if (!IsBindingCurrentLocked(binding!, target, identity)) return;
-                operation = action switch
+                token.ThrowIfCancellationRequested();
+                if (!IsBindingCurrentLocked(binding!, target, identity)) return "stale";
+                operation = resolved switch
                 {
                     MediaAction.Previous when controls.IsPreviousEnabled => target.TrySkipPreviousAsync(),
                     MediaAction.Next when controls.IsNextEnabled => target.TrySkipNextAsync(),
-                    MediaAction.PlayPause when playing && controls.IsPauseEnabled => target.TryPauseAsync(),
-                    MediaAction.PlayPause when !playing && controls.IsPlayEnabled => target.TryPlayAsync(),
-                    MediaAction.PlayPause when controls.IsPlayPauseToggleEnabled => target.TryTogglePlayPauseAsync(),
+                    MediaAction.Pause => target.TryPauseAsync(),
+                    MediaAction.Resume => target.TryPlayAsync(),
+                    MediaAction.PlayPause => target.TryTogglePlayPauseAsync(),
                     MediaAction.Seek when controls.IsPlaybackPositionEnabled && double.IsFinite(seconds) => Seek(target, seconds),
                     _ => null
                 };
             }
-            if (operation is null) return;
+            if (operation is null) return "unsupported";
             Signal();
             var accepted = await operation.AsTask(token).WaitAsync(TimeSpan.FromSeconds(4), token);
             lock (stateGate)
             { if (IsBindingCurrentLocked(binding!, target, identity)) commandStatus = accepted ? "" : "播放器没有接受操作，请重试。"; }
+            return accepted ? "accepted" : "rejected";
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested || castToken?.IsCancellationRequested == true)
+        { return "canceled"; }
         catch (Exception)
         {
             lock (stateGate)
             { if (binding is not null && target is not null && IsBindingCurrentLocked(binding, target, identity)) commandStatus = "播放器操作未完成，请检查播放器状态。"; }
+            return "failed";
         }
         finally { busy = false; commands.Release(); Signal(true); }
     }
@@ -476,8 +537,11 @@ public sealed partial class WindowsMediaBridge : IAsyncDisposable
             disposed = true; contentRevision++; uiRevision++;
             ViewModel.SetExecutor((_, _, _) => Task.CompletedTask);
             controller.Changed -= OnCaptureChanged; Preferences.Changed -= OnPreferencesChanged;
+            controller.ReceiverMediaCommandReceived -= OnReceiverMediaCommand;
+            receiverCommands.Writer.TryComplete();
             controller.UpdateMedia(null); lifetime.Cancel(); artworkEnhancer.Reset();
         }
+        if (receiverWorker is not null) await receiverWorker.ConfigureAwait(false);
         if (worker is not null) await worker.ConfigureAwait(false);
         await qqLyrics.DisposeAsync().ConfigureAwait(false);
         qqExactSource.Dispose();
